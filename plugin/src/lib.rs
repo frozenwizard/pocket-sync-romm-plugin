@@ -13,7 +13,7 @@ use card::Card;
 use extism_pdk::*;
 use flow::Run;
 use pocket_sync::{PocketSync, Request, Response};
-use ui::{HostMessage, PluginMessage};
+use ui::{HostMessage, Key, PluginMessage, Strings};
 
 /// The card's root, as Pocket Sync gives it to the plugin.
 const POCKET: &str = "pocket";
@@ -41,7 +41,7 @@ impl PocketSync for Extism {
         }
     }
 
-    fn send(&mut self, request: &Request) -> Result<Response, String> {
+    fn send(&mut self, request: &Request) -> Option<Response> {
         let mut http_request = HttpRequest::new(&request.url).with_method(request.method);
         for (name, value) in &request.headers {
             http_request = http_request.with_header(*name, value);
@@ -53,17 +53,17 @@ impl PocketSync for Extism {
         let body = (request.body.as_ref())
             .map(Memory::from_bytes)
             .transpose()
-            .map_err(|error| error.to_string())?;
+            .ok()?;
         let response = http::request(&http_request, body.as_ref());
         if let Some(body) = body {
             body.free();
         }
-        let response = response.map_err(|error| error.to_string())?;
+        let response = response.ok()?;
         let status = response.status_code();
         let memory = response.into_memory();
         let body = memory.to_vec();
         memory.free();
-        Ok(Response { status, body })
+        Some(Response { status, body })
     }
 
     /// Ignores errors, as `log` does. That doesn't cover Pocket Sync failing to open the browser,
@@ -108,9 +108,8 @@ fn continue_run(
     pocket_sync: &mut impl PocketSync,
 ) -> Result<PluginMessage, Error> {
     let Some(run) = current else {
-        return Err(Error::msg(
-            "an answer arrived with no run; Pocket Sync calls start first",
-        ));
+        let strings = Strings::new(LOCALE);
+        return Err(Error::msg(strings.get(Key::NoRun).to_string()));
     };
     let question = flow::handle(message, run, pocket_sync);
     if matches!(question, PluginMessage::Exit) {
@@ -155,6 +154,8 @@ mod tests {
     #[test]
     fn an_answer_with_no_run_is_an_error() {
         let kill = HostMessage::Kill;
-        assert!(continue_run(&mut None, kill, &mut FakePocketSync::default()).is_err());
+        let error = continue_run(&mut None, kill, &mut FakePocketSync::default()).unwrap_err();
+        let english = Strings::new("en");
+        assert_eq!(error.to_string(), english.get(Key::NoRun));
     }
 }

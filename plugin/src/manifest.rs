@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::card::{self, Card, Recovered, Unreadable};
+use crate::card::{self, Card, FileError, Recovered, Unreadable};
 
 /// The manifest's file in the plugin's folder.
 const FILE: &str = "manifest.json";
@@ -111,10 +111,9 @@ pub fn load(card: &Card) -> Result<Option<Recovered<Manifest>>, Unreadable> {
 
 /// Writes `manifest` to the card with its revision raised, keeping the one it replaces as the
 /// backup. The error says why it can't be written.
-pub fn save(card: &Card, manifest: &mut Manifest) -> Result<(), String> {
+pub fn save(card: &Card, manifest: &mut Manifest) -> Result<(), FileError> {
     manifest.revision += 1;
     card.write_with_backup(FILE, manifest)
-        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

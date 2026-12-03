@@ -75,9 +75,10 @@ pub trait PocketSync {
     /// Writes a line to the log Pocket Sync shows.
     fn log(&mut self, line: &str);
 
-    /// Sends `request`. When no response arrives (a refused connection, an unknown server, a bad
-    /// certificate), Extism ends the plugin's call instead of returning an error.
-    fn send(&mut self, request: &Request) -> Result<Response, String>;
+    /// Sends `request`, returning its response, or `None` when it fails without one. Most such
+    /// failures (a refused connection, an unknown server, a bad certificate) end the plugin's call
+    /// instead. Extism's reason isn't passed on: it can't be translated.
+    fn send(&mut self, request: &Request) -> Option<Response>;
 
     /// Opens `url` in the user's browser. When the browser can't be opened, Pocket Sync ends the
     /// plugin's call.
@@ -99,7 +100,7 @@ pub struct FakePocketSync {
     /// How long the plugin has waited, in all.
     pub waited: Duration,
     /// The answers still to give, by method and URL.
-    responses: HashMap<(&'static str, String), VecDeque<Result<Response, String>>>,
+    responses: HashMap<(&'static str, String), VecDeque<Option<Response>>>,
 }
 
 #[cfg(test)]
@@ -111,15 +112,15 @@ impl FakePocketSync {
             status,
             body: body.into(),
         };
-        self.queue(method, url, Ok(response));
+        self.queue(method, url, Some(response));
     }
 
     /// Fails `method` requests to `url` without a response.
-    pub fn fail(&mut self, method: &'static str, url: &str, error: &str) {
-        self.queue(method, url, Err(error.into()));
+    pub fn fail(&mut self, method: &'static str, url: &str) {
+        self.queue(method, url, None);
     }
 
-    fn queue(&mut self, method: &'static str, url: &str, answer: Result<Response, String>) {
+    fn queue(&mut self, method: &'static str, url: &str, answer: Option<Response>) {
         self.responses
             .entry((method, url.into()))
             .or_default()
@@ -133,7 +134,7 @@ impl PocketSync for FakePocketSync {
         self.lines.push(line.into());
     }
 
-    fn send(&mut self, request: &Request) -> Result<Response, String> {
+    fn send(&mut self, request: &Request) -> Option<Response> {
         self.sent.push(request.clone());
         let answers = self
             .responses

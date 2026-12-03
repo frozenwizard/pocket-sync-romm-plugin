@@ -112,6 +112,18 @@ keys! {
     CopyingWithoutCore => "log.copying_without_core",
     SystemNotSynced => "log.system_not_synced",
     NoCore => "log.no_core",
+    NotJson => "problem.not_json",
+    EndsEarly => "problem.ends_early",
+    NotObject => "problem.not_object",
+    FieldMissing => "problem.field_missing",
+    BadValue => "problem.bad_value",
+    NotFound => "problem.not_found",
+    NotAllowed => "problem.not_allowed",
+    CardFull => "problem.card_full",
+    CardReadOnly => "problem.card_read_only",
+    SystemError => "problem.system_error",
+    UnknownError => "problem.unknown_error",
+    NoRun => "error.no_run",
 }
 
 /// The strings for one language.

@@ -43,7 +43,7 @@
     "server_file_not_saved": "Couldn't save the server address to romm-sync/server.json on the card.",
     "connecting": "Connecting to {host}…",
     "connected": "Connected to RomM {version}.",
-    "no_response": "No answer from {host}: {error}",
+    "no_response": "No answer from {host}.",
     "not_romm": "{host} doesn't answer as a RomM server does (HTTP {status}). Check the address in Options.",
     "romm_too_old": "RomM Sync needs RomM 5.4 or newer, and {host} has {version}.",
     "unexpected_answer": "{host} gave an answer RomM Sync didn't expect (HTTP {status}).",
@@ -86,5 +86,21 @@
     "copying_without_core": "Games for platforms without a core on this Pocket are copied too, as copy_games_without_core in romm-sync/server.json asks.",
     "system_not_synced": "{game}: RomM Sync doesn't sync {system} games.",
     "no_core": "{game}: this Pocket has no core for {platform}."
+  },
+  "problem": {
+    "not_json": "not valid JSON at line {line}, column {column}",
+    "ends_early": "the file ends early, at line {line}, column {column}",
+    "not_object": "the file isn't a JSON object, at line {line}, column {column}",
+    "field_missing": "`{field}` is missing, at line {line}, column {column}",
+    "bad_value": "`{field}` has a value RomM Sync can't use, at line {line}, column {column}",
+    "not_found": "the file or folder isn't there",
+    "not_allowed": "RomM Sync isn't allowed to read or write it",
+    "card_full": "the card is full",
+    "card_read_only": "the card is read-only: if it's in an SD adapter, check the adapter's lock switch",
+    "system_error": "error {code} reading or writing the card",
+    "unknown_error": "an error reading or writing the card"
+  },
+  "error": {
+    "no_run": "RomM Sync got an answer without a run going. Start RomM Sync again."
   }
 }

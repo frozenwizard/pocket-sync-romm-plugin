@@ -87,21 +87,60 @@ struct ServerFile {
     rest: Map<String, Value>,
 }
 
-/// Why a JSON file on the card can't be read: one of the plugin's, or a core's. Each says where the
-/// problem is and never quotes the file, so a token in it can't reach the log.
+/// Why a file on the card can't be read or written: one of the plugin's, or a core's. It says where
+/// the problem is and never holds the file's contents, so a token in it can't reach the log. `ui`
+/// puts it into words.
 #[derive(Debug, PartialEq)]
-pub enum ReadError {
-    /// Reading the file failed.
-    Io(String),
-    /// The file doesn't match its format.
-    Format(String),
+pub enum FileError {
+    /// Reading or writing the file failed.
+    Io(IoProblem),
+    /// The file doesn't match its format, at `line` and `column`, counted from 1.
+    Format {
+        problem: FormatProblem,
+        line: usize,
+        column: usize,
+    },
 }
 
-impl fmt::Display for ReadError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            ReadError::Io(reason) | ReadError::Format(reason) => reason.fmt(f),
-        }
+/// Why reading or writing a file failed, as far as the user can act on it. The system's own
+/// message isn't kept: it can't be translated.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum IoProblem {
+    NotFound,
+    /// RomM Sync isn't allowed to read or write it.
+    NotAllowed,
+    /// The card is full.
+    Full,
+    /// The card is read-only, as it is in an SD adapter with its lock switch on.
+    ReadOnly,
+    /// Anything else, with the system's error number when there is one. Inside Pocket Sync the
+    /// plugin runs on WASI, so the number is WASI's (29 is an I/O error), not the computer's.
+    Other(Option<i32>),
+}
+
+/// What's wrong with a file that doesn't match its format.
+#[derive(Debug, PartialEq)]
+pub enum FormatProblem {
+    NotJson,
+    EndsEarly,
+    /// The file isn't a JSON object.
+    NotObject,
+    /// A field it needs is missing. Holds the field's path, such as `core.metadata`.
+    Missing(String),
+    /// A field has a value RomM Sync can't use. Holds the field's path.
+    BadValue(String),
+}
+
+impl From<io::Error> for FileError {
+    fn from(error: io::Error) -> Self {
+        let problem = match error.kind() {
+            ErrorKind::NotFound => IoProblem::NotFound,
+            ErrorKind::PermissionDenied => IoProblem::NotAllowed,
+            ErrorKind::StorageFull => IoProblem::Full,
+            ErrorKind::ReadOnlyFilesystem => IoProblem::ReadOnly,
+            _ => IoProblem::Other(error.raw_os_error()),
+        };
+        FileError::Io(problem)
     }
 }
 
@@ -111,37 +150,28 @@ pub enum Recovered<T> {
     /// The file itself.
     File(T),
     /// Its backup, because the file was missing (`None`) or couldn't be read (why).
-    Backup(T, Option<ReadError>),
+    Backup(T, Option<FileError>),
 }
 
 /// Why `Card::read_with_backup` read neither a file nor its backup, naming the one to fix.
 #[derive(Debug, PartialEq)]
 pub enum Unreadable {
     /// The file can't be read, and its backup is missing or can't be read either.
-    File(ReadError),
+    File(FileError),
     /// The file is missing, and its backup can't be read.
-    Backup(ReadError),
+    Backup(FileError),
 }
 
 /// Why the Pocket has no ID. A new ID would make RomM see a different Pocket, so a `device.json`
 /// that's there is always left alone.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum PocketIdError {
     /// `device.json` is there but can't be read.
-    Unreadable(String),
+    Unreadable(FileError),
     /// `device.json` doesn't match its format. Nobody should edit it, so it's damaged.
-    Mismatch(String),
+    Mismatch(FileError),
     /// There was no `device.json`, and writing one failed.
-    NotSaved(io::Error),
-}
-
-impl fmt::Display for PocketIdError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            PocketIdError::Unreadable(reason) | PocketIdError::Mismatch(reason) => reason.fmt(f),
-            PocketIdError::NotSaved(error) => error.fmt(f),
-        }
-    }
+    NotSaved(FileError),
 }
 
 /// The Pocket's SD card, at the folder Pocket Sync gives the plugin.
@@ -176,21 +206,21 @@ impl Card {
                     .map_err(PocketIdError::NotSaved)?;
                 Ok(PocketId(file.pocket_id))
             }
-            Err(ReadError::Io(reason)) => Err(PocketIdError::Unreadable(reason)),
-            Err(ReadError::Format(reason)) => Err(PocketIdError::Mismatch(reason)),
+            Err(error @ FileError::Io(_)) => Err(PocketIdError::Unreadable(error)),
+            Err(error @ FileError::Format { .. }) => Err(PocketIdError::Mismatch(error)),
         }
     }
 
     /// The server's address, from `host` in `romm-sync/server.json`. `None` when there's no such
     /// file or it has no address in `host`. The error says why the file can't be read.
-    pub fn server_host(&self) -> Result<Option<String>, ReadError> {
+    pub fn server_host(&self) -> Result<Option<String>, FileError> {
         let file = self.read::<Map<String, Value>>(SERVER_FILE)?;
         Ok(text_field(file.as_ref(), "host"))
     }
 
     /// The sign-in in `romm-sync/server.json`, from `api_key` and `romm_device_id`. `None` unless
     /// both are there and make a sign-in that can be used (`SignIn::new`).
-    pub fn sign_in(&self) -> Result<Option<SignIn>, ReadError> {
+    pub fn sign_in(&self) -> Result<Option<SignIn>, FileError> {
         let file = self.read::<Map<String, Value>>(SERVER_FILE)?;
         let api_key = text_field(file.as_ref(), "api_key");
         let device_id = text_field(file.as_ref(), "romm_device_id");
@@ -201,14 +231,14 @@ impl Card {
 
     /// RomM's ID for the Pocket's device, from `romm_device_id` in `romm-sync/server.json`, even
     /// when there's no sign-in to go with it. `None` when there's none.
-    pub fn romm_device_id(&self) -> Result<Option<String>, ReadError> {
+    pub fn romm_device_id(&self) -> Result<Option<String>, FileError> {
         let file = self.read::<Map<String, Value>>(SERVER_FILE)?;
         Ok(text_field(file.as_ref(), "romm_device_id"))
     }
 
     /// Whether games for platforms without a core on the Pocket are copied too, from
     /// `copy_games_without_core` in `romm-sync/server.json`. False unless it's `true`.
-    pub fn copy_games_without_core(&self) -> Result<bool, ReadError> {
+    pub fn copy_games_without_core(&self) -> Result<bool, FileError> {
         let file = self.read::<Map<String, Value>>(SERVER_FILE)?;
         Ok(file
             .and_then(|file| file.get("copy_games_without_core")?.as_bool())
@@ -218,7 +248,7 @@ impl Card {
     /// Sets `host` in `romm-sync/server.json`, keeping the rest of the file, sign-in included. A
     /// missing file is created. One that can't be read is left alone, since it may hold the
     /// sign-in.
-    pub fn save_server_host(&self, host: &str) -> Result<(), String> {
+    pub fn save_server_host(&self, host: &str) -> Result<(), FileError> {
         self.change_server_file(|file| {
             file.insert("host".into(), host.into());
         })
@@ -226,7 +256,7 @@ impl Card {
 
     /// Sets `api_key` and `romm_device_id` in `romm-sync/server.json` to `sign_in`, keeping the
     /// rest of the file. One that can't be read is left alone.
-    pub fn save_sign_in(&self, sign_in: &SignIn) -> Result<(), String> {
+    pub fn save_sign_in(&self, sign_in: &SignIn) -> Result<(), FileError> {
         self.change_server_file(|file| {
             file.insert("api_key".into(), sign_in.api_key().into());
             file.insert("romm_device_id".into(), sign_in.device_id().into());
@@ -235,9 +265,9 @@ impl Card {
 
     /// Deletes `romm-sync/server.json`, the RomM address and sign-in, leaving the Pocket's ID. A
     /// missing file counts as deleted. The error says why it can't be deleted.
-    pub fn delete_server_file(&self) -> Result<(), String> {
+    pub fn delete_server_file(&self) -> Result<(), FileError> {
         match fs::remove_file(self.path(SERVER_FILE)) {
-            Err(error) if error.kind() != ErrorKind::NotFound => Err(error.to_string()),
+            Err(error) if error.kind() != ErrorKind::NotFound => Err(error.into()),
             _ => Ok(()),
         }
     }
@@ -247,10 +277,9 @@ impl Card {
     fn change_server_file(
         &self,
         change: impl FnOnce(&mut Map<String, Value>),
-    ) -> Result<(), String> {
+    ) -> Result<(), FileError> {
         let mut rest = self
-            .read::<Map<String, Value>>(SERVER_FILE)
-            .map_err(|error| error.to_string())?
+            .read::<Map<String, Value>>(SERVER_FILE)?
             .unwrap_or_default();
         change(&mut rest);
         let file = ServerFile {
@@ -259,20 +288,20 @@ impl Card {
             rest,
         };
         self.write(SERVER_FILE, &file)
-            .map_err(|error| error.to_string())
     }
 
     /// The JSON file `name` in the plugin's folder, or `None` if there's no such file.
-    fn read<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>, ReadError> {
+    fn read<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>, FileError> {
         read_json(&self.path(name))
     }
 
     /// Writes `file` as the JSON file `name` in the plugin's folder.
-    fn write(&self, name: &str, file: &impl Serialize) -> io::Result<()> {
+    fn write(&self, name: &str, file: &impl Serialize) -> Result<(), FileError> {
         let path = self.path(name);
         write_then(&path, ".part", &to_json(file), |part| {
             fs::rename(part, &path)
-        })
+        })?;
+        Ok(())
     }
 
     /// The JSON file `name` in the plugin's folder, or its backup, `<name>.bak`, when the file is
@@ -304,7 +333,7 @@ impl Card {
         &self,
         name: &str,
         file: &T,
-    ) -> io::Result<()> {
+    ) -> Result<(), FileError> {
         let path = self.path(name);
         let keep_old = matches!(self.read::<T>(name), Ok(Some(_)));
         write_then(&path, ".tmp", &to_json(file), |temporary| {
@@ -312,7 +341,8 @@ impl Card {
                 fs::rename(&path, self.path(&backup_name(name)))?;
             }
             fs::rename(temporary, &path)
-        })
+        })?;
+        Ok(())
     }
 
     /// Deletes the `.part` files a cut-off write left in the plugin's folder (Architecture §13,
@@ -341,11 +371,11 @@ impl Card {
 }
 
 /// The JSON file at `path`, or `None` if there's no such file.
-fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, ReadError> {
+fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, FileError> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(ReadError::Io(error.to_string())),
+        Err(error) => return Err(error.into()),
     };
     let mut file = json::Deserializer::from_slice(&bytes);
     let value = serde_path_to_error::deserialize(&mut file)
@@ -363,25 +393,29 @@ fn text_field(file: Option<&Map<String, Value>>, name: &str) -> Option<String> {
 
 /// Where `error` is in a file, and what kind of problem it is. `path` is the field being read, `.`
 /// for the whole file. The JSON parser's own message can quote a value from the file, which could
-/// be a token, so it's kept only for a missing field, where it names the field.
-fn describe(path: &str, error: json::Error) -> ReadError {
-    let place = format!("line {}, column {}", error.line(), error.column());
-    ReadError::Format(match error.classify() {
-        Category::Syntax | Category::Io => format!("not valid JSON at {place}"),
-        Category::Eof => format!("the file ends early, at {place}"),
+/// be a token, so only a missing field's name is taken from it.
+fn describe(path: &str, error: json::Error) -> FileError {
+    let problem = match error.classify() {
+        Category::Syntax | Category::Io => FormatProblem::NotJson,
+        Category::Eof => FormatProblem::EndsEarly,
         Category::Data => {
             let message = error.to_string();
             let missing = message
                 .strip_prefix("missing field `")
                 .and_then(|rest| rest.split_once('`'));
             match missing {
-                Some((field, _)) if path == "." => format!("`{field}` is missing, at {place}"),
-                Some((field, _)) => format!("`{path}.{field}` is missing, at {place}"),
-                None if path == "." => format!("the file isn't a JSON object, at {place}"),
-                None => format!("`{path}` has a value RomM Sync can't use, at {place}"),
+                Some((field, _)) if path == "." => FormatProblem::Missing(field.into()),
+                Some((field, _)) => FormatProblem::Missing(format!("{path}.{field}")),
+                None if path == "." => FormatProblem::NotObject,
+                None => FormatProblem::BadValue(path.into()),
             }
         }
-    })
+    };
+    FileError::Format {
+        problem,
+        line: error.line(),
+        column: error.column(),
+    }
 }
 
 /// The JSON the plugin writes for `file`.
@@ -596,7 +630,7 @@ mod tests {
             Ok(Some(Recovered::Backup(json!({"n": 1}), None)))
         );
         test_json::write_text(&folder.join("notes.json"), "{");
-        let broken = ReadError::Format("the file ends early, at line 1, column 1".into());
+        let broken = ends_early();
         assert_eq!(
             card.read_with_backup("notes.json"),
             Ok(Some(Recovered::Backup(json!({"n": 1}), Some(broken))))
@@ -610,11 +644,10 @@ mod tests {
         let folder = root.path().join(FOLDER);
         assert_eq!(card.read_with_backup::<Value>("notes.json"), Ok(None));
         test_json::write_text(&folder.join("notes.json"), "{");
-        let broken = || ReadError::Format("the file ends early, at line 1, column 1".into());
-        let unreadable = Err(Unreadable::File(broken()));
+        let unreadable = Err(Unreadable::File(ends_early()));
         assert_eq!(card.read_with_backup::<Value>("notes.json"), unreadable);
         test_json::write_text(&folder.join("notes.json.bak"), "[");
-        let unreadable = Err(Unreadable::File(broken()));
+        let unreadable = Err(Unreadable::File(ends_early()));
         assert_eq!(card.read_with_backup::<Value>("notes.json"), unreadable);
         // With the file missing, the backup is the one to fix.
         fs::remove_file(folder.join("notes.json")).unwrap();
@@ -859,6 +892,19 @@ mod tests {
         assert!(Card::new(root.path()).delete_server_file().is_err());
     }
 
+    /// What a file that's only `{` gives.
+    fn ends_early() -> FileError {
+        at(FormatProblem::EndsEarly, 1, 1)
+    }
+
+    fn at(problem: FormatProblem, line: usize, column: usize) -> FileError {
+        FileError::Format {
+            problem,
+            line,
+            column,
+        }
+    }
+
     // A value in the file could be a token, and errors go to the log.
     #[test]
     fn errors_say_where_the_problem_is_not_what_the_file_holds() {
@@ -868,24 +914,47 @@ mod tests {
         for (device_file_text, expected) in [
             (
                 format!(r#"{{"schema": "x", "pocket_id": "{id}"}}"#),
-                "`schema` has a value RomM Sync can't use, at line 1, column 14",
+                at(FormatProblem::BadValue("schema".into()), 1, 14),
             ),
             (
                 r#"{"schema": 1}"#.to_string(),
-                "`pocket_id` is missing, at line 1, column 13",
+                at(FormatProblem::Missing("pocket_id".into()), 1, 13),
             ),
-            ("{".to_string(), "the file ends early, at line 1, column 1"),
+            ("{".to_string(), ends_early()),
         ] {
             test_json::write_text(&device_file(&root), &device_file_text);
-            let error = card.pocket_id().unwrap_err().to_string();
-            assert_eq!(error, expected, "{device_file_text}");
+            let error = card.pocket_id().unwrap_err();
+            assert_eq!(
+                error,
+                PocketIdError::Mismatch(expected),
+                "{device_file_text}"
+            );
         }
 
         test_json::write_text(&server_file(&root), r#""rmm_secret123""#);
-        let error = card.server_host().unwrap_err().to_string();
-        assert_eq!(error, "the file isn't a JSON object, at line 1, column 15");
+        let error = card.server_host().unwrap_err();
+        assert_eq!(error, at(FormatProblem::NotObject, 1, 15));
         test_json::write_text(&server_file(&root), r#"{"api_key": "rmm_secret123",}"#);
-        let error = card.server_host().unwrap_err().to_string();
-        assert_eq!(error, "not valid JSON at line 1, column 29");
+        let error = card.server_host().unwrap_err();
+        assert_eq!(error, at(FormatProblem::NotJson, 1, 29));
+        assert!(!format!("{error:?}").contains("rmm_"), "{error:?}");
+    }
+
+    #[test]
+    fn io_errors_are_sorted_into_what_the_user_can_do_about_them() {
+        for (error, problem) in [
+            (ErrorKind::NotFound.into(), IoProblem::NotFound),
+            (ErrorKind::PermissionDenied.into(), IoProblem::NotAllowed),
+            (ErrorKind::StorageFull.into(), IoProblem::Full),
+            (ErrorKind::ReadOnlyFilesystem.into(), IoProblem::ReadOnly),
+            (
+                io::Error::from_raw_os_error(1234),
+                IoProblem::Other(Some(1234)),
+            ),
+            (io::Error::other("no number"), IoProblem::Other(None)),
+        ] {
+            let error: io::Error = error;
+            assert_eq!(FileError::from(error), FileError::Io(problem));
+        }
     }
 }

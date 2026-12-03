@@ -86,8 +86,8 @@ impl fmt::Debug for SignIn {
 #[derive(Debug, PartialEq)]
 pub enum RequestError {
     /// The request failed without a response. A refused connection or a bad certificate ends the
-    /// call instead, so this is rare.
-    NoResponse(String),
+    /// call instead, so this is rare. Extism's reason isn't kept: it can't be translated.
+    NoResponse,
     /// RomM answered with a status or a body the plugin didn't expect. Holds the HTTP status.
     Unexpected(u16),
 }
@@ -266,7 +266,7 @@ pub fn base_url(host: &str) -> Option<BaseUrl> {
 
 /// Sends `request`, failing with `NoResponse` when no response arrives.
 fn send(pocket_sync: &mut impl PocketSync, request: &Request) -> Result<Response, RequestError> {
-    pocket_sync.send(request).map_err(RequestError::NoResponse)
+    pocket_sync.send(request).ok_or(RequestError::NoResponse)
 }
 
 /// Reads `response`'s JSON body, failing with `Unexpected` when it isn't the shape expected.
@@ -564,12 +564,10 @@ mod tests {
     #[test]
     fn connecting_fails_without_a_response() {
         let mut pocket_sync = FakePocketSync::default();
-        pocket_sync.fail("GET", HEARTBEAT, "out of memory");
+        pocket_sync.fail("GET", HEARTBEAT);
         assert_eq!(
             connect(&mut pocket_sync, &base("https://example.com/romm")),
-            Err(ConnectError::Request(RequestError::NoResponse(
-                "out of memory".into()
-            )))
+            Err(ConnectError::Request(RequestError::NoResponse))
         );
     }
 

@@ -1,8 +1,10 @@
 //! The messages exchanged with Pocket Sync, and the questions in them.
 
+mod problems;
 mod strings;
 
 use extism_pdk::{FromBytes, Json, ToBytes};
+pub use problems::file_error;
 use serde::{Deserialize, Serialize};
 pub use strings::{Key, Strings};
 
