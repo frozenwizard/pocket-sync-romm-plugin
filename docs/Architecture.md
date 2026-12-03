@@ -179,7 +179,7 @@ Whichever copy isn't chosen is kept ([10.5](#105-conflicts-and-keeping-the-other
 
 **Options**, on the first screen, works before connecting, so a run that ended on a bad address can still reach it:
 - **Change server address:** asks for the new address, saves it in `server.json` (keeping the rest of the file, the sign-in included) and connects. A server that moved accepts the sign-in, so there's no pairing again. A different server rejects it, so Connect pairs, and the device ID pairing returns differs from the saved one, which is asked about before anything is saved ([13](#13-safety-rules), rule 8). Editing `server.json` by hand works too; the plugin reads it again each time it's needed.
-- **Unpair:** asks first, then checks the server (heartbeat), deletes the Pocket's device in RomM, and deletes `server.json`, so the next step asks for an address and pairs. From M2 the question also says how many games it removes ([13](#13-safety-rules), rule 5), and Unpair removes the games RomM Sync put on the Pocket and deletes `manifest.json`, whose device ID would otherwise trip rule 8 after pairing again. The Pocket keeps `device.json` (its ID) and its saves.
+- **Unpair:** asks first, then checks the server (heartbeat), deletes the Pocket's device in RomM, and deletes `server.json`, so the next step asks for an address and pairs. From M2 the question also says how many games it removes ([13](#13-safety-rules), rule 5), and Unpair removes the games RomM Sync put on the Pocket and deletes `manifest.json` and its backup, whose device ID would otherwise trip rule 8 after pairing again. The Pocket keeps `device.json` (its ID) and its saves.
   - When RomM doesn't delete the device (it doesn't accept the sign-in, pairing didn't grant `devices.write`, or the device isn't the sign-in's), the plugin says why and how to clean up by hand (in RomM, and by deleting `server.json`), changes nothing on the Pocket, and goes back to Options.
   - When RomM deleted the device but `server.json` can't be deleted, the run stops and says to delete it by hand.
   - A Pocket with no address or no sign-in isn't paired, so there's nothing to unpair.
@@ -273,6 +273,7 @@ Every file has a `schema` number, so a later plugin can tell an older file. `dev
           "md5": "…",
           "romm_file_id": 5678,
           "romm_file_name": "Metroid Fusion (USA).zip",
+          "romm_file_size": 4891234,
           "romm_file_md5": "…",
           "source": "zip-member"
         }
@@ -290,11 +291,12 @@ Every file has a `schema` number, so a later plugin can tell an older file. `dev
 }
 ```
 
-- Keyed by RomM game ID; every lookup is by ID, never by name. `name` and `platform` are kept for logs, renames and recovery.
-- `md5` is the file as written to the card; `romm_file_md5` is RomM's file, which differs when the game was unzipped. `romm_file_name` spots a rename in RomM.
+- Keyed by RomM game ID; every lookup is by ID, never by name. `name` and `platform` (the Pocket platform) are kept for logs, renames and recovery.
+- `size` and `md5` are the file as written to the card; `romm_file_size` and `romm_file_md5` are RomM's file, which differ when the game was unzipped. `romm_file_md5` is `null` when RomM has no hash for the file. `romm_file_name` spots a rename in RomM ([9.3](#93-planning)). `source` is `file` when RomM's file was copied as it is, and `zip-member` when the card file was unpacked from RomM's zip.
 - `save` is missing until the game has a synced save. If the save file is deleted on the Pocket, the record stays, so the plugin knows it was deleted rather than never made ([10.3](#103-decisions)). When the game is removed, the whole entry goes, save record included.
 - `revision` goes up on every write, so a computer can tell whether a cached copy is current.
-- Written to `manifest.json.tmp`, then the old file is renamed to `manifest.json.bak` and the new one renamed into place. On load, a missing or broken `manifest.json` falls back to `.bak`.
+- Written to `manifest.json.tmp`, then the old file is renamed to `manifest.json.bak` and the new one renamed into place. An old file that can't be read isn't kept, so the backup stays the last good copy. On load, a missing or broken `manifest.json` falls back to `.bak`. When neither can be read, Sync now stops and leaves both alone.
+- A Pocket without one gets one at its first Sync now, with `server.json`'s `romm_device_id`, so the card says which device its games are recorded with.
 - Written every few games, right after every save upload, download or deletion, and at the end of a run. Writing after each save change means a cut-off run never mistakes the plugin's own upload for a change in RomM.
 
 ### 7.2 On the computer (`host/`)
@@ -386,7 +388,7 @@ A mapping table (data in the plugin, with tests) turns RomM's system into the Po
 
 ### 9.2 Choosing what to copy
 
-For each game:
+For each game with a file on the server (physical and missing games are skipped first, [9.3](#93-planning)):
 
 1. Take its files in the `game` category (or uncategorised), ignoring manuals and other documents.
 2. Find the extensions the core accepts in the core's `data.json`.
@@ -405,12 +407,21 @@ Inputs: the Pocket collection's games (with files), the manifest, the card, the 
 | In the collection, not in the manifest, nothing at the target path | **Add** |
 | In the collection, not in the manifest, an identical file (size and MD5 match RomM's) at the target path | **Adopt**: record it as managed without copying |
 | In the collection, not in the manifest, a different file at the target path | **Skip**, with a reason ("A different file is already at …") |
-| In both, RomM's file hash differs from `romm_file_md5` | **Update**: replace the file on the card |
-| In both, same hash, RomM's file name changed | **Rename** the game file and its save on the card, no copy. The save record's path changes too, even if the save file is gone |
+| In both, RomM's file hash differs from `romm_file_md5`, or, when either has no hash, its size differs from `romm_file_size` | **Update**: replace the file on the card, whatever its name |
+| In both, same hash, RomM's file name changed | **Rename** the game file and its save on the card, no copy. The save record's path changes too, even if the save file is gone. Unless both sides have a hash, the file can't be shown to be the same, so a new name is an **Update** |
+| In both, only the game's name changed in RomM | Refresh `name` in the manifest; nothing on the card changes |
 | In the manifest, not in the collection, card file still matches | **Remove**, unless its save conflict was skipped this run (**Hold**: removed once the conflict is answered) |
 | In the manifest, not in the collection, card file changed by hand | Drop it from the manifest and leave the file alone |
 | In the manifest, card file missing (deleted on the Pocket or by hand) | **Re-add**, listed separately in the confirmation so the user notices |
+| A physical game in RomM (one with no file), or one whose file is missing on the server | **Skip**, with a reason. A copy already on the card and its manifest record stay as they are: the game is still in the collection, so it isn't removed |
 | No core for its system, or no suitable file | **Skip**, with a reason |
+
+How RomM reports a changed file:
+
+- A file renamed or moved on RomM's disk keeps its game, with a new `file_name`: a scan matches it to the game by its CRC, MD5 and SHA-1. With hashing turned off in RomM, it becomes a new game instead.
+- A different dump under a new name becomes a new game with a new ID, synced once it's in the collection. The old game is flagged missing until it's taken out of the collection.
+- A physical game never gets a file. Adding the game's file to RomM makes a separate game, which has to be added to the collection.
+- A scan flags a game missing when it can't find the game's file, such as on a share that wasn't mounted, and clears the flag when a later scan finds it. That's why a missing game is skipped, never removed.
 
 Adopting reads the existing file back from the card once to hash it. That's acceptable for cartridge-sized files, and it only happens the first time.
 
@@ -423,7 +434,7 @@ The plugin can't see the card's free space. The confirmation shows the total to 
 For each game to add or update:
 
 1. **Download** into `host/tmp/<rom_id>/`, in pieces of up to 32 MB with `Range`, appending to one file and logging progress. A piece that fails is retried a few times before the game is marked failed.
-2. **Check** size and hash against RomM's file details.
+2. **Check** size, and the hash when RomM has one, against RomM's file details.
 3. **Unpack** if needed, and check the unpacked file against `archive_members`.
 4. **Copy to the card** as `<name>.part`, in large sequential writes, then rename to the final name.
 5. **Record** the file in the manifest (in memory; written every few games).
@@ -578,7 +589,7 @@ Menu ──Exit──► Exit
    - **Pair as new device** saves the new sign-in and starts fresh with it. (M2) `collection` is cleared and the manifest's game records are cleared (the files become unmanaged and are never deleted), so matching files are adopted again on the next plan.
    - **Unpair** asks first, then unpairs as Options does ([5.5](#55-options-and-settings)) with the new sign-in, so it deletes the new device in RomM. Cancel on that question comes back to this one.
    - **Cancel** saves nothing and offers Connect again. The new device stays in RomM, and the next Connect asks again.
-   - (M2) A manifest whose `romm_device_id` differs from `server.json`'s (a run cut off before the manifest was cleared, or a hand edit) gets the same question, with the sign-in in `server.json`. Nothing syncs until the user chooses.
+   - (M2) A manifest whose `romm_device_id` differs from `server.json`'s (a run cut off before the manifest was cleared, or a hand edit) gets the same question, with the sign-in in `server.json`. Nothing syncs until the user chooses. A manifest with no games has nothing to mix up, so it takes `server.json`'s device ID instead.
 9. **Tokens never appear in logs.** An error about one of the plugin's files says where the problem is (line, column and field) and never quotes the file.
 
 ## 14. Performance
@@ -673,6 +684,8 @@ Each milestone is small, tested commits, with its tests passing before the next 
 3. **Install request expiry:** a README note for now; revisit if users lose requests.
 4. **Shared saves:** convert in the plugin or through RomM's sigil; which Game Boy layout to write (gambatte, used by Rommarch and the web player, or mGBA, used by RomP); whether sharing is a per-Pocket setting; how conflicts with libretro clients work in `autosave`. Also confirm whether the Pocket's timestamp is UTC or local time.
 5. **Mappings and cores:** RomM's system names for PC Engine and the later cartridge systems; core quirks such as PC Engine's MB128 save size.
+6. **A game updated under a new file name:** its save is named after the old file. Should the save follow the game, which suits a new revision though saves aren't always compatible between versions, or start empty? Decide with save sync (M4).
+7. **Files RomM didn't hash:** Adopt ([9.3](#93-planning)) and recovery after a cut-off run ([13](#13-safety-rules), rule 4) need RomM's MD5 to match the card file's. With hashing off in RomM, or on a platform RomM doesn't hash, should the plugin trust the size, or never adopt and download again? RomM also lists no `archive_members` then, so a zip can't be looked into before downloading ([9.2](#92-choosing-what-to-copy), step 4). Decide with M3.
 
 ## 20. References
 

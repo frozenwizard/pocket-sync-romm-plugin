@@ -1,6 +1,6 @@
 # RomM API
 
-**Status:** research notes, 2026-11-19. Read from RomM's source (`rommapp/romm` at `c9d06c8`, 2026-11-19) and RomP's client (`RompEmu/RomP` at `1f16682`, 2026-11-15). Nothing here was called against a live server. Covers every endpoint RomP calls and every endpoint [Architecture.md §8](../Architecture.md#8-romm-api-used) plans for the plugin. RomM has 292 routes in all; the rest are in the OpenAPI spec.
+**Status:** research notes, 2026-11-19; physical, missing and renamed games and empty hashes added 2026-11-28. Read from RomM's source (`rommapp/romm` at `c9d06c8`, 2026-11-19) and RomP's client (`RompEmu/RomP` at `1f16682`, 2026-11-15). Nothing here was called against a live server. Covers every endpoint RomP calls and every endpoint [Architecture.md §8](../Architecture.md#8-romm-api-used) plans for the plugin. RomM has 292 routes in all; the rest are in the OpenAPI spec.
 
 ## Summary
 
@@ -8,7 +8,7 @@
 - **Auth:** a bearer client token (`rmm_…`) from device pairing. Each endpoint needs one or more permissions (scopes).
 - **Shapes:** JSON in and out, except uploads (multipart, with the metadata in the query string, not the form) and file content (raw bytes).
 - **RomP** calls 46 routes plus one Socket.IO channel. The plugin needs 20 of those routes: 14 in v1, 4 more for M6 and 2 later.
-- **What clients get wrong:** `/api/roms` returns heavy extras unless told not to; `updated_after` is strict and its `+00:00` must be escaped; collections take multipart forms and `PUT` replaces the whole membership; save calls with a `device_id` need `devices.*` as well as `assets.*`. Details in [Gotchas](#gotchas).
+- **What clients get wrong:** `/api/roms` returns heavy extras unless told not to; `updated_after` is strict and its `+00:00` must be escaped; collections take multipart forms and `PUT` replaces the whole membership; save calls with a `device_id` need `devices.*` as well as `assets.*`; a hash RomM didn't compute is `""`; physical and missing games come back in game lists. Details in [Gotchas](#gotchas).
 
 ## OpenAPI
 
@@ -236,6 +236,7 @@ That's RomP's request (`client.rs:208-224`, `pairing.rs:4-18`). The plugin asks 
 | `with_provider_metadata` | **true** | When false, the per-provider metadata blobs (`igdb_metadata`, `ss_metadata`, …) come back `null` |
 | `with_files` | false | Include each game's `files` |
 | Filters | none | `platform_ids`, `collection_id`, `smart_collection_id`, `virtual_collection_id`, `search_term`, `last_played`, `statuses`, `favorite`, `group_by_meta_id`, `genres`, `regions`, … |
+| `missing`, `physical` | none | `true` keeps only, `false` leaves out, games whose file is missing or physical games; unset includes both (`rom_filters.py:167-174`) |
 
 RomP's library page (`client.rs:273-292`):
 
@@ -270,13 +271,20 @@ Response:
 - **Identity:** `id`, `platform_id`, `platform_slug`, `platform_fs_slug`, `platform_display_name`, `name` (may be `null`; RomP falls back to the file name without its extension), `slug`.
 - **File:** `fs_name`, `fs_name_no_tags`, `fs_name_no_ext`, `fs_extension`, `fs_path`, `fs_size_bytes`, `has_simple_single_file`, `has_nested_single_file`, `has_multiple_files`, `crc_hash`, `md5_hash`, `sha1_hash`.
 - **Files:** `files`, an array of `RomFileSchema`, filled only with `with_files=true`.
+- **On disk:** `is_physical` (added by hand, with no file), `missing_from_fs` (the last scan didn't find its file), and `has_file_on_disk` (neither of those). See [Physical, missing and renamed games](#physical-missing-and-renamed-games).
 - **Changes:** `created_at`, `updated_at`.
 - **Artwork:** `path_cover_small`, `path_cover_large`, `merged_screenshots`. These are server paths under `/assets/romm/resources/…`; fetch them relative to the base URL.
 - **The user's own data:** `rom_user` (`last_played`, `now_playing`, `backlogged`, `status`, `is_main_sibling`, `rating`, …).
-- **Versions of the same game:** `sibling_roms` (`id`, `name`, `is_main_sibling`).
+- **Versions of the same game:** `sibling_roms` (`id`, `name`, `fs_name_no_tags`, `fs_name_no_ext`, `is_main_sibling`): the games on the same platform matched to the same metadata ID (IGDB, ScreenScraper, …). They don't say whether a sibling has a file.
 - **Metadata:** `metadatum` (genres, companies, release date, rating), and provider IDs (`igdb_id`, `ss_id`, `ra_id`, …).
 
-**`RomFileSchema`:** `id`, `rom_id`, `file_name`, `file_path`, `file_size_bytes`, `full_path`, `is_top_level`, `crc_hash`, `md5_hash`, `sha1_hash`, `ra_hash`, `archive_members` (`[{name, size, crc_hash, md5_hash, sha1_hash}]` for archives, else `null`), and `category` (`game`, `dlc`, `hack`, `manual`, `patch`, `update`, `translation`, …).
+**`RomFileSchema`:** `id`, `rom_id`, `file_name`, `file_path`, `file_size_bytes`, `full_path`, `is_top_level`, `crc_hash`, `md5_hash`, `sha1_hash`, `ra_hash`, `archive_members` (`[{name, size, crc_hash, md5_hash, sha1_hash}]` for archives, else `null`), and `category` (`game`, `dlc`, `hack`, `manual`, `patch`, `update`, `translation`, …). `category` comes from the top folder the file is in within the game's folder: a file at the top, or a game that's a single file, is `game`, and one in a folder that isn't a category (`Extras/`) is `null` (`rom.py:327-334`). From 5.5 a patch format (`.ips`, `.bps`…) is always `patch`. A file has no missing flag of its own; only the game does.
+
+### Physical, missing and renamed games
+
+- **Physical games** (RomM 5) are added by hand with `POST /api/roms/physical`, to catalogue a copy someone owns. They have `is_physical: true`, no files, and an `fs_path` ending in `.physical` that never exists on disk (`handler/scan_handler.py:91-110`). Nothing turns `is_physical` off: scanning the game's file makes a separate game with its own ID, a sibling when both are matched to the same metadata.
+- **Missing games:** before reading new files, a platform scan flags every game whose file it can't find with `missing_from_fs: true`, and it clears the flag when a later scan finds the file (`endpoints/sockets/scan.py:1040-1045`, `mark_missing_roms` in `handler/database/roms_handler.py:2567`). An unmounted share flags a whole platform. Physical games are never flagged. A missing game keeps its file rows and hashes, but its files can't be downloaded.
+- **Renames:** a new file whose CRC, MD5 and SHA-1 all match a missing game is moved onto that game, which keeps its ID, collections and notes (`endpoints/sockets/scan.py:690-712`, `get_matching_missing_rom` in `handler/database/roms_handler.py:3984`). Without all three hashes, as with hashing turned off, a renamed file becomes a new game, and so does a different dump.
 
 ### One game
 
@@ -483,6 +491,8 @@ These exist from RomM 5.4 on; older servers answer `404`, which RomP treats as "
 8. **Defaults RomP restates:** `optimistic=true` on save downloads and `purpose=download` on game files are already the defaults.
 9. **Length limits:** `slot` 255, `emulator` 50, install `reason` 500.
 10. **Endpoints differ by version:** 5.4 added notifications, installs, `content_hash` on uploads and `POST /api/saves/{id}/downloaded`. On older servers check the heartbeat version, or treat `404` as "not supported".
+11. **No hash is `""`, not `null`.** RomM stores an empty string for each hash it didn't compute: with `filesystem.skip_hash_calculation: true` in its config, on platforms in `NON_HASHABLE_PLATFORMS` (Switch, PS3 to PS5, PC and the like; no cartridge systems), and for 0-byte files (`handler/filesystem/roms_handler.py:86, 221-231`). Older rows can be `null`. Treat both as no hash.
+12. **Physical and missing games come back by default.** Read `is_physical` and `missing_from_fs` on each game, and skip those games. Don't leave them out with `physical=false&missing=false`: a game is flagged missing when a scan can't find its file, such as on a share that wasn't mounted, so leaving it out makes it look gone from the collection, and the plugin would remove it from the Pocket.
 
 ## Compared with Architecture.md §8
 

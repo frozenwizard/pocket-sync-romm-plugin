@@ -97,6 +97,11 @@ keys! {
     ReadingCollection => "log.reading_collection",
     NoCollection => "log.no_collection",
     CollectionGames => "log.collection_games",
+    ManifestUnreadable => "log.manifest_unreadable",
+    ManifestBackupUnreadable => "log.manifest_backup_unreadable",
+    ManifestFromBackup => "log.manifest_from_backup",
+    ManifestOtherDevice => "log.manifest_other_device",
+    ManifestNotSaved => "log.manifest_not_saved",
 }
 
 /// The strings for one language.

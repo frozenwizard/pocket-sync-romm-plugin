@@ -3,7 +3,8 @@
 
 use std::time::Duration;
 
-use crate::card::{Card, PocketId, PocketIdError, ReadError};
+use crate::card::{Card, PocketId, PocketIdError, ReadError, Recovered, Unreadable};
+use crate::manifest::{self, DeviceMatch, Manifest};
 use crate::pocket_sync::PocketSync;
 use crate::romm::pairing::{self, Paired, Permission, Poll, StartError};
 use crate::romm::{
@@ -520,9 +521,9 @@ fn unpair_with(
     ui::server(strings, None)
 }
 
-/// For now, checks the server, logs each game in the `Analogue Pocket` collection with its own
-/// files, and shows the menu again. Goes back to Connect when the Pocket isn't paired, the server
-/// can't be used or RomM rejects the sign-in.
+/// For now, opens the manifest, checks the server, logs each game in the `Analogue Pocket` collection
+/// with its own files, and shows the menu again. Goes back to Connect when the Pocket isn't paired,
+/// the server can't be used or RomM rejects the sign-in.
 fn sync_now(run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
     let strings = &run.strings;
     let (host, sign_in) = match saved_server(run, pocket_sync) {
@@ -532,6 +533,10 @@ fn sync_now(run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
             return server_question(run, pocket_sync);
         }
         Err(end) => return end,
+    };
+    // The card's files come first (Architecture §5.2, step 1). Planning reads the manifest.
+    let Some(_manifest) = open_manifest(run, &sign_in, pocket_sync) else {
+        return ui::menu(strings);
     };
     let Some(base) = check_server(strings, &host, pocket_sync) else {
         return ui::connect(strings, &host);
@@ -563,6 +568,53 @@ fn sync_now(run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
         pocket_sync.log(&format!("{game:#?}"));
     }
     ui::menu(strings)
+}
+
+/// The manifest, for syncing with `sign_in`'s device. A Pocket without one gets one, saved at once
+/// so the card says which device its games are recorded with. `None`, once the log says why, when
+/// it can't be read or saved, or holds another device's games (Architecture §13, rule 8): for now
+/// that only stops the sync, and resolving it comes later.
+fn open_manifest(
+    run: &Run,
+    sign_in: &SignIn,
+    pocket_sync: &mut impl PocketSync,
+) -> Option<Manifest> {
+    let strings = &run.strings;
+    let device_id = sign_in.device_id();
+    let (mut manifest, mut changed) = match manifest::load(&run.card) {
+        Ok(Some(Recovered::File(manifest))) => (manifest, false),
+        Ok(Some(Recovered::Backup(manifest, broken))) => {
+            pocket_sync.log(strings.get(Key::ManifestFromBackup));
+            if let Some(error) = broken {
+                pocket_sync.log(&error.to_string());
+            }
+            (manifest, false)
+        }
+        Ok(None) => (Manifest::new(device_id), true),
+        Err(unreadable) => {
+            let (key, error) = match unreadable {
+                Unreadable::File(error) => (Key::ManifestUnreadable, error),
+                Unreadable::Backup(error) => (Key::ManifestBackupUnreadable, error),
+            };
+            pocket_sync.log(strings.get(key));
+            pocket_sync.log(&error.to_string());
+            return None;
+        }
+    };
+    match manifest.match_device(device_id) {
+        DeviceMatch::Same => {}
+        DeviceMatch::Moved => changed = true,
+        DeviceMatch::Other => {
+            pocket_sync.log(strings.get(Key::ManifestOtherDevice));
+            return None;
+        }
+    }
+    if changed && let Err(error) = manifest::save(&run.card, &mut manifest) {
+        pocket_sync.log(strings.get(Key::ManifestNotSaved));
+        pocket_sync.log(&error);
+        return None;
+    }
+    Some(manifest)
 }
 
 /// Says why RomM at `host` didn't list what Sync now asked for. Goes back to Connect, which pairs
@@ -649,12 +701,15 @@ fn request_error(strings: &Strings, host: &str, error: RequestError) -> String {
 mod tests {
     use super::*;
     use crate::card;
+    use crate::card::test_json;
     use crate::pocket_sync::FakePocketSync;
     use crate::romm::pairing::{
         BACKOFF, POLL_INTERVAL, test_init_response, test_token_response, viewer_permissions,
     };
     use crate::romm::{test_error_response, test_sign_in};
+    use extism_pdk::json::json;
     use std::fs;
+    use std::path::PathBuf;
     use tempfile::TempDir;
 
     const HOST: &str = "https://romm.example.com";
@@ -1532,6 +1587,110 @@ mod tests {
         let needs = ("permissions", "platforms.read, roms.read, collections.read");
         let off = english().fill(Key::GamesOff, &[needs]);
         assert_eq!(pocket_sync.lines.last(), Some(&off));
+    }
+
+    const POCKET_COLLECTION: &str = r#"[{"id": 7, "name": "Analogue Pocket"}]"#;
+
+    /// The manifest, or its backup (`.bak`), on the card at `root`.
+    fn manifest_file(root: &TempDir, suffix: &str) -> PathBuf {
+        test_json::file(root, &format!("manifest.json{suffix}"))
+    }
+
+    /// Answers Connect, then Sync now, on the card at `root`, with Tetris in the Pocket collection.
+    /// Returns the last question and what Pocket Sync saw.
+    fn sync_now_on(root: &TempDir) -> (PluginMessage, FakePocketSync) {
+        let mut pocket_sync = romm_with_collections(POCKET_COLLECTION);
+        let question = play(root, &mut pocket_sync, &["Connect", "Sync now"]);
+        (question, pocket_sync)
+    }
+
+    #[test]
+    fn sync_now_gives_a_pocket_without_a_manifest_one_for_its_device() {
+        let root = signed_in_card();
+        let (question, _) = sync_now_on(&root);
+        assert_eq!(question, ui::menu(&english()));
+        assert_eq!(
+            test_json::read(&manifest_file(&root, "")),
+            json!({"schema": 1, "revision": 1, "romm_device_id": "c1a2", "games": {}})
+        );
+    }
+
+    #[test]
+    fn sync_now_moves_a_manifest_without_games_to_the_pockets_device() {
+        let root = signed_in_card();
+        let before = json!({"schema": 1, "revision": 4, "romm_device_id": "b7e9", "games": {}});
+        test_json::write(&manifest_file(&root, ""), &before);
+        sync_now_on(&root);
+        assert_eq!(
+            test_json::read(&manifest_file(&root, "")),
+            json!({"schema": 1, "revision": 5, "romm_device_id": "c1a2", "games": {}})
+        );
+    }
+
+    #[test]
+    fn sync_now_stops_at_another_devices_games_and_leaves_them_alone() {
+        let root = signed_in_card();
+        let tetris = json!({
+            "path": "Assets/gb/common/Tetris (World).gb",
+            "size": 32768,
+            "md5": "982ed5d2b12a0377eb14bcdc4123744e",
+            "romm_file_id": 31,
+            "romm_file_name": "Tetris (World).gb",
+            "romm_file_size": 32768,
+            "romm_file_md5": "982ed5d2b12a0377eb14bcdc4123744e",
+            "source": "file"
+        });
+        let game = json!({"name": "Tetris", "platform": "gb", "files": [tetris], "added_at": "x"});
+        let before =
+            json!({"schema": 1, "revision": 4, "romm_device_id": "b7e9", "games": {"12": game}});
+        test_json::write(&manifest_file(&root, ""), &before);
+        let (question, pocket_sync) = sync_now_on(&root);
+        assert_eq!(question, ui::menu(&english()));
+        let other = english().get(Key::ManifestOtherDevice).to_string();
+        assert_eq!(pocket_sync.lines.last(), Some(&other));
+        assert_eq!(test_json::read(&manifest_file(&root, "")), before);
+    }
+
+    #[test]
+    fn sync_now_stops_at_a_manifest_it_cant_read_before_asking_romm_and_leaves_it_alone() {
+        let root = signed_in_card();
+        test_json::write_text(&manifest_file(&root, ""), "{");
+        let (question, pocket_sync) = sync_now_on(&root);
+        assert_eq!(question, ui::menu(&english()));
+        let lines = &pocket_sync.lines;
+        let unreadable = english().get(Key::ManifestUnreadable).to_string();
+        let reason = "the file ends early, at line 1, column 1".to_string();
+        assert_eq!(lines[lines.len() - 2..], [unreadable, reason]);
+        assert!(pocket_sync.sent.iter().all(|sent| sent.url != COLLECTIONS));
+        assert_eq!(fs::read_to_string(manifest_file(&root, "")).unwrap(), "{");
+        assert!(!manifest_file(&root, ".bak").exists());
+    }
+
+    #[test]
+    fn sync_now_names_the_backup_when_its_the_file_it_cant_read() {
+        let root = signed_in_card();
+        test_json::write_text(&manifest_file(&root, ".bak"), "{");
+        let (_, pocket_sync) = sync_now_on(&root);
+        let lines = &pocket_sync.lines;
+        let unreadable = english().get(Key::ManifestBackupUnreadable).to_string();
+        let reason = "the file ends early, at line 1, column 1".to_string();
+        assert_eq!(lines[lines.len() - 2..], [unreadable, reason]);
+        assert!(!manifest_file(&root, "").exists());
+    }
+
+    #[test]
+    fn sync_now_uses_the_manifests_backup_when_it_cant_read_the_manifest() {
+        let root = signed_in_card();
+        test_json::write_text(&manifest_file(&root, ""), "{");
+        let backup = json!({"schema": 1, "revision": 3, "romm_device_id": "c1a2", "games": {}});
+        test_json::write(&manifest_file(&root, ".bak"), &backup);
+        let (question, pocket_sync) = sync_now_on(&root);
+        assert_eq!(question, ui::menu(&english()));
+        let lines = &pocket_sync.lines;
+        let from_backup = english().get(Key::ManifestFromBackup).to_string();
+        let at = lines.iter().position(|line| *line == from_backup);
+        let reason = &lines[at.expect("the backup's use is logged") + 1];
+        assert_eq!(reason, "the file ends early, at line 1, column 1");
     }
 
     #[test]

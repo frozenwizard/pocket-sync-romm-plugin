@@ -5,8 +5,8 @@ pub mod pairing;
 use std::fmt;
 
 use extism_pdk::json;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer};
 use url::Url;
 
 use crate::pocket_sync::{PocketSync, Request, Response};
@@ -173,6 +173,8 @@ pub struct GameFile {
     pub id: u64,
     pub file_name: String,
     pub file_size_bytes: u64,
+    /// `None` when RomM has no hash for the file.
+    #[serde(default, deserialize_with = "non_empty")]
     pub md5_hash: Option<String>,
     /// `game`, `dlc`, `hack`, `manual`…, or `None` when uncategorised.
     pub category: Option<String>,
@@ -183,8 +185,10 @@ pub struct GameFile {
 impl GameFile {
     /// Whether it may be the game itself rather than a manual, DLC, patch or other extra: the first
     /// filter of Architecture §9.2, before the extensions the core accepts. RomM categorises a file
-    /// by the top folder it's in within a game's folder, so a game that's a single file, a file at
-    /// the top of a game's folder, or one in a folder such as `Extras/`, has no category.
+    /// by the top folder it's in within a game's folder: a game that's a single file, or a file at
+    /// the top of a game's folder, is `game`, and one in a folder such as `Extras/` has none. From
+    /// RomM 5.5 a patch (`.ips`, `.bps`…) is `patch` wherever it is; before, one at the top is
+    /// `game`, and the extension filter drops it.
     pub fn is_game(&self) -> bool {
         matches!(self.category.as_deref(), None | Some("game"))
     }
@@ -192,11 +196,24 @@ impl GameFile {
 
 /// A file inside an archive.
 #[derive(Debug, Deserialize)]
-#[expect(dead_code, reason = "only logged until Sync now plans from it")]
+// The tests read every field.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "only logged until Sync now plans from it")
+)]
 pub struct ArchiveMember {
     pub name: String,
     pub size: u64,
+    #[serde(default, deserialize_with = "non_empty")]
     pub md5_hash: Option<String>,
+}
+
+/// Reads a string RomM may leave out, as `None` when it's `""` as well as `null`: RomM stores `""`
+/// for a hash it didn't compute (docs/research/romm-api.md, gotcha 11). `deserialize_with` stops
+/// serde reading a missing field as `None`, so each field using this needs `#[serde(default)]` too.
+fn non_empty<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    let string = Option::<String>::deserialize(deserializer)?;
+    Ok(string.filter(|string| !string.is_empty()))
 }
 
 /// How many games to ask for at once. Fewer than RomM allows, so a page with every game's files
@@ -749,6 +766,27 @@ mod tests {
         assert_eq!(file.category.as_deref(), Some("game"));
         let members = file.archive_members.as_ref().unwrap();
         assert_eq!((&*members[0].name, members[0].size), ("Game.gba", 4194304));
+    }
+
+    #[test]
+    fn an_empty_or_missing_hash_is_no_hash() {
+        // The file's `md5_hash`, read from `md5_hash`, or with no such field when it's `None`.
+        let read = |md5_hash: Option<json::Value>| {
+            let mut file = json::json!({"id": 1, "file_name": "Game.gb", "file_size_bytes": 0});
+            if let Some(md5_hash) = md5_hash {
+                file["md5_hash"] = md5_hash;
+            }
+            json::from_value::<GameFile>(file).unwrap().md5_hash
+        };
+        let hash = "8e2ab8b3ef6f2d1e8e2ab8b3ef6f2d1e";
+        assert_eq!(read(Some(json::json!(hash))).as_deref(), Some(hash));
+        assert_eq!(read(Some(json::json!(""))), None);
+        assert_eq!(read(Some(json::Value::Null)), None);
+        assert_eq!(read(None), None);
+
+        let member = json::json!({"name": "Game.gba", "size": 0, "md5_hash": ""});
+        let member = json::from_value::<ArchiveMember>(member).unwrap();
+        assert_eq!(member.md5_hash, None);
     }
 
     #[test]

@@ -70,6 +70,11 @@
     "server_file_not_deleted": "This Pocket's device is deleted in RomM, but romm-sync/server.json couldn't be deleted from the card. Delete it by hand.",
     "reading_collection": "Reading the {collection} collection on {host}…",
     "no_collection": "{host} has no collection named {collection}. Make it in RomM, add games to it, then sync again.",
-    "collection_games": "Games in {collection}: {count}"
+    "collection_games": "Games in {collection}: {count}",
+    "manifest_unreadable": "romm-sync/manifest.json on the card, RomM Sync's record of the games it put on this Pocket, can't be read, and there's no backup of it RomM Sync can use, so nothing was synced. Fix the problem below, or delete romm-sync/manifest.json and manifest.json.bak: RomM Sync then leaves the games already on the Pocket alone.",
+    "manifest_backup_unreadable": "romm-sync/manifest.json, RomM Sync's record of the games it put on this Pocket, is missing from the card, and its backup, manifest.json.bak, can't be read, so nothing was synced. Fix the problem below in manifest.json.bak, or delete it: RomM Sync then leaves the games already on the Pocket alone.",
+    "manifest_from_backup": "romm-sync/manifest.json on the card is missing or can't be read, so RomM Sync is using its backup, manifest.json.bak.",
+    "manifest_other_device": "The games RomM Sync put on this Pocket were recorded with a different RomM device than the one this Pocket is paired with now, so nothing was synced. To sync with the new device, delete romm-sync/manifest.json and manifest.json.bak on the card: RomM Sync then leaves the games already on the Pocket alone.",
+    "manifest_not_saved": "Couldn't save romm-sync/manifest.json on the card, so nothing was synced."
   }
 }
