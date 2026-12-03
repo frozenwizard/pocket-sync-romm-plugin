@@ -10,7 +10,7 @@ use extism_pdk::json::Value;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use super::{CORES, Card, ReadError, read_json};
+use super::{CORES, Card, FileError, read_json};
 
 /// A data slot whose file belongs to this core only, in `Assets/<platform>/<core>/`, not to its
 /// platform (bit 1 of `parameters`).
@@ -58,7 +58,7 @@ impl Extensions {
 #[derive(Debug, PartialEq)]
 pub enum UnreadableCore {
     /// An entry in `Cores/` that can't be read.
-    Entry(ReadError),
+    Entry(FileError),
     /// A folder whose name isn't text, shown with the parts that aren't replaced.
     Name(String),
     /// A core's `core.json` or `data.json`, which is missing or can't be read.
@@ -66,7 +66,7 @@ pub enum UnreadableCore {
         folder: String,
         file: &'static str,
         /// `None` when the file is missing.
-        error: Option<ReadError>,
+        error: Option<FileError>,
     },
 }
 
@@ -144,11 +144,11 @@ impl Card {
     /// The cores in `Cores/`, each read or with why it's skipped: first the entries that can't be
     /// read, then the cores by folder name. Folders whose names start with `.` aren't cores. The
     /// error says why `Cores/` can't be listed.
-    pub fn cores(&self) -> Result<Vec<Result<Core, UnreadableCore>>, ReadError> {
+    pub fn cores(&self) -> Result<Vec<Result<Core, UnreadableCore>>, FileError> {
         let entries = match fs::read_dir(self.root.join(CORES)) {
             Ok(entries) => entries,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(ReadError::Io(error.to_string())),
+            Err(error) => return Err(error.into()),
         };
         let mut cores = Vec::new();
         let mut folders = Vec::new();
@@ -156,8 +156,7 @@ impl Card {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
-                    let error = ReadError::Io(error.to_string());
-                    cores.push(Err(UnreadableCore::Entry(error)));
+                    cores.push(Err(UnreadableCore::Entry(error.into())));
                     continue;
                 }
             };
@@ -217,6 +216,7 @@ fn core_file<T: DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::card::FormatProblem;
     use extism_pdk::json::json;
 
     /// The sample card in `tests/fixtures/card`.
@@ -244,7 +244,11 @@ mod tests {
     #[test]
     fn each_cores_game_slots_are_read_and_its_bios_and_save_slots_left_out() {
         let cores = fixture_card().cores().unwrap();
-        let broken = ReadError::Format("not valid JSON at line 1, column 21".into());
+        let broken = FileError::Format {
+            problem: FormatProblem::NotJson,
+            line: 1,
+            column: 21,
+        };
         assert_eq!(
             cores,
             [
@@ -295,7 +299,7 @@ mod tests {
         fs::write(&cores, "").unwrap();
         assert!(matches!(
             Card::new(root.path()).cores(),
-            Err(ReadError::Io(_))
+            Err(FileError::Io(_))
         ));
     }
 

@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use crate::card::{
-    Card, PocketId, PocketIdError, ReadError, Recovered, Unreadable, UnreadableCore,
+    Card, FileError, PocketId, PocketIdError, Recovered, Unreadable, UnreadableCore,
 };
 use crate::manifest::{self, DeviceMatch, Manifest};
 use crate::platforms::{NoTarget, Platforms};
@@ -131,12 +131,12 @@ fn check_card(
     match card.pocket_id() {
         Ok(pocket_id) => Some(pocket_id),
         Err(error) => {
-            pocket_sync.log(strings.get(match &error {
-                PocketIdError::Unreadable(_) => Key::PocketIdUnreadable,
-                PocketIdError::Mismatch(_) => Key::PocketIdMismatch,
-                PocketIdError::NotSaved(_) => Key::PocketIdNotSaved,
-            }));
-            pocket_sync.log(&error.to_string());
+            let (key, error) = match error {
+                PocketIdError::Unreadable(error) => (Key::PocketIdUnreadable, error),
+                PocketIdError::Mismatch(error) => (Key::PocketIdMismatch, error),
+                PocketIdError::NotSaved(error) => (Key::PocketIdNotSaved, error),
+            };
+            log_file_error(strings, strings.get(key), &error, pocket_sync);
             None
         }
     }
@@ -282,27 +282,32 @@ fn saved_server(
 /// Says `server.json` can't be read and why, and ends the run.
 fn server_file_unreadable(
     strings: &Strings,
-    error: ReadError,
+    error: FileError,
     pocket_sync: &mut impl PocketSync,
 ) -> PluginMessage {
-    end_run(
-        strings,
-        Key::ServerFileUnreadable,
-        &error.to_string(),
-        pocket_sync,
-    )
+    end_run(strings, Key::ServerFileUnreadable, &error, pocket_sync)
 }
 
-/// Logs `key`'s line, then `reason`, the error behind it, and ends the run.
+/// Logs `key`'s line, then why the file behind it can't be read or written, and ends the run.
 fn end_run(
     strings: &Strings,
     key: Key,
-    reason: &str,
+    error: &FileError,
     pocket_sync: &mut impl PocketSync,
 ) -> PluginMessage {
-    pocket_sync.log(strings.get(key));
-    pocket_sync.log(reason);
+    log_file_error(strings, strings.get(key), error, pocket_sync);
     PluginMessage::Exit
+}
+
+/// Logs `headline`, then why the file behind it can't be read or written.
+fn log_file_error(
+    strings: &Strings,
+    headline: &str,
+    error: &FileError,
+    pocket_sync: &mut impl PocketSync,
+) {
+    pocket_sync.log(headline);
+    pocket_sync.log(&ui::file_error(strings, error));
 }
 
 /// Saves the address the user typed and connects to it. An answer that isn't an address, an empty
@@ -603,8 +608,12 @@ fn installed_platforms(
         .copy_games_without_core()
         .map_err(|error| server_file_unreadable(strings, error, pocket_sync))?;
     let read = run.card.cores().unwrap_or_else(|error| {
-        pocket_sync.log(strings.get(Key::CoresUnreadable));
-        pocket_sync.log(&error.to_string());
+        log_file_error(
+            strings,
+            strings.get(Key::CoresUnreadable),
+            &error,
+            pocket_sync,
+        );
         Vec::new()
     });
     let mut cores = Vec::new();
@@ -636,8 +645,8 @@ fn log_unreadable_core(
 ) {
     match unreadable {
         UnreadableCore::Entry(error) => {
-            pocket_sync.log(strings.get(Key::CoreEntryUnreadable));
-            pocket_sync.log(&error.to_string());
+            let headline = strings.get(Key::CoreEntryUnreadable);
+            log_file_error(strings, headline, &error, pocket_sync);
         }
         UnreadableCore::Name(name) => {
             pocket_sync.log(&strings.fill(Key::CoreNameUnreadable, &[("core", &name)]));
@@ -652,8 +661,8 @@ fn log_unreadable_core(
                 pocket_sync.log(&strings.fill(Key::CoreFileMissing, &place));
                 return;
             };
-            pocket_sync.log(&strings.fill(Key::CoreUnreadable, &place));
-            pocket_sync.log(&error.to_string());
+            let headline = strings.fill(Key::CoreUnreadable, &place);
+            log_file_error(strings, &headline, &error, pocket_sync);
         }
     }
 }
@@ -672,9 +681,10 @@ fn open_manifest(
     let (mut manifest, mut changed) = match manifest::load(&run.card) {
         Ok(Some(Recovered::File(manifest))) => (manifest, false),
         Ok(Some(Recovered::Backup(manifest, broken))) => {
-            pocket_sync.log(strings.get(Key::ManifestFromBackup));
-            if let Some(error) = broken {
-                pocket_sync.log(&error.to_string());
+            let headline = strings.get(Key::ManifestFromBackup);
+            match broken {
+                Some(error) => log_file_error(strings, headline, &error, pocket_sync),
+                None => pocket_sync.log(headline),
             }
             (manifest, false)
         }
@@ -684,8 +694,7 @@ fn open_manifest(
                 Unreadable::File(error) => (Key::ManifestUnreadable, error),
                 Unreadable::Backup(error) => (Key::ManifestBackupUnreadable, error),
             };
-            pocket_sync.log(strings.get(key));
-            pocket_sync.log(&error.to_string());
+            log_file_error(strings, strings.get(key), &error, pocket_sync);
             return None;
         }
     };
@@ -698,8 +707,8 @@ fn open_manifest(
         }
     }
     if changed && let Err(error) = manifest::save(&run.card, &mut manifest) {
-        pocket_sync.log(strings.get(Key::ManifestNotSaved));
-        pocket_sync.log(&error);
+        let headline = strings.get(Key::ManifestNotSaved);
+        log_file_error(strings, headline, &error, pocket_sync);
         return None;
     }
     Some(manifest)
@@ -775,9 +784,7 @@ fn request_failed(
 /// The log line saying why a request to RomM at `host` failed.
 fn request_error(strings: &Strings, host: &str, error: RequestError) -> String {
     match error {
-        RequestError::NoResponse(error) => {
-            strings.fill(Key::NoResponse, &[("host", host), ("error", &error)])
-        }
+        RequestError::NoResponse => strings.fill(Key::NoResponse, &[("host", host)]),
         RequestError::Unexpected(status) => strings.fill(
             Key::UnexpectedAnswer,
             &[("host", host), ("status", &status.to_string())],
@@ -789,7 +796,7 @@ fn request_error(strings: &Strings, host: &str, error: RequestError) -> String {
 mod tests {
     use super::*;
     use crate::card;
-    use crate::card::test_json;
+    use crate::card::{FormatProblem, test_json};
     use crate::pocket_sync::FakePocketSync;
     use crate::romm::pairing::{
         BACKOFF, POLL_INTERVAL, test_init_response, test_token_response, viewer_permissions,
@@ -987,8 +994,8 @@ mod tests {
         assert_eq!(
             pocket_sync.lines,
             [
-                english().get(Key::ServerFileUnreadable),
-                "the file ends early, at line 1, column 1"
+                english().get(Key::ServerFileUnreadable).to_string(),
+                ends_early()
             ]
         );
         assert_eq!(fs::read_to_string(&server_file).unwrap(), "{");
@@ -1677,6 +1684,17 @@ mod tests {
         assert_eq!(pocket_sync.lines.last(), Some(&off));
     }
 
+    /// The log's reason for a file that's only `{`.
+    fn ends_early() -> String {
+        let problem = FormatProblem::EndsEarly;
+        let error = FileError::Format {
+            problem,
+            line: 1,
+            column: 1,
+        };
+        ui::file_error(&english(), &error)
+    }
+
     const POCKET_COLLECTION: &str = r#"[{"id": 7, "name": "Analogue Pocket"}]"#;
 
     /// The manifest, or its backup (`.bak`), on the card at `root`.
@@ -1747,7 +1765,7 @@ mod tests {
         assert_eq!(question, ui::menu(&english()));
         let lines = &pocket_sync.lines;
         let unreadable = english().get(Key::ManifestUnreadable).to_string();
-        let reason = "the file ends early, at line 1, column 1".to_string();
+        let reason = ends_early();
         assert_eq!(lines[lines.len() - 2..], [unreadable, reason]);
         assert!(pocket_sync.sent.iter().all(|sent| sent.url != COLLECTIONS));
         assert_eq!(fs::read_to_string(manifest_file(&root, "")).unwrap(), "{");
@@ -1761,7 +1779,7 @@ mod tests {
         let (_, pocket_sync) = sync_now_on(&root);
         let lines = &pocket_sync.lines;
         let unreadable = english().get(Key::ManifestBackupUnreadable).to_string();
-        let reason = "the file ends early, at line 1, column 1".to_string();
+        let reason = ends_early();
         assert_eq!(lines[lines.len() - 2..], [unreadable, reason]);
         assert!(!manifest_file(&root, "").exists());
     }
@@ -1778,7 +1796,7 @@ mod tests {
         let from_backup = english().get(Key::ManifestFromBackup).to_string();
         let at = lines.iter().position(|line| *line == from_backup);
         let reason = &lines[at.expect("the backup's use is logged") + 1];
-        assert_eq!(reason, "the file ends early, at line 1, column 1");
+        assert_eq!(*reason, ends_early());
     }
 
     /// Installs a core for `platform` on the card at `root`, its game slot taking `extensions`.
@@ -1853,7 +1871,7 @@ mod tests {
             .iter()
             .position(|line| *line == unreadable);
         let reason = &pocket_sync.lines[at.expect("the core is logged") + 1];
-        assert_eq!(reason, "the file ends early, at line 1, column 1");
+        assert_eq!(*reason, ends_early());
         assert_eq!(pocket_sync.lines.last().unwrap(), "Tetris → gb (.gb)");
     }
 

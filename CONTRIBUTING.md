@@ -39,7 +39,7 @@ cargo build -p plugin --release --target wasm32-wasip1
 
 - **Logic builds and tests natively.** `plugin/src/lib.rs` is the only module that talks to Extism. Everything the plugin uses from Pocket Sync (the log, HTTP, `open_url`, waiting) goes through the `PocketSync` trait in `pocket_sync.rs`, and tests use `FakePocketSync` in its place.
 - **The plugin is a state machine.** Pocket Sync shows a question only when a call returns one, so `flow.rs` returns one question per call, and `Run` holds what the plugin remembers between calls. Each question has a name that comes back with its answer.
-- **The plugin's text lives in locale files.** Every string the user sees is in `plugin/locales/en/index.json`, reached through a `Key` in the `keys!` table in `plugin/src/ui/strings.rs`. Placeholders look like `{host}` and are filled by `Strings::fill`. Pocket Sync sends back a button's label as the answer, so the buttons of one question need different labels; a test checks this.
+- **The plugin's text lives in locale files.** Every string the user sees is in `plugin/locales/en/index.json`, reached through a `Key` in the `keys!` table in `plugin/src/ui/strings.rs`. Placeholders look like `{host}` and are filled by `Strings::fill`. Errors count too: code keeps what went wrong (the kind of problem, a line and column, an error number) and `ui` puts it into words, never passing on the system's or a library's own message, which can't be translated. Pocket Sync sends back a button's label as the answer, so the buttons of one question need different labels; a test checks this.
 - **Safety rules come first.** [Architecture §13](docs/Architecture.md#13-safety-rules) lists them: never touch a file the plugin didn't write, never leave half a file on the card, never lose a save.
 - **Tests sit beside the code** in a `#[cfg(test)] mod tests`, with names that read as sentences, such as `a_typed_address_is_saved_and_connected_to`.
 - **Comments say why.** Doc comments describe what an item is for, in plain sentences, using the glossary's words.
@@ -50,6 +50,8 @@ English is the source: `plugin/locales/en/index.json`. To add a language:
 
 1. Add `plugin/locales/<lang>/index.json` with the same keys. A key you leave out or leave empty shows in English.
 2. Add the file to `LOCALES` in `plugin/src/ui/strings.rs`.
+
+A few log lines list things the code joins itself: permissions and platforms are separated by `, `, and a platform shows as `gb (.gb)`. That punctuation stays the same in every language, and that's accepted.
 
 The layout matches Pocket Sync's, so its translation tools work here too. For now the plugin always shows English, until Pocket Sync tells plugins which language the user chose.
 
