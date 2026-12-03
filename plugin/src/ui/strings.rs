@@ -102,6 +102,16 @@ keys! {
     ManifestFromBackup => "log.manifest_from_backup",
     ManifestOtherDevice => "log.manifest_other_device",
     ManifestNotSaved => "log.manifest_not_saved",
+    CoresUnreadable => "log.cores_unreadable",
+    CoreEntryUnreadable => "log.core_entry_unreadable",
+    CoreNameUnreadable => "log.core_name_unreadable",
+    CoreFileMissing => "log.core_file_missing",
+    CoreUnreadable => "log.core_unreadable",
+    PocketPlatforms => "log.pocket_platforms",
+    NoPocketPlatforms => "log.no_pocket_platforms",
+    CopyingWithoutCore => "log.copying_without_core",
+    SystemNotSynced => "log.system_not_synced",
+    NoCore => "log.no_core",
 }
 
 /// The strings for one language.

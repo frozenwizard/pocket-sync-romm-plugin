@@ -1,0 +1,11 @@
+{
+  "data": {
+    "magic": "APF_VER_1",
+    "data_slots": [
+      { "name": "Instance", "id": 0, "parameters": "0x10", "extensions": ["json"] },
+      { "name": "Color cartridge", "id": 1, "parameters": 1, "extensions": ["gbc"] },
+      { "name": "Mono cartridge", "id": 2, "parameters": "0x1000001", "extensions": ["gb"] },
+      { "name": "Core file", "id": 3, "parameters": "0x3", "extensions": ["bin"] }
+    ]
+  }
+}

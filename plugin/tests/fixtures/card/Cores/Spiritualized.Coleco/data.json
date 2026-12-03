@@ -1,0 +1,10 @@
+{
+  "data": {
+    "magic": "APF_VER_1",
+    "data_slots": [
+      { "name": "Cartridge", "id": 0, "required": true, "parameters": 129, "extensions": [] },
+      { "name": "Save RAM", "id": 1, "parameters": 36, "nonvolatile": true, "extensions": ["sav"] },
+      { "name": "Coleco BIOS", "id": 2, "required": true, "parameters": 139, "filename": "coleco.bin", "extensions": ["bin"] }
+    ]
+  }
+}

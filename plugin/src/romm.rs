@@ -157,12 +157,13 @@ pub struct Collection {
 
 /// A game in a collection, with its files. Keeps only the fields syncing needs.
 #[derive(Debug, Deserialize)]
-#[expect(dead_code, reason = "only logged until Sync now plans from it")]
 pub struct Game {
     pub id: u64,
     /// `None` when RomM hasn't matched the game.
     pub name: Option<String>,
-    pub platform_slug: String,
+    /// RomM's system for it, such as `gba`.
+    #[serde(rename = "platform_slug")]
+    pub system: String,
     pub files: Vec<GameFile>,
 }
 

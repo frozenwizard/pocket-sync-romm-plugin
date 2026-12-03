@@ -38,6 +38,18 @@ _Avoid_: sign out, reset, forget
 One entry in the RomM library, made of one or more files. RomM's API calls it a "rom".
 _Avoid_: ROM, rom, title
 
+**System**:
+A kind of console or handheld as RomM names it, such as `gba` or `tg16`. A game belongs to one.
+_Avoid_: platform (the Pocket's word), console
+
+**Platform**:
+The Pocket's ID for a kind of game, such as `gba` or `pce`. A core plays it, and its games and saves live in `Assets/<platform>/` and `Saves/<platform>/`.
+_Avoid_: system (RomM's word)
+
+**Core**:
+An emulator installed on the Pocket in `Cores/<author>.<core>/`, playing one or more platforms. Its `data.json` says which files it takes.
+_Avoid_: emulator
+
 **Pocket collection**:
 The one regular RomM collection a Pocket mirrors: the games in it are the games that belong on the Pocket. Games sent to the Pocket with Install on device are added to it.
 _Avoid_: home collection, followed collections, device collection

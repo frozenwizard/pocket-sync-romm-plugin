@@ -75,6 +75,16 @@
     "manifest_backup_unreadable": "romm-sync/manifest.json, RomM Sync's record of the games it put on this Pocket, is missing from the card, and its backup, manifest.json.bak, can't be read, so nothing was synced. Fix the problem below in manifest.json.bak, or delete it: RomM Sync then leaves the games already on the Pocket alone.",
     "manifest_from_backup": "romm-sync/manifest.json on the card is missing or can't be read, so RomM Sync is using its backup, manifest.json.bak.",
     "manifest_other_device": "The games RomM Sync put on this Pocket were recorded with a different RomM device than the one this Pocket is paired with now, so nothing was synced. To sync with the new device, delete romm-sync/manifest.json and manifest.json.bak on the card: RomM Sync then leaves the games already on the Pocket alone.",
-    "manifest_not_saved": "Couldn't save romm-sync/manifest.json on the card, so nothing was synced."
+    "manifest_not_saved": "Couldn't save romm-sync/manifest.json on the card, so nothing was synced.",
+    "cores_unreadable": "The Cores folder on the card can't be read, so RomM Sync finds no cores on this Pocket:",
+    "core_entry_unreadable": "Something in the Cores folder on the card can't be read, so RomM Sync skips it:",
+    "core_name_unreadable": "Cores/{core} on the card has a name RomM Sync can't read, so it skips that core.",
+    "core_file_missing": "Cores/{core} on the card has no {file}, so RomM Sync skips that core.",
+    "core_unreadable": "Cores/{core}/{file} on the card can't be read, so RomM Sync skips that core:",
+    "pocket_platforms": "Platforms this Pocket's cores play: {platforms}",
+    "no_pocket_platforms": "This Pocket has no cores for the platforms RomM Sync syncs.",
+    "copying_without_core": "Games for platforms without a core on this Pocket are copied too, as copy_games_without_core in romm-sync/server.json asks.",
+    "system_not_synced": "{game}: RomM Sync doesn't sync {system} games.",
+    "no_core": "{game}: this Pocket has no core for {platform}."
   }
 }

@@ -3,8 +3,11 @@
 
 use std::time::Duration;
 
-use crate::card::{Card, PocketId, PocketIdError, ReadError, Recovered, Unreadable};
+use crate::card::{
+    Card, PocketId, PocketIdError, ReadError, Recovered, Unreadable, UnreadableCore,
+};
 use crate::manifest::{self, DeviceMatch, Manifest};
+use crate::platforms::{NoTarget, Platforms};
 use crate::pocket_sync::PocketSync;
 use crate::romm::pairing::{self, Paired, Permission, Poll, StartError};
 use crate::romm::{
@@ -521,9 +524,9 @@ fn unpair_with(
     ui::server(strings, None)
 }
 
-/// For now, opens the manifest, checks the server, logs each game in the `Analogue Pocket` collection
-/// with its own files, and shows the menu again. Goes back to Connect when the Pocket isn't paired,
-/// the server can't be used or RomM rejects the sign-in.
+/// For now, opens the manifest, reads the cores, checks the server, logs each game in the `Analogue
+/// Pocket` collection with its own files and where it goes, and shows the menu again. Goes back to
+/// Connect when the Pocket isn't paired, the server can't be used or RomM rejects the sign-in.
 fn sync_now(run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
     let strings = &run.strings;
     let (host, sign_in) = match saved_server(run, pocket_sync) {
@@ -537,6 +540,10 @@ fn sync_now(run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
     // The card's files come first (Architecture §5.2, step 1). Planning reads the manifest.
     let Some(_manifest) = open_manifest(run, &sign_in, pocket_sync) else {
         return ui::menu(strings);
+    };
+    let platforms = match installed_platforms(run, pocket_sync) {
+        Ok(platforms) => platforms,
+        Err(end) => return end,
     };
     let Some(base) = check_server(strings, &host, pocket_sync) else {
         return ui::connect(strings, &host);
@@ -562,12 +569,93 @@ fn sync_now(run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
     };
     let count = games.len().to_string();
     pocket_sync.log(&strings.fill(Key::CollectionGames, &[collection, ("count", &count)]));
-    // A developer's dump of each game's own files, until Sync now plans from them.
+    // A developer's dump of each game's own files and where it goes, until Sync now plans from
+    // them.
     for game in &mut games {
         game.files.retain(GameFile::is_game);
         pocket_sync.log(&format!("{game:#?}"));
+        let name = game.name.clone().unwrap_or_else(|| format!("#{}", game.id));
+        let line = match platforms.target(&game.system) {
+            Ok(target) => format!("{name} → {target}"),
+            Err(NoTarget::NotSynced) => {
+                let system = ("system", game.system.as_str());
+                strings.fill(Key::SystemNotSynced, &[("game", &name), system])
+            }
+            Err(NoTarget::NoCore(platform)) => {
+                strings.fill(Key::NoCore, &[("game", &name), ("platform", platform)])
+            }
+        };
+        pocket_sync.log(&line);
     }
     ui::menu(strings)
+}
+
+/// The Pocket platforms the Pocket's cores play, logged: each core that can't be read, which is
+/// skipped, then the platforms they play that games are synced to. The error is `Exit`, once the
+/// log says why, when `server.json` can't be read.
+fn installed_platforms(
+    run: &Run,
+    pocket_sync: &mut impl PocketSync,
+) -> Result<Platforms, PluginMessage> {
+    let strings = &run.strings;
+    let copy_without_core = run
+        .card
+        .copy_games_without_core()
+        .map_err(|error| server_file_unreadable(strings, error, pocket_sync))?;
+    let read = run.card.cores().unwrap_or_else(|error| {
+        pocket_sync.log(strings.get(Key::CoresUnreadable));
+        pocket_sync.log(&error.to_string());
+        Vec::new()
+    });
+    let mut cores = Vec::new();
+    for core in read {
+        match core {
+            Ok(core) => cores.push(core),
+            Err(unreadable) => log_unreadable_core(strings, unreadable, pocket_sync),
+        }
+    }
+    let platforms = Platforms::new(&cores, copy_without_core);
+    let played: Vec<_> = platforms.played().iter().map(ToString::to_string).collect();
+    if played.is_empty() {
+        pocket_sync.log(strings.get(Key::NoPocketPlatforms));
+    } else {
+        let played = played.join(", ");
+        pocket_sync.log(&strings.fill(Key::PocketPlatforms, &[("platforms", &played)]));
+    }
+    if copy_without_core {
+        pocket_sync.log(strings.get(Key::CopyingWithoutCore));
+    }
+    Ok(platforms)
+}
+
+/// Says why a core is skipped.
+fn log_unreadable_core(
+    strings: &Strings,
+    unreadable: UnreadableCore,
+    pocket_sync: &mut impl PocketSync,
+) {
+    match unreadable {
+        UnreadableCore::Entry(error) => {
+            pocket_sync.log(strings.get(Key::CoreEntryUnreadable));
+            pocket_sync.log(&error.to_string());
+        }
+        UnreadableCore::Name(name) => {
+            pocket_sync.log(&strings.fill(Key::CoreNameUnreadable, &[("core", &name)]));
+        }
+        UnreadableCore::File {
+            folder,
+            file,
+            error,
+        } => {
+            let place = [("core", folder.as_str()), ("file", file)];
+            let Some(error) = error else {
+                pocket_sync.log(&strings.fill(Key::CoreFileMissing, &place));
+                return;
+            };
+            pocket_sync.log(&strings.fill(Key::CoreUnreadable, &place));
+            pocket_sync.log(&error.to_string());
+        }
+    }
 }
 
 /// The manifest, for syncing with `sign_in`'s device. A Pocket without one gets one, saved at once
@@ -1691,6 +1779,96 @@ mod tests {
         let at = lines.iter().position(|line| *line == from_backup);
         let reason = &lines[at.expect("the backup's use is logged") + 1];
         assert_eq!(reason, "the file ends early, at line 1, column 1");
+    }
+
+    /// Installs a core for `platform` on the card at `root`, its game slot taking `extensions`.
+    fn install_core(root: &TempDir, platform: &str, extensions: &[&str]) {
+        let folder = root.path().join(format!("Cores/Fixture.{platform}"));
+        let core = json!({"core": {"metadata": {"platform_ids": [platform]}}});
+        test_json::write(&folder.join("core.json"), &core);
+        let slot = json!({"name": "Cartridge", "parameters": 1, "extensions": extensions});
+        let data = json!({"data": {"data_slots": [slot]}});
+        test_json::write(&folder.join("data.json"), &data);
+    }
+
+    #[test]
+    fn sync_now_logs_the_platforms_the_pockets_cores_play_and_where_each_game_goes() {
+        let root = signed_in_card();
+        install_core(&root, "gba", &["gba"]);
+        install_core(&root, "gb", &["gb"]);
+        let (_, pocket_sync) = sync_now_on(&root);
+        let platforms = ("platforms", "gb (.gb), gba (.gba)");
+        let line = english().fill(Key::PocketPlatforms, &[platforms]);
+        assert!(
+            pocket_sync.lines.contains(&line),
+            "{:#?}",
+            pocket_sync.lines
+        );
+        assert_eq!(pocket_sync.lines.last().unwrap(), "Tetris → gb (.gb)");
+    }
+
+    #[test]
+    fn sync_now_skips_a_game_whose_platform_has_no_core() {
+        let root = signed_in_card();
+        let (question, pocket_sync) = sync_now_on(&root);
+        assert_eq!(question, ui::menu(&english()));
+        let none = english().get(Key::NoPocketPlatforms).to_string();
+        assert!(
+            pocket_sync.lines.contains(&none),
+            "{:#?}",
+            pocket_sync.lines
+        );
+        let no_core = english().fill(Key::NoCore, &[("game", "Tetris"), ("platform", "gb")]);
+        assert_eq!(pocket_sync.lines.last(), Some(&no_core));
+    }
+
+    #[test]
+    fn sync_now_copies_games_without_a_core_when_server_json_says_so() {
+        let root = signed_in_card();
+        let server = test_json::file(&root, "server.json");
+        let mut file = test_json::read(&server);
+        file["copy_games_without_core"] = json!(true);
+        test_json::write(&server, &file);
+        let (_, pocket_sync) = sync_now_on(&root);
+        let copying = english().get(Key::CopyingWithoutCore).to_string();
+        assert!(
+            pocket_sync.lines.contains(&copying),
+            "{:#?}",
+            pocket_sync.lines
+        );
+        assert_eq!(pocket_sync.lines.last().unwrap(), "Tetris → gb (.gb)");
+    }
+
+    #[test]
+    fn sync_now_skips_a_core_it_cant_read_and_carries_on() {
+        let root = signed_in_card();
+        install_core(&root, "gb", &["gb"]);
+        test_json::write_text(&root.path().join("Cores/Broken.Core/core.json"), "{");
+        let (question, pocket_sync) = sync_now_on(&root);
+        assert_eq!(question, ui::menu(&english()));
+        let place = [("core", "Broken.Core"), ("file", "core.json")];
+        let unreadable = english().fill(Key::CoreUnreadable, &place);
+        let at = pocket_sync
+            .lines
+            .iter()
+            .position(|line| *line == unreadable);
+        let reason = &pocket_sync.lines[at.expect("the core is logged") + 1];
+        assert_eq!(reason, "the file ends early, at line 1, column 1");
+        assert_eq!(pocket_sync.lines.last().unwrap(), "Tetris → gb (.gb)");
+    }
+
+    #[test]
+    fn sync_now_skips_a_core_missing_a_file() {
+        let root = signed_in_card();
+        fs::create_dir(root.path().join("Cores/Empty.Core")).unwrap();
+        let (_, pocket_sync) = sync_now_on(&root);
+        let place = [("core", "Empty.Core"), ("file", "core.json")];
+        let missing = english().fill(Key::CoreFileMissing, &place);
+        assert!(
+            pocket_sync.lines.contains(&missing),
+            "{:#?}",
+            pocket_sync.lines
+        );
     }
 
     #[test]

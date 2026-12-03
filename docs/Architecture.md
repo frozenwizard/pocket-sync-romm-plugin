@@ -50,7 +50,7 @@ The parts of the card this plugin reads or writes:
 
 | Path | What it holds | Plugin use |
 |---|---|---|
-| `Cores/<author>.<core>/core.json` | The core's metadata, including `metadata.platform_ids` | Which systems this Pocket can play |
+| `Cores/<author>.<core>/core.json` | The core's metadata, including `metadata.platform_ids` | Which platforms this Pocket's cores play |
 | `Cores/<author>.<core>/data.json` | The core's data slots, including the file extensions it accepts | Which file to copy, and with what extension |
 | `Assets/<platform>/common/` | Games and BIOS files shared by every core of that system | Where games go |
 | `Saves/<platform>/common/<rom stem>.sav` | In-game saves, named after the game file, shared by every core of that system | Save sync |
@@ -187,6 +187,7 @@ Whichever copy isn't chosen is kept ([10.5](#105-conflicts-and-keeping-the-other
 
 The menu's **Settings**, once connected, offers:
 - **Change collection:** pick another regular collection. The next sync plans the difference, with the usual confirmation before removals.
+- **Games without a core:** **Skip** them, or **Copy anyway**, saved as `copy_games_without_core` in `server.json` ([9.1](#91-systems)).
 - **Unpair:** the same as in Options.
 
 ## 6. Components
@@ -242,7 +243,8 @@ Every file has a `schema` number, so a later plugin can tell an older file. `dev
   "host": "https://romm.example.com",
   "api_key": "rmm_…",
   "romm_device_id": "c1a2…",
-  "collection": { "id": 12, "name": "Analogue Pocket" }
+  "collection": { "id": 12, "name": "Analogue Pocket" },
+  "copy_games_without_core": false
 }
 ```
 
@@ -251,6 +253,7 @@ Every file has a `schema` number, so a later plugin can tell an older file. `dev
 - Connect checks the sign-in each time. When either field is missing, `api_key` holds a space or a line break (which can't be sent), or RomM rejects it (expired, revoked, its device deleted, or from another server), the Pocket pairs again.
 - The permissions granted and the token's expiry aren't stored. RomM narrows a token's permissions to whatever its user's role allows at the time, so a saved list could be wrong, and Connect's check catches an expired token.
 - `collection` is the Pocket collection.
+- `copy_games_without_core`, when `true`, copies games whose platform has no core installed too ([9.1](#91-systems)). Missing or anything else means `false`.
 - Unpair deletes the whole file ([5.5](#55-options-and-settings)); `device.json` stays.
 - Changing the address (in Options, or by hand) keeps every other field, including fields the plugin doesn't know. The plugin reads the file again each time it needs it, so edits made while it waits are used.
 - A `server.json` with no address in `host` (missing, empty or not text) asks for the address, and entering one keeps the file's other fields. One that can't be read stops the run, wherever it's read, and is left alone, since it may hold the sign-in.
@@ -370,28 +373,33 @@ Permissions requested when pairing, covering every planned milestone so nobody h
 
 ### 9.1 Systems
 
-A mapping table (data in the plugin, with tests) turns RomM's system into the Pocket's platform ID. At run time, only platform IDs that an installed core lists in `core.json` count. Anything else is skipped with a reason. Every single-file cartridge system joins v1 once its mapping is confirmed.
+A mapping table (data in the plugin, with tests) turns RomM's system into the Pocket's platform ID. The table and where each entry comes from are in [research/pocket-cores.md](research/pocket-cores.md).
 
-| RomM system | Pocket platform | Status |
-|---|---|---|
-| `gb` | `gb` | v1 |
-| `gbc` | `gbc` | v1 |
-| `gba` | `gba` | v1 |
-| `nes`, `famicom` | `nes` | v1 |
-| `snes`, `sfam` | `snes` | v1 |
-| `genesis` | `genesis` | v1 |
-| `sms` | `sms` | v1 |
-| `gamegear` | `gg` | v1 |
-| TurboGrafx-16 / PC Engine | `pce` | v1; RomM's system name to confirm |
-| Neo Geo Pocket (Color), WonderSwan (Color), Lynx, Atari 2600/7800, ColecoVision, Intellivision and similar | to confirm | v1 as each mapping is confirmed |
-| Arcade, Neo Geo, CD systems | per core | Not planned |
+| RomM system | Pocket platform |
+|---|---|
+| `gb`, `gbc`, `gba` | `gb`, `gbc`, `gba` |
+| `nes`, `famicom`, `fds` | `nes` |
+| `snes`, `sfam`, `satellaview` | `snes` |
+| `n64`, `nds`, `virtualboy`, `pokemon-mini` | `n64`, `nds`, `virtualboy`, `poke_mini` |
+| `genesis`, `sega32`, `sms`, `gamegear`, `sg1000` | `genesis`, `32x`, `sms`, `gg`, `sg1000` |
+| `tg16`, `supergrafx` | `pce` |
+| `neo-geo-pocket`, `neo-geo-pocket-color` | `ngpc`, else jotego's `jtngp` / `jtngpc` (the Color core plays the first model's games too) |
+| `wonderswan`, `wonderswan-color` | `wonderswan` |
+| `atari2600`, `atari5200`, `atari7800`, `lynx`, `jaguar` | `2600`, `5200`, `7800`, `lynx`, `jaguar` |
+| `colecovision`, `intellivision`, `odyssey-2`, `vectrex`, `fairchild-channel-f`, `arcadia-2001`, `adventure-vision`, `creativision`, `gamate`, `game-dot-com`, `supervision`, `mega-duck-slash-cougar-boy`, `astrocade`, `rca-studio-ii`, `vc-4000`, `interton-vc-4000`, `videobrain`, `arduboy` | one platform each, such as `coleco`, `intv`, `channel_f` |
+| Arcade, Neo Geo, CD systems, computers | Not planned |
+
+- A platform counts when an installed core lists it in `core.json`. A system with more than one platform goes to the first one a core plays.
+- A game whose platform has no core is skipped with a reason, unless `copy_games_without_core` in `server.json` is `true` ([7.1](#71-on-the-card)): then it goes to its system's first platform anyway, ready for when a core is installed.
+- A core whose `core.json` or `data.json` is missing or can't be read is skipped, and the log says which and why; so is a folder in `Cores/` that can't be read. Its platforms count only if another core lists them. A folder whose name starts with `.` isn't a core.
+- Game Boy games go to `gb`, even on a Pocket whose only Game Boy core is the Color one.
 
 ### 9.2 Choosing what to copy
 
 For each game with a file on the server (physical and missing games are skipped first, [9.3](#93-planning)):
 
 1. Take its files in the `game` category (or uncategorised), ignoring manuals and other documents.
-2. Find the extensions the core accepts in the core's `data.json`.
+2. Find the extensions the platform's cores accept: the `extensions` of each core's game slot in `data.json`, the slot with no fixed `filename` that isn't `nonvolatile`, core-specific or an instance JSON. When they list none (ColecoVision's lists none), or the platform has no core, use the table's usual extensions for it.
 3. If a file has an accepted extension, copy it as it is.
 4. If it's a zip and the core doesn't take zips, look in `archive_members` for a file with an accepted extension. The plugin then knows the name, size and hashes it will unpack before downloading.
 5. Use RomM's file name, with the extension's capitalisation changed to the core's (`.GBA` → `.gba`).
@@ -414,7 +422,7 @@ Inputs: the Pocket collection's games (with files), the manifest, the card, the 
 | In the manifest, not in the collection, card file changed by hand | Drop it from the manifest and leave the file alone |
 | In the manifest, card file missing (deleted on the Pocket or by hand) | **Re-add**, listed separately in the confirmation so the user notices |
 | A physical game in RomM (one with no file), or one whose file is missing on the server | **Skip**, with a reason. A copy already on the card and its manifest record stay as they are: the game is still in the collection, so it isn't removed |
-| No core for its system, or no suitable file | **Skip**, with a reason |
+| No core for its platform, or no suitable file | **Skip**, with a reason |
 
 How RomM reports a changed file:
 
@@ -616,7 +624,7 @@ Menu ──Exit──► Exit
 | Unit | Mapping, choosing files, planning (including adopt, rename and hold), manifest load/save/recovery, save decisions, parsing RomM replies | `cargo test` on the normal host target; the logic modules don't depend on Extism |
 | Plugin | The whole flow against a fake card and a fake RomM | pocket-plugin's `demo_host` runs `plugin.wasm` from the terminal, or Pocket Sync runs it, with `test-pocket/` as the card ([running-locally.md](running-locally.md)) |
 | Fake RomM | Pairing (pending, slow down, denied, expired, approved), heartbeat, collections, the game list with `collection_id` and `with_files`, file downloads with `Range`, saves with slots and `409`, (M6) install requests | A small fake server in `tools/`, started from the one used for Rommarch, which already does pairing, collections, games and saves |
-| Fake card | Several `Cores/*/core.json` and `data.json` samples, `Assets/`, `Saves/` | Fixtures in `tests/fixtures/card/` |
+| Fake card | Several `Cores/*/core.json` and `data.json` samples, `Assets/`, `Saves/` | Fixtures in `plugin/tests/fixtures/card/` |
 | Real | A real Pocket and a real RomM 5.4 server | By hand before each release, in Pocket Sync on macOS, Windows and Linux |
 
 Cases worth a test each:
@@ -670,10 +678,10 @@ Each milestone is small, tested commits, with its tests passing before the next 
 |---|---|---|
 | M0 | Skeleton | The plugin builds for `wasm32-wasip1`, runs in `demo_host`, shows a menu, logs, and keeps state between calls. Its text comes from bundled locale files with English as the fallback (the language is fixed at `en-US` for now), and answers are matched to the choice they stand for, not to English text |
 | M1 | Server and pairing | Pocket ID, server address in `server.json` with Connect and Options, heartbeat check, pairing with polling, token in `server.json`, permission check, Unpair, new-device check |
-| M2 | Games: add | Choose or create the Pocket collection; plan and copy GB, GBC and GBA games; manifest; staging; `.part` then rename |
+| M2 | Games: add | Choose or create the Pocket collection; plan and copy the games of every mapped system ([9.1](#91-systems)); manifest; staging; `.part` then rename |
 | M3 | Games: update, rename, remove, adopt | Hash-based updates, renames, confirmed removals, adopting existing files, recovery after a cut-off run, `Range` downloads |
 | M4 | Saves | Pocket slot, decisions, conflicts, backups, final sync for removed games |
-| M5 | First release | Every mapped cartridge system, README, `plugin.json`, release, a real-Pocket test on all three operating systems |
+| M5 | First release | Each mapped system checked on a real Pocket, README, `plugin.json`, release, a real-Pocket test on all three operating systems |
 | M6 | Install on device | Accept installs, claim, add to the collection, report outcomes |
 | Later | Shared saves (per system), Restore deleted saves (Settings), BIOS from RomM's firmware, translations into other languages, save states, pupdate | |
 
@@ -683,7 +691,7 @@ Each milestone is small, tested commits, with its tests passing before the next 
 2. **Free space:** ask Pocket Sync's author for a host function that reports the card's free space?
 3. **Install request expiry:** a README note for now; revisit if users lose requests.
 4. **Shared saves:** convert in the plugin or through RomM's sigil; which Game Boy layout to write (gambatte, used by Rommarch and the web player, or mGBA, used by RomP); whether sharing is a per-Pocket setting; how conflicts with libretro clients work in `autosave`. Also confirm whether the Pocket's timestamp is UTC or local time.
-5. **Mappings and cores:** RomM's system names for PC Engine and the later cartridge systems; core quirks such as PC Engine's MB128 save size.
+5. **Cores:** core quirks such as PC Engine's MB128 save size. (RomM's system names are settled: PC Engine is `tg16`; see [research/pocket-cores.md](research/pocket-cores.md).)
 6. **A game updated under a new file name:** its save is named after the old file. Should the save follow the game, which suits a new revision though saves aren't always compatible between versions, or start empty? Decide with save sync (M4).
 7. **Files RomM didn't hash:** Adopt ([9.3](#93-planning)) and recovery after a cut-off run ([13](#13-safety-rules), rule 4) need RomM's MD5 to match the card file's. With hashing off in RomM, or on a platform RomM doesn't hash, should the plugin trust the size, or never adopt and download again? RomM also lists no `archive_members` then, so a zip can't be looked into before downloading ([9.2](#92-choosing-what-to-copy), step 4). Decide with M3.
 
