@@ -1,5 +1,6 @@
 mod card;
 mod flow;
+mod manifest;
 mod pocket_sync;
 mod romm;
 mod ui;

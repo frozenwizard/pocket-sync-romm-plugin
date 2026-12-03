@@ -29,7 +29,7 @@ const SERVER_FILE: &str = "server.json";
 
 /// The version of the plugin's file formats, written in each file so a later plugin can tell an
 /// older file.
-const SCHEMA: u32 = 1;
+pub const SCHEMA: u32 = 1;
 
 /// The Pocket's ID: a random UUID, kept in `romm-sync/device.json`. RomM knows the Pocket by it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,7 +63,8 @@ struct DeviceFile {
     rest: Map<String, Value>,
 }
 
-fn schema() -> u32 {
+/// `SCHEMA`, for a file that leaves `schema` out.
+pub fn schema() -> u32 {
     SCHEMA
 }
 
@@ -95,6 +96,24 @@ impl fmt::Display for ReadError {
             ReadError::Io(reason) | ReadError::Format(reason) => reason.fmt(f),
         }
     }
+}
+
+/// A file read by `Card::read_with_backup`.
+#[derive(Debug, PartialEq)]
+pub enum Recovered<T> {
+    /// The file itself.
+    File(T),
+    /// Its backup, because the file was missing (`None`) or couldn't be read (why).
+    Backup(T, Option<ReadError>),
+}
+
+/// Why `Card::read_with_backup` read neither a file nor its backup, naming the one to fix.
+#[derive(Debug, PartialEq)]
+pub enum Unreadable {
+    /// The file can't be read, and its backup is missing or can't be read either.
+    File(ReadError),
+    /// The file is missing, and its backup can't be read.
+    Backup(ReadError),
 }
 
 /// Why the Pocket has no ID. A new ID would make RomM see a different Pocket, so a `device.json`
@@ -244,8 +263,50 @@ impl Card {
 
     /// Writes `file` as the JSON file `name` in the plugin's folder.
     fn write(&self, name: &str, file: &impl Serialize) -> io::Result<()> {
-        let bytes = json::to_vec_pretty(file).expect("the plugin's files serialize");
-        write_whole(&self.path(name), &bytes)
+        let path = self.path(name);
+        write_then(&path, ".part", &to_json(file), |part| {
+            fs::rename(part, &path)
+        })
+    }
+
+    /// The JSON file `name` in the plugin's folder, or its backup, `<name>.bak`, when the file is
+    /// missing or can't be read. `None` when neither is there.
+    pub fn read_with_backup<T: DeserializeOwned>(
+        &self,
+        name: &str,
+    ) -> Result<Option<Recovered<T>>, Unreadable> {
+        let broken = match self.read(name) {
+            Ok(Some(file)) => return Ok(Some(Recovered::File(file))),
+            Ok(None) => None,
+            Err(error) => Some(error),
+        };
+        match (self.read(&backup_name(name)), broken) {
+            (Ok(Some(backup)), broken) => Ok(Some(Recovered::Backup(backup, broken))),
+            // The file's own problem is the one to fix.
+            (_, Some(error)) => Err(Unreadable::File(error)),
+            (Ok(None), None) => Ok(None),
+            (Err(error), None) => Err(Unreadable::Backup(error)),
+        }
+    }
+
+    /// Writes `file` as the JSON file `name` in the plugin's folder, keeping the file it replaces
+    /// as `<name>.bak`. It's written to `<name>.tmp`, the old file is renamed to `<name>.bak`, then
+    /// the new one is renamed into place, so a write cut off at any point leaves the file or its
+    /// backup whole for `read_with_backup`. An old file that can't be read isn't kept: the backup
+    /// it would replace is the last good copy.
+    pub fn write_with_backup<T: Serialize + DeserializeOwned>(
+        &self,
+        name: &str,
+        file: &T,
+    ) -> io::Result<()> {
+        let path = self.path(name);
+        let keep_old = matches!(self.read::<T>(name), Ok(Some(_)));
+        write_then(&path, ".tmp", &to_json(file), |temporary| {
+            if keep_old {
+                fs::rename(&path, self.path(&backup_name(name)))?;
+            }
+            fs::rename(temporary, &path)
+        })
     }
 
     /// Deletes the `.part` files a cut-off write left in the plugin's folder (Architecture §13,
@@ -302,20 +363,43 @@ fn describe(path: &str, error: json::Error) -> ReadError {
     })
 }
 
-/// Writes `bytes` to `path`, creating its folder. The bytes go to `<path>.part` first, which is then
-/// renamed, so a card pulled out mid-write never holds half a file under the real name.
-fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// The JSON the plugin writes for `file`.
+fn to_json(file: &impl Serialize) -> Vec<u8> {
+    json::to_vec_pretty(file).expect("the plugin's files serialize")
+}
+
+/// The name of the backup of the plugin's file `name`.
+fn backup_name(name: &str) -> String {
+    format!("{name}.bak")
+}
+
+/// Writes `bytes` beside `path`, under its name with `suffix` added, creating the folder, then has
+/// `place` put that file in place, so a card pulled out mid-write never holds half a file under the
+/// real name. When either step fails, the file written is deleted.
+fn write_then(
+    path: &Path,
+    suffix: &str,
+    bytes: &[u8],
+    place: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder)?;
     }
-    let mut part = path.as_os_str().to_owned();
-    part.push(".part");
-    let written = write_and_sync(Path::new(&part), bytes).and_then(|()| fs::rename(&part, path));
+    let written_to = with_suffix(path, suffix);
+    let written = write_and_sync(&written_to, bytes).and_then(|()| place(&written_to));
     if written.is_err() {
-        // Best effort. One left behind is deleted when the next run starts.
-        let _ = fs::remove_file(&part);
+        // Best effort. One left behind is deleted when the next run starts, or replaced by the
+        // next write.
+        let _ = fs::remove_file(&written_to);
     }
     written
+}
+
+/// `path` with `suffix` added to its file name: `manifest.json` becomes `manifest.json.bak`.
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
 }
 
 fn write_and_sync(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -334,6 +418,37 @@ pub fn test_card() -> tempfile::TempDir {
     root
 }
 
+/// Reading and writing the plugin's JSON files on a test card.
+#[cfg(test)]
+pub mod test_json {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use extism_pdk::json::{self, Value};
+    use tempfile::TempDir;
+
+    /// The plugin's file `name` on the test card at `root`.
+    pub fn file(root: &TempDir, name: &str) -> PathBuf {
+        root.path().join(super::FOLDER).join(name)
+    }
+
+    /// The JSON file at `path`.
+    pub fn read(path: &Path) -> Value {
+        json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    /// Writes `value` as the JSON file at `path`, creating its folder.
+    pub fn write(path: &Path, value: &Value) {
+        write_text(path, &value.to_string());
+    }
+
+    /// Writes `text`, such as a file that isn't valid JSON, to `path`, creating its folder.
+    pub fn write_text(path: &Path, text: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,15 +457,11 @@ mod tests {
     use tempfile::TempDir;
 
     fn device_file(root: &TempDir) -> PathBuf {
-        root.path().join(FOLDER).join(DEVICE_FILE)
+        test_json::file(root, DEVICE_FILE)
     }
 
     fn server_file(root: &TempDir) -> PathBuf {
-        root.path().join(FOLDER).join(SERVER_FILE)
-    }
-
-    fn read_json(path: PathBuf) -> Value {
-        json::from_slice(&fs::read(path).unwrap()).unwrap()
+        test_json::file(root, SERVER_FILE)
     }
 
     #[test]
@@ -369,7 +480,7 @@ mod tests {
         assert_eq!(card.pocket_id().unwrap(), id);
 
         assert_eq!(
-            read_json(device_file(&root)),
+            test_json::read(&device_file(&root)),
             json!({"schema": 1, "pocket_id": id.to_string(), "last_synced_at": null})
         );
         assert!(!root.path().join(FOLDER).join("device.json.part").exists());
@@ -378,16 +489,14 @@ mod tests {
     #[test]
     fn an_existing_id_is_read() {
         let root = test_card();
-        fs::create_dir(root.path().join(FOLDER)).unwrap();
-        fs::write(
-            device_file(&root),
+        test_json::write_text(
+            &device_file(&root),
             r#"{
               "schema": 1,
               "pocket_id": "6f1c5d0e-2b7a-4c1e-9a3d-0e5f8b2c4d71",
               "last_synced_at": "2026-11-18T09:00:00Z"
             }"#,
-        )
-        .unwrap();
+        );
         let id = Card::new(root.path()).pocket_id().unwrap();
         assert_eq!(id.to_string(), "6f1c5d0e-2b7a-4c1e-9a3d-0e5f8b2c4d71");
     }
@@ -395,18 +504,16 @@ mod tests {
     #[test]
     fn a_device_file_needs_only_the_id() {
         let root = test_card();
-        fs::create_dir(root.path().join(FOLDER)).unwrap();
         let id = "6f1c5d0e-2b7a-4c1e-9a3d-0e5f8b2c4d71";
-        fs::write(device_file(&root), json!({"pocket_id": id}).to_string()).unwrap();
+        test_json::write(&device_file(&root), &json!({"pocket_id": id}));
         assert_eq!(Card::new(root.path()).pocket_id().unwrap().to_string(), id);
     }
 
     #[test]
     fn a_broken_device_file_is_left_alone() {
         let root = test_card();
-        fs::create_dir(root.path().join(FOLDER)).unwrap();
         for broken in [r#"{"schema": 1, "pocket_id": "../../x"}"#, "{"] {
-            fs::write(device_file(&root), broken).unwrap();
+            test_json::write_text(&device_file(&root), broken);
             let result = Card::new(root.path()).pocket_id();
             assert!(
                 matches!(result, Err(PocketIdError::Mismatch(_))),
@@ -429,10 +536,102 @@ mod tests {
     fn a_failed_write_leaves_no_part_file() {
         let root = test_card();
         // A folder with something in it can't be replaced by a file, so the rename fails.
-        let target = root.path().join(FOLDER).join("server.json");
-        fs::create_dir_all(target.join("in-the-way")).unwrap();
-        assert!(write_whole(&target, b"{}").is_err());
+        fs::create_dir_all(server_file(&root).join("in-the-way")).unwrap();
+        let card = Card::new(root.path());
+        assert!(card.write(SERVER_FILE, &json!({})).is_err());
         assert!(!root.path().join(FOLDER).join("server.json.part").exists());
+    }
+
+    #[test]
+    fn a_file_written_with_a_backup_keeps_the_one_it_replaces() {
+        let root = test_card();
+        let card = Card::new(root.path());
+        card.write_with_backup("notes.json", &json!({"n": 1}))
+            .unwrap();
+        card.write_with_backup("notes.json", &json!({"n": 2}))
+            .unwrap();
+        let folder = root.path().join(FOLDER);
+        assert_eq!(test_json::read(&folder.join("notes.json")), json!({"n": 2}));
+        assert_eq!(
+            test_json::read(&folder.join("notes.json.bak")),
+            json!({"n": 1})
+        );
+        assert!(!folder.join("notes.json.tmp").exists());
+        assert_eq!(
+            card.read_with_backup("notes.json"),
+            Ok(Some(Recovered::File(json!({"n": 2}))))
+        );
+    }
+
+    #[test]
+    fn a_missing_or_broken_file_falls_back_to_its_backup() {
+        let root = test_card();
+        let card = Card::new(root.path());
+        let folder = root.path().join(FOLDER);
+        test_json::write_text(&folder.join("notes.json.bak"), r#"{"n": 1}"#);
+        // A write cut off between its two renames leaves only the backup.
+        assert_eq!(
+            card.read_with_backup("notes.json"),
+            Ok(Some(Recovered::Backup(json!({"n": 1}), None)))
+        );
+        test_json::write_text(&folder.join("notes.json"), "{");
+        let broken = ReadError::Format("the file ends early, at line 1, column 1".into());
+        assert_eq!(
+            card.read_with_backup("notes.json"),
+            Ok(Some(Recovered::Backup(json!({"n": 1}), Some(broken))))
+        );
+    }
+
+    #[test]
+    fn without_a_backup_to_read_the_files_own_problem_is_reported() {
+        let root = test_card();
+        let card = Card::new(root.path());
+        let folder = root.path().join(FOLDER);
+        assert_eq!(card.read_with_backup::<Value>("notes.json"), Ok(None));
+        test_json::write_text(&folder.join("notes.json"), "{");
+        let broken = || ReadError::Format("the file ends early, at line 1, column 1".into());
+        let unreadable = Err(Unreadable::File(broken()));
+        assert_eq!(card.read_with_backup::<Value>("notes.json"), unreadable);
+        test_json::write_text(&folder.join("notes.json.bak"), "[");
+        let unreadable = Err(Unreadable::File(broken()));
+        assert_eq!(card.read_with_backup::<Value>("notes.json"), unreadable);
+        // With the file missing, the backup is the one to fix.
+        fs::remove_file(folder.join("notes.json")).unwrap();
+        let read = card.read_with_backup::<Value>("notes.json");
+        assert!(matches!(read, Err(Unreadable::Backup(_))), "{read:?}");
+    }
+
+    #[test]
+    fn a_file_that_cant_be_read_doesnt_replace_its_backup() {
+        let root = test_card();
+        let card = Card::new(root.path());
+        let folder = root.path().join(FOLDER);
+        test_json::write_text(&folder.join("notes.json"), "{");
+        test_json::write(&folder.join("notes.json.bak"), &json!({"n": 1}));
+        card.write_with_backup("notes.json", &json!({"n": 2}))
+            .unwrap();
+        assert_eq!(test_json::read(&folder.join("notes.json")), json!({"n": 2}));
+        assert_eq!(
+            test_json::read(&folder.join("notes.json.bak")),
+            json!({"n": 1})
+        );
+    }
+
+    #[test]
+    fn a_failed_write_with_a_backup_leaves_the_file_alone() {
+        let root = test_card();
+        let card = Card::new(root.path());
+        card.write_with_backup("notes.json", &json!({"n": 1}))
+            .unwrap();
+        // A folder with something in it where the new file is written first.
+        let folder = root.path().join(FOLDER);
+        fs::create_dir_all(folder.join("notes.json.tmp").join("in-the-way")).unwrap();
+        assert!(
+            card.write_with_backup("notes.json", &json!({"n": 2}))
+                .is_err()
+        );
+        assert_eq!(test_json::read(&folder.join("notes.json")), json!({"n": 1}));
+        assert!(!folder.join("notes.json.bak").exists());
     }
 
     #[test]
@@ -441,7 +640,7 @@ mod tests {
         let folder = root.path().join(FOLDER);
         fs::create_dir_all(folder.join("folder.part")).unwrap();
         for name in ["device.json.part", "server.json.part", "notes.txt"] {
-            fs::write(folder.join(name), "").unwrap();
+            test_json::write_text(&folder.join(name), "");
         }
         Card::new(root.path()).remove_leftover_parts();
         let mut left: Vec<_> = fs::read_dir(&folder)
@@ -468,7 +667,7 @@ mod tests {
             Ok(Some("https://romm.example.com".into()))
         );
         assert_eq!(
-            read_json(server_file(&root)),
+            test_json::read(&server_file(&root)),
             json!({"schema": 1, "host": "https://romm.example.com"})
         );
     }
@@ -476,12 +675,10 @@ mod tests {
     #[test]
     fn a_hand_written_server_json_needs_only_host() {
         let root = test_card();
-        fs::create_dir(root.path().join(FOLDER)).unwrap();
-        fs::write(
-            server_file(&root),
+        test_json::write_text(
+            &server_file(&root),
             r#"{"host": " http://192.168.1.5:8080 "}"#,
-        )
-        .unwrap();
+        );
         let host = Card::new(root.path()).server_host();
         assert_eq!(host, Ok(Some("http://192.168.1.5:8080".into())));
     }
@@ -489,7 +686,6 @@ mod tests {
     #[test]
     fn a_server_json_without_an_address_has_no_host() {
         let root = test_card();
-        fs::create_dir(root.path().join(FOLDER)).unwrap();
         for file in [
             json!({"host": ""}),
             json!({"host": "  "}),
@@ -497,7 +693,7 @@ mod tests {
             json!({"host": 5}),
             json!({"api_key": "k"}),
         ] {
-            fs::write(server_file(&root), file.to_string()).unwrap();
+            test_json::write(&server_file(&root), &file);
             assert_eq!(Card::new(root.path()).server_host(), Ok(None), "{file}");
         }
     }
@@ -505,14 +701,13 @@ mod tests {
     #[test]
     fn changing_the_host_keeps_the_rest_of_server_json() {
         let root = test_card();
-        fs::create_dir(root.path().join(FOLDER)).unwrap();
         let before = json!({"host": "https://old.example.com", "api_key": "k", "collection": 12});
-        fs::write(server_file(&root), before.to_string()).unwrap();
+        test_json::write(&server_file(&root), &before);
         Card::new(root.path())
             .save_server_host("https://new.example.com")
             .unwrap();
         assert_eq!(
-            read_json(server_file(&root)),
+            test_json::read(&server_file(&root)),
             json!({"schema": 1, "host": "https://new.example.com", "api_key": "k", "collection": 12})
         );
     }
@@ -520,14 +715,13 @@ mod tests {
     #[test]
     fn a_new_host_keeps_the_rest_of_a_server_json_without_one() {
         let root = test_card();
-        fs::create_dir(root.path().join(FOLDER)).unwrap();
         let before = json!({"schema": "1", "host": null, "api_key": "k", "romm_device_id": "d"});
-        fs::write(server_file(&root), before.to_string()).unwrap();
+        test_json::write(&server_file(&root), &before);
         Card::new(root.path())
             .save_server_host("https://romm.example.com")
             .unwrap();
         assert_eq!(
-            read_json(server_file(&root)),
+            test_json::read(&server_file(&root)),
             json!({"schema": "1", "host": "https://romm.example.com", "api_key": "k", "romm_device_id": "d"})
         );
     }
@@ -535,9 +729,8 @@ mod tests {
     #[test]
     fn a_broken_server_json_is_reported_and_kept() {
         let root = test_card();
-        fs::create_dir(root.path().join(FOLDER)).unwrap();
         let broken = r#"{"host": "https://romm.example.com", "api_key": "k",}"#;
-        fs::write(server_file(&root), broken).unwrap();
+        test_json::write_text(&server_file(&root), broken);
         let card = Card::new(root.path());
         assert!(card.server_host().is_err());
         assert!(card.save_server_host("https://other.example.com").is_err());
@@ -549,15 +742,14 @@ mod tests {
     #[test]
     fn a_saved_sign_in_is_read_back_and_keeps_the_rest_of_server_json() {
         let root = test_card();
-        fs::create_dir(root.path().join(FOLDER)).unwrap();
         let before =
             json!({"host": "https://romm.example.com", "api_key": "rmm_old", "collection": 12});
-        fs::write(server_file(&root), before.to_string()).unwrap();
+        test_json::write(&server_file(&root), &before);
         let card = Card::new(root.path());
         card.save_sign_in(&test_sign_in("rmm_new")).unwrap();
         assert_eq!(card.sign_in(), Ok(Some(test_sign_in("rmm_new"))));
         assert_eq!(
-            read_json(server_file(&root)),
+            test_json::read(&server_file(&root)),
             json!({
                 "schema": 1,
                 "host": "https://romm.example.com",
@@ -571,7 +763,6 @@ mod tests {
     #[test]
     fn a_sign_in_needs_a_usable_token_and_a_device_id() {
         let root = test_card();
-        fs::create_dir(root.path().join(FOLDER)).unwrap();
         let card = Card::new(root.path());
         assert_eq!(card.sign_in(), Ok(None));
         for file in [
@@ -582,7 +773,7 @@ mod tests {
             json!({"api_key": "rmm k", "romm_device_id": "d"}),
             json!({"api_key": "rmm_k\nX-Other: 1", "romm_device_id": "d"}),
         ] {
-            fs::write(server_file(&root), file.to_string()).unwrap();
+            test_json::write(&server_file(&root), &file);
             assert_eq!(card.sign_in(), Ok(None), "{file}");
         }
     }
@@ -590,7 +781,6 @@ mod tests {
     #[test]
     fn the_romm_device_id_is_read_without_a_sign_in() {
         let root = test_card();
-        fs::create_dir(root.path().join(FOLDER)).unwrap();
         let card = Card::new(root.path());
         assert_eq!(card.romm_device_id(), Ok(None));
         for (file, device_id) in [
@@ -602,7 +792,7 @@ mod tests {
             (json!({"api_key": "rmm_k", "romm_device_id": ""}), None),
             (json!({"romm_device_id": 5}), None),
         ] {
-            fs::write(server_file(&root), file.to_string()).unwrap();
+            test_json::write(&server_file(&root), &file);
             assert_eq!(
                 card.romm_device_id(),
                 Ok(device_id.map(Into::into)),
@@ -636,7 +826,6 @@ mod tests {
     #[test]
     fn errors_say_where_the_problem_is_not_what_the_file_holds() {
         let root = test_card();
-        fs::create_dir(root.path().join(FOLDER)).unwrap();
         let card = Card::new(root.path());
         let id = "6f1c5d0e-2b7a-4c1e-9a3d-0e5f8b2c4d71";
         for (device_file_text, expected) in [
@@ -650,15 +839,15 @@ mod tests {
             ),
             ("{".to_string(), "the file ends early, at line 1, column 1"),
         ] {
-            fs::write(device_file(&root), &device_file_text).unwrap();
+            test_json::write_text(&device_file(&root), &device_file_text);
             let error = card.pocket_id().unwrap_err().to_string();
             assert_eq!(error, expected, "{device_file_text}");
         }
 
-        fs::write(server_file(&root), r#""rmm_secret123""#).unwrap();
+        test_json::write_text(&server_file(&root), r#""rmm_secret123""#);
         let error = card.server_host().unwrap_err().to_string();
         assert_eq!(error, "the file isn't a JSON object, at line 1, column 15");
-        fs::write(server_file(&root), r#"{"api_key": "rmm_secret123",}"#).unwrap();
+        test_json::write_text(&server_file(&root), r#"{"api_key": "rmm_secret123",}"#);
         let error = card.server_host().unwrap_err().to_string();
         assert_eq!(error, "not valid JSON at line 1, column 29");
     }
