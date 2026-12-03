@@ -1,0 +1,7 @@
+{
+  "core": {
+    "magic": "APF_VER_1",
+    "metadata": { "platform_ids": ["gbc", "gb"], "shortname": "TwoPlatforms", "author": "Fixture" },
+    "cores": [{ "id": 0, "filename": "two.rev" }]
+  }
+}

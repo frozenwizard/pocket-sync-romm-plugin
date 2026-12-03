@@ -1,0 +1,34 @@
+{
+    "data": {
+        "magic": "APF_VER_1",
+        "data_slots": [
+            {
+                "name": "Cartridge",
+                "id": "0x100",
+                "required": true,
+                "parameters": 129,
+                "extensions": [
+					"gb"
+                ],
+                "size_exact": 0,
+                "size_maximum": 8388608
+            },
+			{
+                "name": "Save RAM",
+                "id": "0x101",
+                "parameters": 36,
+                "nonvolatile": true,
+                "extensions": ["sav"],
+                "size_exact": null
+            },
+			{
+                "name": "BIOS",
+				"filename": "dmg_bios.bin",
+                "id": "0x103",
+                "parameters": 137,
+                "nonvolatile": false,
+                "extensions": ["bin"]
+            }						
+        ]
+    }
+}

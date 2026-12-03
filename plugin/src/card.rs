@@ -14,8 +14,15 @@ use uuid::Uuid;
 
 use crate::romm::SignIn;
 
+mod cores;
+
+pub use cores::{Core, Extensions, UnreadableCore};
+
+/// The Pocket's folder of cores.
+const CORES: &str = "Cores";
+
 /// Folders every Pocket card has.
-const POCKET_FOLDERS: [&str; 3] = ["Cores", "Assets", "Platforms"];
+const POCKET_FOLDERS: [&str; 3] = [CORES, "Assets", "Platforms"];
 
 /// The plugin's folder on the card.
 const FOLDER: &str = "romm-sync";
@@ -80,8 +87,8 @@ struct ServerFile {
     rest: Map<String, Value>,
 }
 
-/// Why one of the plugin's files can't be read. Each says where the problem is and never quotes the
-/// file, so a token in it can't reach the log.
+/// Why a JSON file on the card can't be read: one of the plugin's, or a core's. Each says where the
+/// problem is and never quotes the file, so a token in it can't reach the log.
 #[derive(Debug, PartialEq)]
 pub enum ReadError {
     /// Reading the file failed.
@@ -199,6 +206,15 @@ impl Card {
         Ok(text_field(file.as_ref(), "romm_device_id"))
     }
 
+    /// Whether games for platforms without a core on the Pocket are copied too, from
+    /// `copy_games_without_core` in `romm-sync/server.json`. False unless it's `true`.
+    pub fn copy_games_without_core(&self) -> Result<bool, ReadError> {
+        let file = self.read::<Map<String, Value>>(SERVER_FILE)?;
+        Ok(file
+            .and_then(|file| file.get("copy_games_without_core")?.as_bool())
+            .unwrap_or(false))
+    }
+
     /// Sets `host` in `romm-sync/server.json`, keeping the rest of the file, sign-in included. A
     /// missing file is created. One that can't be read is left alone, since it may hold the
     /// sign-in.
@@ -248,17 +264,7 @@ impl Card {
 
     /// The JSON file `name` in the plugin's folder, or `None` if there's no such file.
     fn read<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>, ReadError> {
-        let bytes = match fs::read(self.path(name)) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(ReadError::Io(error.to_string())),
-        };
-        let mut file = json::Deserializer::from_slice(&bytes);
-        let value = serde_path_to_error::deserialize(&mut file)
-            .map_err(|error| describe(&error.path().to_string(), error.into_inner()))?;
-        // Nothing may follow the JSON value, as `json::from_slice` checks.
-        file.end().map_err(|error| describe(".", error))?;
-        Ok(Some(value))
+        read_json(&self.path(name))
     }
 
     /// Writes `file` as the JSON file `name` in the plugin's folder.
@@ -332,6 +338,21 @@ impl Card {
     fn path(&self, name: &str) -> PathBuf {
         self.root.join(FOLDER).join(name)
     }
+}
+
+/// The JSON file at `path`, or `None` if there's no such file.
+fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, ReadError> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(ReadError::Io(error.to_string())),
+    };
+    let mut file = json::Deserializer::from_slice(&bytes);
+    let value = serde_path_to_error::deserialize(&mut file)
+        .map_err(|error| describe(&error.path().to_string(), error.into_inner()))?;
+    // Nothing may follow the JSON value, as `json::from_slice` checks.
+    file.end().map_err(|error| describe(".", error))?;
+    Ok(Some(value))
 }
 
 /// The text in field `name` of `file`, trimmed. `None` when it's missing, empty or not text.
@@ -798,6 +819,22 @@ mod tests {
                 Ok(device_id.map(Into::into)),
                 "{file}"
             );
+        }
+    }
+
+    #[test]
+    fn games_without_a_core_are_copied_only_when_server_json_says_true() {
+        let root = test_card();
+        let card = Card::new(root.path());
+        assert_eq!(card.copy_games_without_core(), Ok(false));
+        for (file, copied) in [
+            (json!({"copy_games_without_core": true}), true),
+            (json!({"copy_games_without_core": false}), false),
+            (json!({"copy_games_without_core": "true"}), false),
+            (json!({"host": "https://romm.example.com"}), false),
+        ] {
+            test_json::write(&server_file(&root), &file);
+            assert_eq!(card.copy_games_without_core(), Ok(copied), "{file}");
         }
     }
 
