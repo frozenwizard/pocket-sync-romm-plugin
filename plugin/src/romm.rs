@@ -164,12 +164,23 @@ pub struct Game {
     /// RomM's system for it, such as `gba`.
     #[serde(rename = "platform_slug")]
     pub system: String,
+    /// A game the user owns on a cartridge, with no file in RomM.
+    pub is_physical: bool,
+    /// RomM's last scan couldn't find its file, as when a share wasn't mounted. A later scan that
+    /// finds it clears this.
+    pub missing_from_fs: bool,
     pub files: Vec<GameFile>,
+}
+
+impl Game {
+    /// Its name for the log: RomM's, or `#<id>` when RomM hasn't matched it.
+    pub fn log_name(&self) -> String {
+        self.name.clone().unwrap_or_else(|| format!("#{}", self.id))
+    }
 }
 
 /// One of a game's files.
 #[derive(Debug, Deserialize)]
-#[expect(dead_code, reason = "only logged until Sync now plans from it")]
 pub struct GameFile {
     pub id: u64,
     pub file_name: String,
@@ -196,12 +207,7 @@ impl GameFile {
 }
 
 /// A file inside an archive.
-#[derive(Debug, Deserialize)]
-// The tests read every field.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "only logged until Sync now plans from it")
-)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct ArchiveMember {
     pub name: String,
     pub size: u64,
@@ -238,6 +244,13 @@ struct Heartbeat {
 struct System {
     #[serde(rename = "VERSION")]
     version: String,
+}
+
+/// `GET /api/config`, keeping only what the plugin reads.
+#[derive(Deserialize)]
+struct Config {
+    #[serde(rename = "SCAN_REGION_PRIORITY")]
+    region_order: Vec<String>,
 }
 
 /// The URL RomM's paths join onto. `None` unless `host` is an `http://` or `https://` address with
@@ -349,6 +362,20 @@ pub fn collections(
 ) -> Result<Vec<Collection>, ListError> {
     let request = Request::get(base.api(&["collections"])).with_bearer(sign_in.api_key());
     get_list(pocket_sync, &request)
+}
+
+/// RomM's region order, `scan.priority.region` in its `config.yml`, most wanted first, such as
+/// `us, wor, ss, eu, jp`. Anyone can read it, so it's asked for without the sign-in.
+pub fn region_order(
+    pocket_sync: &mut impl PocketSync,
+    base: &BaseUrl,
+) -> Result<Vec<String>, RequestError> {
+    let response = send(pocket_sync, &Request::get(base.api(&["config"])))?;
+    if response.status != 200 {
+        return Err(RequestError::Unexpected(response.status));
+    }
+    let config: Config = parse(&response)?;
+    Ok(config.region_order)
 }
 
 /// Every game in collection `collection_id`, with its files, a page at a time.
@@ -705,6 +732,8 @@ mod tests {
                     "id": id,
                     "name": format!("Game {id}"),
                     "platform_slug": "gb",
+                    "is_physical": false,
+                    "missing_from_fs": false,
                     "fs_name": format!("Game {id}.gb"),
                     "files": [{
                         "id": id * 10,
@@ -744,7 +773,7 @@ mod tests {
     fn a_games_archive_members_are_read() {
         let mut pocket_sync = FakePocketSync::default();
         let body = r#"{"items": [{
-            "id": 4, "name": null, "platform_slug": "gba",
+            "id": 4, "name": null, "platform_slug": "gba", "is_physical": false, "missing_from_fs": true,
             "files": [{
                 "id": 40, "file_name": "Game.zip", "file_size_bytes": 1000,
                 "md5_hash": null, "category": "game",
@@ -762,6 +791,7 @@ mod tests {
         .unwrap();
         let file = &games[0].files[0];
         assert_eq!(games[0].name, None);
+        assert!(games[0].missing_from_fs && !games[0].is_physical);
         assert_eq!(file.category.as_deref(), Some("game"));
         let members = file.archive_members.as_ref().unwrap();
         assert_eq!((&*members[0].name, members[0].size), ("Game.gba", 4194304));
@@ -786,6 +816,28 @@ mod tests {
         let member = json::json!({"name": "Game.gba", "size": 0, "md5_hash": ""});
         let member = json::from_value::<ArchiveMember>(member).unwrap();
         assert_eq!(member.md5_hash, None);
+    }
+
+    const CONFIG: &str = "https://romm.example.com/api/config";
+
+    #[test]
+    fn the_region_order_is_read_from_romms_config_without_the_sign_in() {
+        let mut pocket_sync = FakePocketSync::default();
+        let body = r#"{"CONFIG_FILE_MOUNTED": true, "SCAN_REGION_PRIORITY": ["eu", "us"]}"#;
+        pocket_sync.respond("GET", CONFIG, 200, body);
+        let order = region_order(&mut pocket_sync, &base("https://romm.example.com"));
+        assert_eq!(order, Ok(vec!["eu".to_string(), "us".into()]));
+        assert_eq!(pocket_sync.sent[0].headers, []);
+    }
+
+    #[test]
+    fn a_config_without_a_region_order_is_unexpected() {
+        for (status, body) in [(200, "{}"), (500, "oops")] {
+            let mut pocket_sync = FakePocketSync::default();
+            pocket_sync.respond("GET", CONFIG, status, body);
+            let order = region_order(&mut pocket_sync, &base("https://romm.example.com"));
+            assert_eq!(order, Err(RequestError::Unexpected(status)), "{body}");
+        }
     }
 
     #[test]

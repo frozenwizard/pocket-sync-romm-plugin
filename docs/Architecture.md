@@ -206,6 +206,7 @@ The plugin is one Rust crate with modules split along these lines. Logic that do
 | `card` | Checking the card, reading `core.json` and `data.json`, card paths, the plugin's card files (`device.json`, `server.json`) |
 | `platforms` | RomM system ↔ Pocket platform ID mapping, checked against installed cores |
 | `manifest` | Loading, saving (safely, with `.bak`) and querying the record of what the plugin put on the card |
+| `choose` | Picking each game's file and its path on the Pocket ([9.2](#92-choosing-what-to-copy)) |
 | `plan` | Comparing the collection, manifest, card and cores into add / update / rename / adopt / remove / re-add / skip |
 | `transfer` | Staging downloads in `host/tmp/`, unzipping, verifying hashes, copying to the card, `.part` then rename |
 | `saves` | Decisions, upload, download, conflicts, backups |
@@ -335,6 +336,7 @@ Permissions requested when pairing, covering every planned milestone so nobody h
 | Create the Pocket collection | `POST /api/collections` | `collections.write` |
 | Games in the collection | `GET /api/roms?collection_id=…&with_files=true&limit=…&offset=…`, optionally `&updated_after=…` | `roms.read` |
 | One game | `GET /api/roms/{id}` | `roms.read` |
+| Read RomM's region order | `GET /api/config` (`SCAN_REGION_PRIORITY`), without the sign-in | none |
 | Download a game file | `GET /api/roms/{id}/content/{file_name}?file_ids={file_id}` with `Range: bytes=…` | `roms.read` |
 | List a game's saves | `GET /api/saves?rom_id=…&slot=<Pocket slot>&device_id=…` | `assets.read`, `devices.read` |
 | Upload a save | `POST /api/saves?rom_id=…&slot=<Pocket slot>&emulator=analogue-pocket&device_id=…&overwrite=…&content_hash=…`, multipart field `saveFile` | `assets.write`, `devices.write` |
@@ -396,15 +398,16 @@ A mapping table (data in the plugin, with tests) turns RomM's system into the Po
 
 ### 9.2 Choosing what to copy
 
-For each game with a file on the server (physical and missing games are skipped first, [9.3](#93-planning)):
+For each game with a file on the server (physical and missing games are skipped first, with a reason, [9.3](#93-planning)), and a platform this Pocket plays ([9.1](#91-systems)):
 
 1. Take its files in the `game` category (or uncategorised), ignoring manuals and other documents.
-2. Find the extensions the platform's cores accept: the `extensions` of each core's game slot in `data.json`, the slot with no fixed `filename` that isn't `nonvolatile`, core-specific or an instance JSON. When they list none (ColecoVision's lists none), or the platform has no core, use the table's usual extensions for it.
+2. Find the extensions the platform's cores accept: the `extensions` of each core's game slot in `data.json`, the slot with no fixed `filename` that isn't `nonvolatile`, core-specific or an instance JSON. When they list none (ColecoVision's lists none), or the platform has no core, use the table's usual extensions for it. Extensions match whatever their capitalisation.
 3. If a file has an accepted extension, copy it as it is.
-4. If it's a zip and the core doesn't take zips, look in `archive_members` for a file with an accepted extension. The plugin then knows the name, size and hashes it will unpack before downloading.
-5. Use RomM's file name, with the extension's capitalisation changed to the core's (`.GBA` → `.gba`).
-6. Two games that would land on the same path: keep the first and skip the second with a reason.
-7. Nothing suitable: skip with a reason ("No .gba file in this game's zip").
+4. If it's a zip and the core doesn't take zips, look in `archive_members` for a file with an accepted extension. The plugin then knows the name, size and hashes it will unpack before downloading. A zip whose contents RomM didn't list, as it doesn't when it doesn't hash ([19](#19-open-questions), question 7), is left out of the choice. When nothing else fits, the game is skipped with a reason.
+5. More than one file that could be the game (a game folder holding several regions): RomM's region order picks one, by the regions in the files' names (`(USA)`, `(U)`, `[E]`, as RomM reads them). The order is `scan.priority.region` in RomM's `config.yml`, read from `GET /api/config`, or RomM's own `us, wor, ss, eu, jp` when that can't be read. When no file names a region in the order, or the best two tie, the game is skipped with a reason rather than guessed.
+6. Use RomM's file name (for a file in a zip, its name without the zip's folders), with the extension spelled as the platform's first core spells it (`.GBA` → `.gba`), cores taken by folder name. Characters FAT32 and exFAT can't hold (`\ / : * ? " < > |` and control characters) become `_`. A name with nothing else left is skipped with a reason. The path is `Assets/<platform>/common/<name>`.
+7. Two games that would land on the same path, compared without regard to capitals as the card does: keep the first and skip the second with a reason.
+8. Nothing suitable: skip with a reason ("no file this Pocket takes (.gba)").
 
 ### 9.3 Planning
 
@@ -442,7 +445,7 @@ The plugin can't see the card's free space. The confirmation shows the total to 
 For each game to add or update:
 
 1. **Download** into `host/tmp/<rom_id>/`, in pieces of up to 32 MB with `Range`, appending to one file and logging progress. A piece that fails is retried a few times before the game is marked failed.
-2. **Check** size, and the hash when RomM has one, against RomM's file details.
+2. **Check** size, and the hash when RomM has one, against RomM's file details. A zip is checked by size only: RomM's hash for a zip is over the files inside it, not the zip ([research](research/romm-api.md#game-files)), so each unpacked file is checked against its own hash in step 3.
 3. **Unpack** if needed, and check the unpacked file against `archive_members`.
 4. **Copy to the card** as `<name>.part`, in large sequential writes, then rename to the final name.
 5. **Record** the file in the manifest (in memory; written every few games).
@@ -693,7 +696,7 @@ Each milestone is small, tested commits, with its tests passing before the next 
 4. **Shared saves:** convert in the plugin or through RomM's sigil; which Game Boy layout to write (gambatte, used by Rommarch and the web player, or mGBA, used by RomP); whether sharing is a per-Pocket setting; how conflicts with libretro clients work in `autosave`. Also confirm whether the Pocket's timestamp is UTC or local time.
 5. **Cores:** core quirks such as PC Engine's MB128 save size. (RomM's system names are settled: PC Engine is `tg16`; see [research/pocket-cores.md](research/pocket-cores.md).)
 6. **A game updated under a new file name:** its save is named after the old file. Should the save follow the game, which suits a new revision though saves aren't always compatible between versions, or start empty? Decide with save sync (M4).
-7. **Files RomM didn't hash:** Adopt ([9.3](#93-planning)) and recovery after a cut-off run ([13](#13-safety-rules), rule 4) need RomM's MD5 to match the card file's. With hashing off in RomM, or on a platform RomM doesn't hash, should the plugin trust the size, or never adopt and download again? RomM also lists no `archive_members` then, so a zip can't be looked into before downloading ([9.2](#92-choosing-what-to-copy), step 4). Decide with M3.
+7. **Files RomM didn't hash:** Adopt ([9.3](#93-planning)) and recovery after a cut-off run ([13](#13-safety-rules), rule 4) need RomM's MD5 to match the card file's. With hashing off in RomM, or on a platform RomM doesn't hash, should the plugin trust the size, or never adopt and download again? RomM also lists no `archive_members` then, so a zip can't be looked into before downloading ([9.2](#92-choosing-what-to-copy), step 4); for now such a zip is skipped. Decide with M3.
 
 ## 20. References
 

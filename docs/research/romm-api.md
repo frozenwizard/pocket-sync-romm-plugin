@@ -51,6 +51,7 @@ RomM is a FastAPI app (`backend/main.py:118-124`) that keeps FastAPI's default s
 | Call | Permission | RomP | Plugin |
 |---|---|---|---|
 | `GET /api/heartbeat` | none | ✓ | ✓ |
+| `GET /api/config` | none | | ✓ |
 | `POST /api/auth/device/init` | none | ✓ | ✓ |
 | `POST /api/auth/device/token` | none | ✓ | ✓ |
 | `GET /api/users/me` | `me.read` | ✓ | |
@@ -152,6 +153,18 @@ Schema names are the ones in the spec and in `frontend/src/__generated__/models/
 - **Version:** RomP takes the part of `SYSTEM.VERSION` before the first `.` as the major version and needs 5 or more; it also accepts `"development"` (`client.rs:53-69`). The plugin needs 5.4.
 - **Older servers:** `DEVICE_INSTALL` is missing before 5.4, so read it as optional.
 - **Server clock:** the response's HTTP `Date` header is the server's clock. RomP reads it to set its sync cursor (`client.rs:199-206`).
+
+### Config
+
+`GET /api/config` → `ConfigResponse`: RomM's settings from `config.yml`. Anyone can read it (`endpoints/configs.py:145`, no `protected_route`); with a sign-in it also gives `CONFIG_FILE_PARSE_ERROR`. The plugin reads only the region order:
+
+```json
+{ "CONFIG_FILE_MOUNTED": true, "SCAN_REGION_PRIORITY": ["us", "wor", "ss", "eu", "jp"] }
+```
+
+- `SCAN_REGION_PRIORITY` is `scan.priority.region`, most wanted first, defaulting to `us, wor, ss, eu, jp` (`config/config_manager.py:890`; the same in 5.4.0). RomM uses it to pick titles, artwork and release dates from metadata.
+- The codes are RomM's lowercase region codes (`REGION_NAME_TO_PROVIDER_SHORTCODE` in `handler/filesystem/base_handler.py`): `us` USA, `wor` World, `eu` Europe, `jp` Japan, `uk` England, `de` Germany, and so on. `ss` and `cus` are ScreenScraper's own, not regions, so no file name maps to them.
+- A file name's regions are its round or square tags, comma-separated, each matching a region's name or its short code in `REGIONS` (`(USA, Europe)`, `(U)`, `[E]`), in any capitalisation (`parse_tags` in `handler/filesystem/roms_handler.py`).
 
 ### Pairing
 
@@ -317,6 +330,8 @@ What comes back depends on how many files are selected (`roms/__init__.py:1829-1
 - **Several files, without `Range`:** a ZIP streamed by nginx's mod_zip, which can't be resumed.
 
 RomP downloads one file at a time with its own `file_ids`, resuming with `Range`. It checks the result against the file's `sha1_hash`, or against `file_size_bytes` when there's no hash or the file is an archive (`download.rs:90-185`).
+
+- **A zip's hashes aren't the zip's.** For an archive RomM can read, `crc_hash`, `md5_hash` and `sha1_hash` are computed over the files inside, in path order, so a hash database can match them (`handler/filesystem/roms_handler.py:1030-1102`). A downloaded zip never matches them: check its size, and each unpacked file against its entry in `archive_members`. An archive RomM can't read is hashed as its raw bytes, and lists no `archive_members`.
 
 ### Firmware
 
@@ -493,6 +508,7 @@ These exist from RomM 5.4 on; older servers answer `404`, which RomP treats as "
 10. **Endpoints differ by version:** 5.4 added notifications, installs, `content_hash` on uploads and `POST /api/saves/{id}/downloaded`. On older servers check the heartbeat version, or treat `404` as "not supported".
 11. **No hash is `""`, not `null`.** RomM stores an empty string for each hash it didn't compute: with `filesystem.skip_hash_calculation: true` in its config, on platforms in `NON_HASHABLE_PLATFORMS` (Switch, PS3 to PS5, PC and the like; no cartridge systems), and for 0-byte files (`handler/filesystem/roms_handler.py:86, 221-231`). Older rows can be `null`. Treat both as no hash.
 12. **Physical and missing games come back by default.** Read `is_physical` and `missing_from_fs` on each game, and skip those games. Don't leave them out with `physical=false&missing=false`: a game is flagged missing when a scan can't find its file, such as on a share that wasn't mounted, so leaving it out makes it look gone from the collection, and the plugin would remove it from the Pocket.
+13. **A zip's MD5 isn't the zip's.** RomM hashes the files inside an archive, not the archive itself, so check a downloaded zip by its size ([Game files](#game-files)).
 
 ## Compared with Architecture.md §8
 
