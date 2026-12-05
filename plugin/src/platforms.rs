@@ -117,13 +117,17 @@ pub struct Target {
 /// For the log: `gba (.gba, .rom)`.
 impl fmt::Display for Target {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let extensions: Vec<_> = self
-            .extensions
-            .iter()
-            .map(|extension| format!(".{extension}"))
-            .collect();
-        write!(f, "{} ({})", self.platform, extensions.join(", "))
+        write!(f, "{} ({})", self.platform, dotted(&self.extensions))
     }
+}
+
+/// `extensions` for the log: `.gba, .rom`.
+pub fn dotted(extensions: &[String]) -> String {
+    let extensions: Vec<_> = extensions
+        .iter()
+        .map(|extension| format!(".{extension}"))
+        .collect();
+    extensions.join(", ")
 }
 
 /// Why a game has no place on the Pocket.

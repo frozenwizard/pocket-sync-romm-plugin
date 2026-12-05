@@ -1,4 +1,5 @@
 mod card;
+mod choose;
 mod flow;
 mod manifest;
 mod platforms;

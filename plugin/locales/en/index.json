@@ -85,7 +85,17 @@
     "no_pocket_platforms": "This Pocket has no cores for the platforms RomM Sync syncs.",
     "copying_without_core": "Games for platforms without a core on this Pocket are copied too, as copy_games_without_core in romm-sync/server.json asks.",
     "system_not_synced": "{game}: RomM Sync doesn't sync {system} games.",
-    "no_core": "{game}: this Pocket has no core for {platform}."
+    "no_core": "{game}: this Pocket has no core for {platform}.",
+    "region_order_unread": "Couldn't read RomM's region order, so RomM Sync uses RomM's usual one: {order}.",
+    "game_goes_to": "{game} goes to {path}",
+    "game_unzips_to": "{game} goes to {path}, unzipped from {zip}",
+    "game_physical": "{game}: skipped, it's a physical game with no file in RomM.",
+    "game_missing": "{game}: skipped, RomM couldn't find its file when it last scanned the library.",
+    "no_game_file": "{game}: skipped, it has no file this Pocket takes ({extensions}).",
+    "zip_not_listed": "{game}: skipped, RomM didn't list what's in its zip, which it does only when it hashes files.",
+    "several_game_files": "{game}: skipped, it has several files that could be the game, and RomM's region order doesn't pick one: {files}",
+    "unusable_name": "{game}: skipped, its file name has nothing left once the characters the card can't hold are replaced.",
+    "same_path": "{game}: skipped, {first} already goes to the same place on the Pocket."
   },
   "problem": {
     "not_json": "not valid JSON at line {line}, column {column}",

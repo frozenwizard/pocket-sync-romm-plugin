@@ -1,0 +1,612 @@
+//! Choosing each game's file, and where it goes on the Pocket. See Architecture.md, section 9.2.
+
+use std::collections::HashMap;
+
+use crate::platforms::{NoTarget, Platforms, Target};
+use crate::romm::{ArchiveMember, Game, GameFile};
+
+/// RomM's own region order, used when its config can't be read.
+pub const ROMM_REGION_ORDER: [&str; 5] = ["us", "wor", "ss", "eu", "jp"];
+
+/// The characters FAT32 and exFAT cards can't hold in a file name, which become `_`. Control
+/// characters do too.
+const NOT_ON_CARD: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
+
+/// A region RomM reads from file names: its short code in a file name (`(U)`), its name (`(USA)`),
+/// and its code in RomM's region order (`us`).
+struct Region {
+    short: &'static str,
+    name: &'static str,
+    code: &'static str,
+}
+
+const fn region(short: &'static str, name: &'static str, code: &'static str) -> Region {
+    Region { short, name, code }
+}
+
+/// RomM's regions, from its `REGIONS` and `REGION_NAME_TO_PROVIDER_SHORTCODE`, leaving out those
+/// with no code in its region order (Public Domain, Unknown, Unlicensed).
+const REGIONS: &[Region] = &[
+    region("A", "Australia", "au"),
+    region("AS", "Asia", "asi"),
+    region("B", "Brazil", "br"),
+    region("C", "Canada", "ca"),
+    region("CH", "China", "cn"),
+    region("E", "Europe", "eu"),
+    region("F", "France", "fr"),
+    region("FN", "Finland", "fi"),
+    region("G", "Germany", "de"),
+    region("GR", "Greece", "gr"),
+    region("H", "Holland", "nl"),
+    region("HK", "Hong Kong", "hk"),
+    region("I", "Italy", "it"),
+    region("J", "Japan", "jp"),
+    region("K", "Korea", "kr"),
+    region("NL", "Netherlands", "nl"),
+    region("NO", "Norway", "no"),
+    region("R", "Russia", "ru"),
+    region("S", "Spain", "sp"),
+    region("SW", "Sweden", "se"),
+    region("T", "Taiwan", "tw"),
+    region("U", "USA", "us"),
+    region("UK", "England", "uk"),
+    region("W", "World", "wor"),
+];
+
+/// RomM's language codes (`LANGUAGES`). RomM reads a tag that is one, with its exact capitals, as a
+/// language before trying it as a region: `(Nl)` is Dutch, where `(NL)` and `(nl)` are the
+/// Netherlands.
+const LANGUAGE_CODES: &[&str] = &[
+    "Ar", "Da", "De", "El", "En", "Es", "Fi", "Fr", "It", "Ja", "Ko", "Nl", "No", "Pl", "Pt",
+    "Pt-BR", "Ru", "Sr", "Sv", "Zh", "nolang",
+];
+
+/// A game's file, chosen to go on the Pocket.
+#[derive(Debug, PartialEq)]
+pub struct Choice {
+    /// The Pocket platform it's copied for.
+    pub platform: &'static str,
+    /// Where it goes, from the card's root: `Assets/<platform>/common/<name>`.
+    pub path: String,
+    /// RomM's file to download.
+    pub file: RommFile,
+    /// The file inside RomM's zip that goes on the Pocket, when the core doesn't take zips.
+    pub member: Option<ArchiveMember>,
+}
+
+/// RomM's file a game's copy comes from: what the download asks for and checks.
+#[derive(Debug, PartialEq)]
+pub struct RommFile {
+    pub id: u64,
+    pub name: String,
+    pub size: u64,
+    /// `None` when RomM has no hash for it. For a zip, RomM's hash is over the files inside, not
+    /// the zip itself, so it can't check a downloaded zip: only its size can.
+    pub md5: Option<String>,
+}
+
+/// Why a game doesn't go on the Pocket.
+#[derive(Debug, PartialEq)]
+pub enum Skip {
+    /// It's a physical game, with no file in RomM.
+    Physical,
+    /// RomM's last scan couldn't find its file.
+    Missing,
+    /// The plugin doesn't sync its RomM system.
+    NotSynced,
+    /// No core on the Pocket plays its platform, which this holds.
+    NoCore(&'static str),
+    /// None of its files has an extension the platform's games take, which this holds.
+    NoFile(Vec<String>),
+    /// Its file is a zip RomM didn't list the contents of, as it doesn't when it doesn't hash.
+    ZipNotListed,
+    /// Several of its files could be the game, and RomM's region order doesn't pick one. Holds
+    /// their names.
+    SeveralFiles(Vec<String>),
+    /// Its file's name has nothing left once the characters the card can't hold are replaced.
+    UnusableName,
+    /// An earlier game, whose name this holds, already goes to the same path.
+    SamePath(String),
+}
+
+/// A file that could be a game's.
+struct Candidate<'a> {
+    file: &'a GameFile,
+    member: Option<&'a ArchiveMember>,
+    /// Its name, without any folder inside the zip.
+    name: &'a str,
+    /// Its extension, as the platform's cores write it.
+    extension: &'a str,
+}
+
+/// Each game's file and where it goes on the Pocket, or why it's skipped, in the order of `games`.
+/// `region_order` is RomM's, most wanted first. Of two games that would go to the same path, the
+/// first keeps it: the card doesn't tell capitals from small letters, so neither does the check.
+pub fn choose(
+    games: &[Game],
+    platforms: &Platforms,
+    region_order: &[String],
+) -> Vec<Result<Choice, Skip>> {
+    let mut claimed = HashMap::<String, String>::new();
+    let mut chosen = Vec::new();
+    for game in games {
+        let choice = choose_one(game, platforms, region_order).and_then(|choice| {
+            match claimed.get(&choice.path.to_lowercase()) {
+                Some(first) => Err(Skip::SamePath(first.clone())),
+                None => {
+                    claimed.insert(choice.path.to_lowercase(), game.log_name());
+                    Ok(choice)
+                }
+            }
+        });
+        chosen.push(choice);
+    }
+    chosen
+}
+
+/// `game`'s file and where it goes, or why it's skipped.
+fn choose_one(game: &Game, platforms: &Platforms, region_order: &[String]) -> Result<Choice, Skip> {
+    if game.is_physical {
+        return Err(Skip::Physical);
+    }
+    if game.missing_from_fs {
+        return Err(Skip::Missing);
+    }
+    let target = platforms
+        .target(&game.system)
+        .map_err(|no_target| match no_target {
+            NoTarget::NotSynced => Skip::NotSynced,
+            NoTarget::NoCore(platform) => Skip::NoCore(platform),
+        })?;
+    let mut candidates = Vec::new();
+    let mut unlisted_zip = false;
+    for file in game.files.iter().filter(|file| file.is_game()) {
+        if let Some(extension) = accepted_extension(&target, &file.file_name) {
+            let name = &file.file_name;
+            candidates.push(Candidate {
+                file,
+                member: None,
+                name,
+                extension,
+            });
+        } else if extension_of(&file.file_name).eq_ignore_ascii_case("zip") {
+            let Some(members) = &file.archive_members else {
+                unlisted_zip = true;
+                continue;
+            };
+            for member in members {
+                let name = base_name(&member.name);
+                if let Some(extension) = accepted_extension(&target, name) {
+                    candidates.push(Candidate {
+                        file,
+                        member: Some(member),
+                        name,
+                        extension,
+                    });
+                }
+            }
+        }
+    }
+    let candidate = match candidates.len() {
+        0 if unlisted_zip => return Err(Skip::ZipNotListed),
+        0 => return Err(Skip::NoFile(once_each(target.extensions))),
+        1 => candidates.remove(0),
+        _ => match by_region(&candidates, region_order) {
+            Some(index) => candidates.remove(index),
+            None => {
+                let names = candidates.iter().map(|candidate| candidate.name.into());
+                return Err(Skip::SeveralFiles(names.collect()));
+            }
+        },
+    };
+    let name = card_name(candidate.name, candidate.extension).ok_or(Skip::UnusableName)?;
+    Ok(Choice {
+        platform: target.platform,
+        path: format!("Assets/{}/common/{name}", target.platform),
+        file: RommFile {
+            id: candidate.file.id,
+            name: candidate.file.file_name.clone(),
+            size: candidate.file.file_size_bytes,
+            md5: candidate.file.md5_hash.clone(),
+        },
+        member: candidate.member.cloned(),
+    })
+}
+
+/// The extension of file `name`, as `target`'s cores write it, when they take it. The first
+/// core's capitalisation wins.
+fn accepted_extension<'a>(target: &'a Target, name: &str) -> Option<&'a str> {
+    let extension = extension_of(name);
+    target
+        .extensions
+        .iter()
+        .find(|accepted| !extension.is_empty() && accepted.eq_ignore_ascii_case(extension))
+        .map(String::as_str)
+}
+
+/// The extension of file `name`, without its dot, or `""` when it has none.
+fn extension_of(name: &str) -> &str {
+    match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => extension,
+        _ => "",
+    }
+}
+
+/// `name` without the folders before it, for a file inside a zip.
+fn base_name(name: &str) -> &str {
+    name.rsplit(['/', '\\']).next().unwrap_or(name)
+}
+
+/// The name file `name` gets on the card: its extension spelled `extension`, and the characters
+/// the card can't hold replaced with `_`. `None` when nothing's left of the name.
+fn card_name(name: &str, extension: &str) -> Option<String> {
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    let stem: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_control() || NOT_ON_CARD.contains(&c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let stem = stem.trim();
+    (!stem.is_empty() && stem.chars().any(|c| c != '.' && c != '_'))
+        .then(|| format!("{stem}.{extension}"))
+}
+
+/// Which of `candidates` RomM's `region_order` wants most, by the regions in their names. `None`
+/// when none names a region in the order, or the best two tie.
+fn by_region(candidates: &[Candidate], region_order: &[String]) -> Option<usize> {
+    let ranks: Vec<Option<usize>> = candidates
+        .iter()
+        .map(|candidate| {
+            regions(candidate.name)
+                .filter_map(|code| {
+                    let wanted = |wanted: &String| wanted.eq_ignore_ascii_case(code);
+                    region_order.iter().position(wanted)
+                })
+                .min()
+        })
+        .collect();
+    let best = ranks.iter().flatten().min()?;
+    let mut at_best = ranks
+        .iter()
+        .enumerate()
+        .filter(|(_, rank)| *rank == &Some(*best));
+    let (index, _) = at_best.next()?;
+    at_best.next().is_none().then_some(index)
+}
+
+/// The region codes of the regions file `name` names in its tags, read as RomM's `parse_tags` reads
+/// them: `(USA, Europe)`, `[U]`, `(Reg Japan)`, `(NL-NO)`.
+fn regions(name: &str) -> impl Iterator<Item = &'static str> + '_ {
+    tags(name)
+        .into_iter()
+        .flat_map(|tag| tag.split(','))
+        .flat_map(|tag| tag_regions(tag.trim()))
+        .map(|region| region.code)
+}
+
+/// The text of each `(…)` and `[…]` tag in `name`, matched as RomM's `\(([^)]+)\)|\[([^]]+)\]` is.
+fn tags(name: &str) -> Vec<&str> {
+    let mut tags = Vec::new();
+    let mut rest = name;
+    while let Some(start) = rest.find(['(', '[']) {
+        let close = if rest[start..].starts_with('(') {
+            ')'
+        } else {
+            ']'
+        };
+        let after = &rest[start + 1..];
+        match after.find(close) {
+            Some(end) if end > 0 => {
+                tags.push(&after[..end]);
+                rest = &after[end + 1..];
+            }
+            _ => rest = after,
+        }
+    }
+    tags
+}
+
+/// The regions one comma-separated part of a tag names, tried in RomM's order: a region's short
+/// code with its exact capitals, then a language's code with its exact capitals (not a region), a
+/// region's name or code in any capitals, `Reg <region>`, and `XX-YY` compounds.
+fn tag_regions(tag: &str) -> Vec<&'static Region> {
+    if let Some(region) = REGIONS.iter().find(|region| region.short == tag) {
+        return vec![region];
+    }
+    if LANGUAGE_CODES.contains(&tag) {
+        return Vec::new();
+    }
+    if let Some(region) = region_named(tag) {
+        return vec![region];
+    }
+    let reg = tag.get(..4).filter(|start| {
+        start[..3].eq_ignore_ascii_case("reg") && matches!(start.as_bytes()[3], b' ' | b'-' | b'|')
+    });
+    if reg.is_some() {
+        return region_named(tag[4..].trim()).into_iter().collect();
+    }
+    compound_regions(tag)
+}
+
+/// The regions of a TOSEC-style compound tag such as `NL-NO`: two-letter parts that are all region
+/// short codes with their exact capitals, or all regions by name or code in any capitals. Parts
+/// that are all language codes are languages, so none.
+fn compound_regions(tag: &str) -> Vec<&'static Region> {
+    let parts: Vec<&str> = tag.split('-').collect();
+    let compound = parts.len() > 1
+        && parts
+            .iter()
+            .all(|part| part.len() == 2 && part.bytes().all(|b| b.is_ascii_alphabetic()));
+    if !compound {
+        return Vec::new();
+    }
+    let exact: Option<Vec<_>> = parts
+        .iter()
+        .map(|part| REGIONS.iter().find(|region| region.short == *part))
+        .collect();
+    if let Some(regions) = exact {
+        return regions;
+    }
+    if parts.iter().all(|part| LANGUAGE_CODES.contains(part)) {
+        return Vec::new();
+    }
+    parts
+        .iter()
+        .map(|part| region_named(part))
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
+}
+
+/// The region with name or short code `tag`, in any capitals.
+fn region_named(tag: &str) -> Option<&'static Region> {
+    REGIONS.iter().find(|region| {
+        tag.eq_ignore_ascii_case(region.name) || tag.eq_ignore_ascii_case(region.short)
+    })
+}
+
+/// `extensions`, each listed once whatever its capitals, keeping the first spelling.
+fn once_each(extensions: Vec<String>) -> Vec<String> {
+    let mut listed: Vec<String> = Vec::new();
+    for extension in extensions {
+        if !listed
+            .iter()
+            .any(|seen| seen.eq_ignore_ascii_case(&extension))
+        {
+            listed.push(extension);
+        }
+    }
+    listed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::card::{Core, Extensions};
+
+    /// A Pocket whose cores play `gb` (`.gb`) and `gba` (`.gba`, `.GBA` from a second core).
+    fn platforms() -> Platforms {
+        let core = |platform: &str, extensions: &[&str]| {
+            let mut listed = Extensions::default();
+            let extensions = extensions.iter().map(|extension| extension.to_string());
+            listed.add(platform, extensions);
+            Core {
+                platforms: vec![platform.into()],
+                extensions: listed,
+            }
+        };
+        let cores = [core("gb", &["gb"]), core("gba", &["gba", "GBA"])];
+        Platforms::new(&cores, false)
+    }
+
+    fn region_order() -> Vec<String> {
+        ROMM_REGION_ORDER.map(String::from).to_vec()
+    }
+
+    fn file(id: u64, name: &str) -> GameFile {
+        GameFile {
+            id,
+            file_name: name.into(),
+            file_size_bytes: 1024,
+            md5_hash: Some("8e2ab8b3ef6f2d1e8e2ab8b3ef6f2d1e".into()),
+            category: None,
+            archive_members: None,
+        }
+    }
+
+    fn game(name: &str, system: &str, files: Vec<GameFile>) -> Game {
+        Game {
+            id: 1,
+            name: Some(name.into()),
+            system: system.into(),
+            is_physical: false,
+            missing_from_fs: false,
+            files,
+        }
+    }
+
+    fn choose_for(game: Game) -> Result<Choice, Skip> {
+        choose(&[game], &platforms(), &region_order()).remove(0)
+    }
+
+    fn path(chosen: Result<Choice, Skip>) -> Result<String, Skip> {
+        chosen.map(|choice| choice.path)
+    }
+
+    #[test]
+    fn a_games_file_goes_to_its_platforms_common_folder() {
+        let tetris = game("Tetris", "gb", vec![file(31, "Tetris (World).gb")]);
+        assert_eq!(
+            choose_for(tetris),
+            Ok(Choice {
+                platform: "gb",
+                path: "Assets/gb/common/Tetris (World).gb".into(),
+                file: RommFile {
+                    id: 31,
+                    name: "Tetris (World).gb".into(),
+                    size: 1024,
+                    md5: Some("8e2ab8b3ef6f2d1e8e2ab8b3ef6f2d1e".into()),
+                },
+                member: None,
+            })
+        );
+    }
+
+    #[test]
+    fn the_extension_is_spelled_as_the_first_core_spells_it() {
+        let metroid = game("Metroid", "gba", vec![file(1, "Metroid Fusion (USA).GBA")]);
+        let expected = "Assets/gba/common/Metroid Fusion (USA).gba";
+        assert_eq!(path(choose_for(metroid)), Ok(expected.into()));
+    }
+
+    #[test]
+    fn manuals_and_other_extras_are_never_the_game() {
+        let mut manual = file(2, "Tetris (World).gb");
+        manual.category = Some("manual".into());
+        let tetris = game("Tetris", "gb", vec![manual, file(3, "Tetris.pdf")]);
+        assert_eq!(choose_for(tetris), Err(Skip::NoFile(vec!["gb".into()])));
+    }
+
+    #[test]
+    fn a_file_in_a_zip_is_chosen_when_the_core_doesnt_take_zips() {
+        let mut zip = file(5, "Metroid Fusion (USA).zip");
+        let member = ArchiveMember {
+            name: "roms/Metroid Fusion (USA).gba".into(),
+            size: 8388608,
+            md5_hash: Some("1f2e3d4c5b6a79881f2e3d4c5b6a7988".into()),
+        };
+        let readme = ArchiveMember {
+            name: "readme.txt".into(),
+            size: 10,
+            md5_hash: None,
+        };
+        zip.archive_members = Some(vec![readme, member.clone()]);
+        let chosen = choose_for(game("Metroid", "gba", vec![zip])).unwrap();
+        assert_eq!(chosen.path, "Assets/gba/common/Metroid Fusion (USA).gba");
+        assert_eq!(chosen.file.name, "Metroid Fusion (USA).zip");
+        assert_eq!(chosen.member, Some(member));
+    }
+
+    #[test]
+    fn a_zip_without_its_contents_listed_is_skipped() {
+        let zip = file(5, "Metroid Fusion (USA).zip");
+        let metroid = game("Metroid", "gba", vec![zip]);
+        assert_eq!(choose_for(metroid), Err(Skip::ZipNotListed));
+    }
+
+    #[test]
+    fn romms_region_order_picks_between_regions() {
+        let files = vec![
+            file(1, "Tetris (Japan).gb"),
+            file(2, "Tetris (Europe).gb"),
+            file(3, "Tetris (USA, Europe).gb"),
+        ];
+        let chosen = choose_for(game("Tetris", "gb", files)).unwrap();
+        assert_eq!(chosen.file.id, 3);
+        let files = vec![file(1, "Tetris [J].gb"), file(2, "Tetris [E].gb")];
+        let chosen = choose_for(game("Tetris", "gb", files)).unwrap();
+        assert_eq!(chosen.file.id, 2);
+    }
+
+    #[test]
+    fn files_the_region_order_cant_tell_apart_are_skipped() {
+        let names = ["Tetris (Rev 1).gb", "Tetris (Rev 2).gb"];
+        let files = vec![file(1, names[0]), file(2, names[1])];
+        let several = Skip::SeveralFiles(names.map(String::from).to_vec());
+        assert_eq!(choose_for(game("Tetris", "gb", files)), Err(several));
+        let files = vec![
+            file(1, "Tetris (USA).gb"),
+            file(2, "Tetris (USA) (Rev 1).gb"),
+        ];
+        assert!(matches!(
+            choose_for(game("Tetris", "gb", files)),
+            Err(Skip::SeveralFiles(_))
+        ));
+    }
+
+    #[test]
+    fn characters_the_card_cant_hold_become_underscores() {
+        let zelda = game(
+            "Zelda",
+            "gb",
+            vec![file(1, "Zelda: Link's \"Awakening\"?.gb")],
+        );
+        let expected = "Assets/gb/common/Zelda_ Link's _Awakening__.gb";
+        assert_eq!(path(choose_for(zelda)), Ok(expected.into()));
+        let tab = game("Tab", "gb", vec![file(1, "a\tb/c.gb")]);
+        assert_eq!(
+            path(choose_for(tab)),
+            Ok("Assets/gb/common/a_b_c.gb".into())
+        );
+        for name in ["???.gb", "..gb", " .gb"] {
+            let odd = game("Odd", "gb", vec![file(1, name)]);
+            assert_eq!(choose_for(odd), Err(Skip::UnusableName), "{name}");
+        }
+    }
+
+    #[test]
+    fn of_two_games_with_the_same_path_the_first_keeps_it() {
+        let first = game("Tetris", "gb", vec![file(1, "Tetris.gb")]);
+        let second = game("Tetris DX", "gb", vec![file(2, "TETRIS.GB")]);
+        let chosen = choose(&[first, second], &platforms(), &region_order());
+        assert!(chosen[0].is_ok());
+        assert_eq!(chosen[1], Err(Skip::SamePath("Tetris".into())));
+    }
+
+    #[test]
+    fn physical_missing_and_unplayable_games_are_skipped() {
+        let mut physical = game("Tetris", "gb", vec![]);
+        physical.is_physical = true;
+        assert_eq!(choose_for(physical), Err(Skip::Physical));
+        let mut missing = game("Tetris", "gb", vec![file(1, "Tetris.gb")]);
+        missing.missing_from_fs = true;
+        assert_eq!(choose_for(missing), Err(Skip::Missing));
+        let snes = game("Mario", "snes", vec![file(1, "Mario.sfc")]);
+        assert_eq!(choose_for(snes), Err(Skip::NoCore("snes")));
+        let arcade = game("Pac-Man", "arcade", vec![file(1, "pacman.zip")]);
+        assert_eq!(choose_for(arcade), Err(Skip::NotSynced));
+    }
+
+    #[test]
+    fn regions_are_read_from_round_and_square_tags() {
+        let found: Vec<_> = regions("Game (USA, Europe) (Rev 1) [!] [J] (En,Fr)").collect();
+        assert_eq!(found, ["us", "eu", "jp"]);
+        assert_eq!(regions("Game.gb").count(), 0);
+    }
+
+    #[test]
+    fn regions_are_read_as_romm_reads_them() {
+        for (name, expected) in [
+            // A bracket with no partner doesn't hide the tags after it.
+            ("Game ) (USA).gb", vec!["us"]),
+            ("Game () (Europe).gb", vec!["eu"]),
+            // Language codes with their exact capitals are languages.
+            ("Game (Nl) (No).gb", vec![]),
+            ("Game (NL) (nl) (no).gb", vec!["nl", "nl", "no"]),
+            ("Game (Reg Japan) (reg-U).gb", vec!["jp", "us"]),
+            ("Game (NL-NO) (En-Fr) (us-eu).gb", vec!["nl", "no"]),
+            ("Game (Japan, USA).gb", vec!["jp", "us"]),
+        ] {
+            let found: Vec<_> = regions(name).collect();
+            assert_eq!(found, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_region_order_is_read_whatever_its_capitals() {
+        let files = vec![file(1, "Tetris (Europe).gb"), file(2, "Tetris (USA).gb")];
+        let order = ["EU".to_string(), "US".into()];
+        let chosen = choose(&[game("Tetris", "gb", files)], &platforms(), &order).remove(0);
+        assert_eq!(chosen.unwrap().file.id, 1);
+    }
+
+    #[test]
+    fn a_missing_file_lists_each_extension_once() {
+        let metroid = game("Metroid", "gba", vec![file(1, "Metroid.txt")]);
+        assert_eq!(choose_for(metroid), Err(Skip::NoFile(vec!["gba".into()])));
+    }
+}

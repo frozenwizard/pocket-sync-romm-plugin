@@ -6,12 +6,13 @@ use std::time::Duration;
 use crate::card::{
     Card, FileError, PocketId, PocketIdError, Recovered, Unreadable, UnreadableCore,
 };
+use crate::choose::{self, Choice, ROMM_REGION_ORDER, Skip};
 use crate::manifest::{self, DeviceMatch, Manifest};
-use crate::platforms::{NoTarget, Platforms};
+use crate::platforms::{self, Platforms};
 use crate::pocket_sync::PocketSync;
 use crate::romm::pairing::{self, Paired, Permission, Poll, StartError};
 use crate::romm::{
-    self, BaseUrl, ConnectError, DeleteDeviceError, GameFile, ListError, RequestError, SignIn,
+    self, BaseUrl, ConnectError, DeleteDeviceError, Game, ListError, RequestError, SignIn,
     SignInCheck,
 };
 use crate::ui::{
@@ -529,9 +530,10 @@ fn unpair_with(
     ui::server(strings, None)
 }
 
-/// For now, opens the manifest, reads the cores, checks the server, logs each game in the `Analogue
-/// Pocket` collection with its own files and where it goes, and shows the menu again. Goes back to
-/// Connect when the Pocket isn't paired, the server can't be used or RomM rejects the sign-in.
+/// For now, opens the manifest, reads the cores, checks the server, logs where each game in the
+/// `Analogue Pocket` collection goes on the Pocket, or why it's skipped, and shows the menu again.
+/// Goes back to Connect when the Pocket isn't paired, the server can't be used or RomM rejects the
+/// sign-in.
 fn sync_now(run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
     let strings = &run.strings;
     let (host, sign_in) = match saved_server(run, pocket_sync) {
@@ -568,31 +570,56 @@ fn sync_now(run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
         return ui::menu(strings);
     };
     let listed = romm::collection_games(pocket_sync, &base, &sign_in, pocket_collection.id);
-    let mut games = match listed {
+    let games = match listed {
         Ok(games) => games,
         Err(error) => return list_failed(strings, &host, error, pocket_sync),
     };
     let count = games.len().to_string();
     pocket_sync.log(&strings.fill(Key::CollectionGames, &[collection, ("count", &count)]));
-    // A developer's dump of each game's own files and where it goes, until Sync now plans from
-    // them.
-    for game in &mut games {
-        game.files.retain(GameFile::is_game);
-        pocket_sync.log(&format!("{game:#?}"));
-        let name = game.name.clone().unwrap_or_else(|| format!("#{}", game.id));
-        let line = match platforms.target(&game.system) {
-            Ok(target) => format!("{name} → {target}"),
-            Err(NoTarget::NotSynced) => {
-                let system = ("system", game.system.as_str());
-                strings.fill(Key::SystemNotSynced, &[("game", &name), system])
-            }
-            Err(NoTarget::NoCore(platform)) => {
-                strings.fill(Key::NoCore, &[("game", &name), ("platform", platform)])
-            }
-        };
-        pocket_sync.log(&line);
+    let region_order = romm::region_order(pocket_sync, &base).unwrap_or_else(|error| {
+        let order = ROMM_REGION_ORDER.join(", ");
+        pocket_sync.log(&strings.fill(Key::RegionOrderUnread, &[("order", &order)]));
+        pocket_sync.log(&request_error(strings, &host, error));
+        ROMM_REGION_ORDER.map(String::from).to_vec()
+    });
+    // For now each game's choice is only logged. Planning and copying come next.
+    let chosen = choose::choose(&games, &platforms, &region_order);
+    for (game, chosen) in games.iter().zip(&chosen) {
+        pocket_sync.log(&choice_line(strings, game, chosen));
     }
     ui::menu(strings)
+}
+
+/// The log line saying where `game` goes on the Pocket, or why it's skipped.
+fn choice_line(strings: &Strings, game: &Game, chosen: &Result<Choice, Skip>) -> String {
+    let name = game.log_name();
+    let line = |key, values: &[(&str, &str)]| {
+        let mut all = vec![("game", name.as_str())];
+        all.extend_from_slice(values);
+        strings.fill(key, &all)
+    };
+    match chosen {
+        Ok(Choice {
+            path, member: None, ..
+        }) => line(Key::GameGoesTo, &[("path", path)]),
+        Ok(Choice { path, file, .. }) => {
+            line(Key::GameUnzipsTo, &[("path", path), ("zip", &file.name)])
+        }
+        Err(Skip::Physical) => line(Key::GamePhysical, &[]),
+        Err(Skip::Missing) => line(Key::GameMissing, &[]),
+        Err(Skip::NotSynced) => line(Key::SystemNotSynced, &[("system", &game.system)]),
+        Err(Skip::NoCore(platform)) => line(Key::NoCore, &[("platform", platform)]),
+        Err(Skip::NoFile(extensions)) => {
+            let extensions = platforms::dotted(extensions);
+            line(Key::NoGameFile, &[("extensions", &extensions)])
+        }
+        Err(Skip::ZipNotListed) => line(Key::ZipNotListed, &[]),
+        Err(Skip::SeveralFiles(names)) => {
+            line(Key::SeveralGameFiles, &[("files", &names.join(", "))])
+        }
+        Err(Skip::UnusableName) => line(Key::UnusableName, &[]),
+        Err(Skip::SamePath(first)) => line(Key::SamePath, &[("first", first)]),
+    }
 }
 
 /// The Pocket platforms the Pocket's cores play, logged: each core that can't be read, which is
@@ -1580,16 +1607,18 @@ mod tests {
     }
 
     const COLLECTIONS: &str = "https://romm.example.com/api/collections";
+    const CONFIG: &str = "https://romm.example.com/api/config";
     const GAMES: &str = "https://romm.example.com/api/roms?collection_id=7&with_files=true\
         &with_provider_metadata=false&with_char_index=false&with_filter_values=false\
         &with_rom_id_index=false&order_by=id&order_dir=asc&limit=200&offset=0";
 
     /// RomM at `HOST`, accepting the saved sign-in and listing `collections`, with Tetris and its
-    /// manual in collection 7.
-    fn romm_with_collections(collections: &str) -> FakePocketSync {
+    /// manual in collection 7. The test adds RomM's config.
+    fn romm_listing(collections: &str) -> FakePocketSync {
         let mut pocket_sync = romm_at(HOST);
         pocket_sync.respond("GET", COLLECTIONS, 200, collections);
-        let games = r#"{"items": [{"id": 12, "name": "Tetris", "platform_slug": "gb", "files": [
+        let games = r#"{"items": [{"id": 12, "name": "Tetris", "platform_slug": "gb",
+            "is_physical": false, "missing_from_fs": false, "files": [
             {"id": 31, "file_name": "Tetris (World).gb", "file_size_bytes": 32768,
              "md5_hash": "982ed5d2b12a0377eb14bcdc4123744e", "category": null, "archive_members": null},
             {"id": 32, "file_name": "Tetris Manual.pdf", "file_size_bytes": 1048576,
@@ -1597,6 +1626,20 @@ mod tests {
         ]}]}"#;
         pocket_sync.respond("GET", GAMES, 200, games);
         pocket_sync
+    }
+
+    /// `romm_listing`, with RomM's config giving its usual region order.
+    fn romm_with_collections(collections: &str) -> FakePocketSync {
+        let mut pocket_sync = romm_listing(collections);
+        let config = r#"{"SCAN_REGION_PRIORITY": ["us", "wor", "ss", "eu", "jp"]}"#;
+        pocket_sync.respond("GET", CONFIG, 200, config);
+        pocket_sync
+    }
+
+    /// The line saying Tetris goes to the Pocket.
+    fn tetris_goes_to_the_pocket() -> String {
+        let path = ("path", "Assets/gb/common/Tetris (World).gb");
+        english().fill(Key::GameGoesTo, &[("game", "Tetris"), path])
     }
 
     #[test]
@@ -1615,10 +1658,8 @@ mod tests {
             &[("collection", "Analogue Pocket"), ("count", "1")],
         );
         let at = pocket_sync.lines.iter().position(|line| *line == count);
-        let dump = &pocket_sync.lines[at.expect("the count is logged") + 1];
-        assert!(dump.contains("Tetris (World).gb"), "{dump}");
-        assert!(!dump.contains("Tetris Manual.pdf"), "{dump}");
-        assert_eq!(pocket_sync.sent.last().unwrap().url, GAMES);
+        assert!(at.is_some(), "{:#?}", pocket_sync.lines);
+        assert_eq!(pocket_sync.sent.last().unwrap().url, CONFIG);
         assert_no_secrets(&pocket_sync.lines);
     }
 
@@ -1822,7 +1863,7 @@ mod tests {
             "{:#?}",
             pocket_sync.lines
         );
-        assert_eq!(pocket_sync.lines.last().unwrap(), "Tetris → gb (.gb)");
+        assert_eq!(pocket_sync.lines.last(), Some(&tetris_goes_to_the_pocket()));
     }
 
     #[test]
@@ -1854,7 +1895,7 @@ mod tests {
             "{:#?}",
             pocket_sync.lines
         );
-        assert_eq!(pocket_sync.lines.last().unwrap(), "Tetris → gb (.gb)");
+        assert_eq!(pocket_sync.lines.last(), Some(&tetris_goes_to_the_pocket()));
     }
 
     #[test]
@@ -1872,7 +1913,7 @@ mod tests {
             .position(|line| *line == unreadable);
         let reason = &pocket_sync.lines[at.expect("the core is logged") + 1];
         assert_eq!(*reason, ends_early());
-        assert_eq!(pocket_sync.lines.last().unwrap(), "Tetris → gb (.gb)");
+        assert_eq!(pocket_sync.lines.last(), Some(&tetris_goes_to_the_pocket()));
     }
 
     #[test]
@@ -1887,6 +1928,22 @@ mod tests {
             "{:#?}",
             pocket_sync.lines
         );
+    }
+
+    #[test]
+    fn sync_now_uses_romms_usual_region_order_when_it_cant_read_romms() {
+        let root = signed_in_card();
+        install_core(&root, "gb", &["gb"]);
+        let mut pocket_sync = romm_listing(POCKET_COLLECTION);
+        pocket_sync.respond("GET", CONFIG, 500, "oops");
+        play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
+        let order = ("order", "us, wor, ss, eu, jp");
+        let unread = english().fill(Key::RegionOrderUnread, &[order]);
+        let status = [("host", HOST), ("status", "500")];
+        let reason = english().fill(Key::UnexpectedAnswer, &status);
+        let lines = &pocket_sync.lines;
+        let expected = [unread, reason, tetris_goes_to_the_pocket()];
+        assert_eq!(lines[lines.len() - 3..], expected);
     }
 
     #[test]
