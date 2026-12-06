@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::platforms::{NoTarget, Platforms, Target};
+use crate::platforms::{NoTarget, Platforms};
 use crate::romm::{ArchiveMember, Game, GameFile};
 
 /// RomM's own region order, used when its config can't be read.
@@ -70,8 +70,26 @@ pub struct Choice {
     pub path: String,
     /// RomM's file to download.
     pub file: RommFile,
-    /// The file inside RomM's zip that goes on the Pocket, when the core doesn't take zips.
-    pub member: Option<ArchiveMember>,
+    /// How RomM's file becomes the one on the Pocket.
+    pub unpack: Unpack,
+}
+
+/// How RomM's file becomes the one on the Pocket.
+#[derive(Debug, PartialEq)]
+pub enum Unpack {
+    /// It's copied as it is.
+    No,
+    /// The file RomM listed inside its zip is taken out, when the core doesn't take zips.
+    Listed(ArchiveMember),
+    /// RomM didn't list what's in its zip, so once the zip is downloaded, the one file in it with
+    /// one of `extensions` is taken out, RomM's `region_order` picking between several. It's named
+    /// after the zip: `stem` is its path without the extension, which comes from the file. The
+    /// choice's path, used until then, has the first of `extensions`.
+    Unlisted {
+        extensions: Vec<String>,
+        stem: String,
+        region_order: Vec<String>,
+    },
 }
 
 /// RomM's file a game's copy comes from: what the download asks for and checks.
@@ -119,31 +137,43 @@ pub enum Skip {
 /// A file that could be a game's.
 struct Candidate<'a> {
     file: &'a GameFile,
-    member: Option<&'a ArchiveMember>,
+    origin: Origin<'a>,
     /// Its name, without any folder inside the zip.
     name: &'a str,
     /// Its extension, as the platform's cores write it.
     extension: &'a str,
 }
 
+/// Where a candidate comes from.
+enum Origin<'a> {
+    /// RomM's file itself.
+    File,
+    /// A file RomM listed inside its zip.
+    Listed(&'a ArchiveMember),
+    /// A zip RomM didn't list, to look inside once downloaded.
+    UnlistedZip,
+}
+
 /// Each game's file and where it goes on the Pocket, or why it's skipped, in the order of `games`.
-/// `region_order` is RomM's, most wanted first. Of two games that would go to the same path, the
-/// first keeps it: the card doesn't tell capitals from small letters, so neither does the check.
+/// `region_order` is RomM's, most wanted first. With `unzip_unlisted`, a zip RomM didn't list the
+/// contents of is chosen too, to look inside once downloaded. Of two games that would go to the same
+/// path, the first keeps it: the card doesn't tell capitals from small letters, so neither does the
+/// check.
 pub fn choose(
     games: &[Game],
     platforms: &Platforms,
     region_order: &[String],
+    unzip_unlisted: bool,
 ) -> Vec<Result<Choice, Skip>> {
     let mut claimed = HashMap::<String, String>::new();
     let mut chosen = Vec::new();
     for game in games {
-        let choice = choose_one(game, platforms, region_order).and_then(|choice| {
-            match claimed.get(&choice.path.to_lowercase()) {
-                Some(first) => Err(Skip::SamePath(first.clone())),
-                None => {
-                    claimed.insert(choice.path.to_lowercase(), game.log_name());
-                    Ok(choice)
-                }
+        let chosen_one = choose_one(game, platforms, region_order, unzip_unlisted);
+        let choice = chosen_one.and_then(|choice| match claimed.get(&choice.path.to_lowercase()) {
+            Some(first) => Err(Skip::SamePath(first.clone())),
+            None => {
+                claimed.insert(choice.path.to_lowercase(), game.log_name());
+                Ok(choice)
             }
         });
         chosen.push(choice);
@@ -152,7 +182,12 @@ pub fn choose(
 }
 
 /// `game`'s file and where it goes, or why it's skipped.
-fn choose_one(game: &Game, platforms: &Platforms, region_order: &[String]) -> Result<Choice, Skip> {
+fn choose_one(
+    game: &Game,
+    platforms: &Platforms,
+    region_order: &[String],
+    unzip_unlisted: bool,
+) -> Result<Choice, Skip> {
     if game.is_physical {
         return Err(Skip::Physical);
     }
@@ -168,25 +203,37 @@ fn choose_one(game: &Game, platforms: &Platforms, region_order: &[String]) -> Re
     let mut candidates = Vec::new();
     let mut unlisted_zip = false;
     for file in game.files.iter().filter(|file| file.is_game()) {
-        if let Some(extension) = accepted_extension(&target, &file.file_name) {
+        if let Some(extension) = accepted_extension(&target.extensions, &file.file_name) {
             let name = &file.file_name;
             candidates.push(Candidate {
                 file,
-                member: None,
+                origin: Origin::File,
                 name,
                 extension,
             });
         } else if is_zip(&file.file_name) {
             let Some(members) = &file.archive_members else {
-                unlisted_zip = true;
+                if unzip_unlisted && let Some(extension) = target.extensions.first() {
+                    // Named after the zip, with the platform's first extension until the download
+                    // shows which file it holds.
+                    let name = &file.file_name;
+                    candidates.push(Candidate {
+                        file,
+                        origin: Origin::UnlistedZip,
+                        name,
+                        extension,
+                    });
+                } else {
+                    unlisted_zip = true;
+                }
                 continue;
             };
             for member in members {
                 let name = base_name(&member.name);
-                if let Some(extension) = accepted_extension(&target, name) {
+                if let Some(extension) = accepted_extension(&target.extensions, name) {
                     candidates.push(Candidate {
                         file,
-                        member: Some(member),
+                        origin: Origin::Listed(member),
                         name,
                         extension,
                     });
@@ -198,7 +245,10 @@ fn choose_one(game: &Game, platforms: &Platforms, region_order: &[String]) -> Re
         0 if unlisted_zip => return Err(Skip::ZipNotListed),
         0 => return Err(Skip::NoFile(once_each(target.extensions))),
         1 => candidates.remove(0),
-        _ => match by_region(&candidates, region_order) {
+        _ => match by_region(
+            candidates.iter().map(|candidate| candidate.name),
+            region_order,
+        ) {
             Some(index) => candidates.remove(index),
             None => {
                 let names = candidates.iter().map(|candidate| candidate.name.into());
@@ -206,26 +256,35 @@ fn choose_one(game: &Game, platforms: &Platforms, region_order: &[String]) -> Re
             }
         },
     };
-    let name = card_name(candidate.name, candidate.extension).ok_or(Skip::UnusableName)?;
+    let stem = card_stem(candidate.name).ok_or(Skip::UnusableName)?;
+    let stem = format!("Assets/{}/common/{stem}", target.platform);
+    let unpack = match candidate.origin {
+        Origin::File => Unpack::No,
+        Origin::Listed(member) => Unpack::Listed(member.clone()),
+        Origin::UnlistedZip => Unpack::Unlisted {
+            extensions: once_each(target.extensions.clone()),
+            stem: stem.clone(),
+            region_order: region_order.to_vec(),
+        },
+    };
     Ok(Choice {
         platform: target.platform,
-        path: format!("Assets/{}/common/{name}", target.platform),
+        path: format!("{stem}.{}", candidate.extension),
         file: RommFile {
             id: candidate.file.id,
             name: candidate.file.file_name.clone(),
             size: candidate.file.file_size_bytes,
             md5: candidate.file.md5_hash.clone(),
         },
-        member: candidate.member.cloned(),
+        unpack,
     })
 }
 
-/// The extension of file `name`, as `target`'s cores write it, when they take it. The first
-/// core's capitalisation wins.
-fn accepted_extension<'a>(target: &'a Target, name: &str) -> Option<&'a str> {
+/// The extension of file `name` as spelled in `extensions`, a platform's, when it's one of them.
+/// The first core's capitalisation wins.
+pub fn accepted_extension<'a>(extensions: &'a [String], name: &str) -> Option<&'a str> {
     let extension = extension_of(name);
-    target
-        .extensions
+    extensions
         .iter()
         .find(|accepted| !extension.is_empty() && accepted.eq_ignore_ascii_case(extension))
         .map(String::as_str)
@@ -245,13 +304,13 @@ fn extension_of(name: &str) -> &str {
 }
 
 /// `name` without the folders before it, for a file inside a zip.
-fn base_name(name: &str) -> &str {
+pub fn base_name(name: &str) -> &str {
     name.rsplit(['/', '\\']).next().unwrap_or(name)
 }
 
-/// The name file `name` gets on the card: its extension spelled `extension`, and the characters
-/// the card can't hold replaced with `_`. `None` when nothing's left of the name.
-fn card_name(name: &str, extension: &str) -> Option<String> {
+/// The name file `name` gets on the card, without its extension: the characters the card can't hold
+/// replaced with `_`. `None` when nothing's left of the name.
+fn card_stem(name: &str) -> Option<String> {
     let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
     let stem: String = stem
         .chars()
@@ -264,17 +323,18 @@ fn card_name(name: &str, extension: &str) -> Option<String> {
         })
         .collect();
     let stem = stem.trim();
-    (!stem.is_empty() && stem.chars().any(|c| c != '.' && c != '_'))
-        .then(|| format!("{stem}.{extension}"))
+    (!stem.is_empty() && stem.chars().any(|c| c != '.' && c != '_')).then(|| stem.into())
 }
 
-/// Which of `candidates` RomM's `region_order` wants most, by the regions in their names. `None`
-/// when none names a region in the order, or the best two tie.
-fn by_region(candidates: &[Candidate], region_order: &[String]) -> Option<usize> {
-    let ranks: Vec<Option<usize>> = candidates
-        .iter()
-        .map(|candidate| {
-            regions(candidate.name)
+/// Which of the files named `names` RomM's `region_order` wants most, by the regions in their
+/// names. `None` when none names a region in the order, or the best two tie.
+pub fn by_region<'a>(
+    names: impl Iterator<Item = &'a str>,
+    region_order: &[String],
+) -> Option<usize> {
+    let ranks: Vec<Option<usize>> = names
+        .map(|name| {
+            regions(name)
                 .filter_map(|code| {
                     let wanted = |wanted: &String| wanted.eq_ignore_ascii_case(code);
                     region_order.iter().position(wanted)
@@ -408,7 +468,7 @@ pub fn test_choice(name: &str, size: u64, md5: Option<String>) -> Choice {
             size,
             md5,
         },
-        member: None,
+        unpack: Unpack::No,
     }
 }
 
@@ -459,7 +519,7 @@ mod tests {
     }
 
     fn choose_for(game: Game) -> Result<Choice, Skip> {
-        choose(&[game], &platforms(), &region_order()).remove(0)
+        choose(&[game], &platforms(), &region_order(), false).remove(0)
     }
 
     fn path(chosen: Result<Choice, Skip>) -> Result<String, Skip> {
@@ -480,7 +540,7 @@ mod tests {
                     size: 1024,
                     md5: Some("8e2ab8b3ef6f2d1e8e2ab8b3ef6f2d1e".into()),
                 },
-                member: None,
+                unpack: Unpack::No,
             })
         );
     }
@@ -517,7 +577,23 @@ mod tests {
         let chosen = choose_for(game("Metroid", "gba", vec![zip])).unwrap();
         assert_eq!(chosen.path, "Assets/gba/common/Metroid Fusion (USA).gba");
         assert_eq!(chosen.file.name, "Metroid Fusion (USA).zip");
-        assert_eq!(chosen.member, Some(member));
+        assert_eq!(chosen.unpack, Unpack::Listed(member));
+    }
+
+    #[test]
+    fn a_zip_without_its_contents_listed_is_chosen_to_look_inside_when_the_setting_says_so() {
+        let zip = file(5, "Metroid Fusion (USA).zip");
+        let metroid = game("Metroid", "gba", vec![zip]);
+        let chosen = choose(&[metroid], &platforms(), &region_order(), true).remove(0);
+        let chosen = chosen.unwrap();
+        assert_eq!(chosen.path, "Assets/gba/common/Metroid Fusion (USA).gba");
+        let unpack = Unpack::Unlisted {
+            extensions: vec!["gba".into()],
+            stem: "Assets/gba/common/Metroid Fusion (USA)".into(),
+            region_order: region_order(),
+        };
+        assert_eq!(chosen.unpack, unpack);
+        assert_eq!(chosen.file.name, "Metroid Fusion (USA).zip");
     }
 
     #[test]
@@ -581,7 +657,7 @@ mod tests {
     fn of_two_games_with_the_same_path_the_first_keeps_it() {
         let first = game("Tetris", "gb", vec![file(1, "Tetris.gb")]);
         let second = game("Tetris DX", "gb", vec![file(2, "TETRIS.GB")]);
-        let chosen = choose(&[first, second], &platforms(), &region_order());
+        let chosen = choose(&[first, second], &platforms(), &region_order(), false);
         assert!(chosen[0].is_ok());
         assert_eq!(chosen[1], Err(Skip::SamePath("Tetris".into())));
     }
@@ -629,7 +705,7 @@ mod tests {
     fn the_region_order_is_read_whatever_its_capitals() {
         let files = vec![file(1, "Tetris (Europe).gb"), file(2, "Tetris (USA).gb")];
         let order = ["EU".to_string(), "US".into()];
-        let chosen = choose(&[game("Tetris", "gb", files)], &platforms(), &order).remove(0);
+        let chosen = choose(&[game("Tetris", "gb", files)], &platforms(), &order, false).remove(0);
         assert_eq!(chosen.unwrap().file.id, 1);
     }
 

@@ -6,7 +6,7 @@ use std::time::Duration;
 use crate::card::{
     Card, FileError, PocketId, PocketIdError, Recovered, Unreadable, UnreadableCore,
 };
-use crate::choose::{self, Choice, ROMM_REGION_ORDER, Skip};
+use crate::choose::{self, Choice, ROMM_REGION_ORDER, Skip, Unpack};
 use crate::clock;
 use crate::manifest::{self, DeviceMatch, Manifest};
 use crate::plan::{self, Plan};
@@ -555,6 +555,13 @@ fn sync_now(run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
         Ok(platforms) => platforms,
         Err(end) => return end,
     };
+    let unzip_unlisted = match run.card.unzip_unlisted_zips() {
+        Ok(unzip_unlisted) => unzip_unlisted,
+        Err(error) => return server_file_unreadable(strings, error, pocket_sync),
+    };
+    if unzip_unlisted {
+        pocket_sync.log(strings.get(Key::UnzippingUnlistedZips));
+    }
     let Some(base) = check_server(strings, &host, pocket_sync) else {
         return ui::connect(strings, &host);
     };
@@ -585,7 +592,7 @@ fn sync_now(run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
         pocket_sync.log(&request_error(strings, &host, error));
         ROMM_REGION_ORDER.map(String::from).to_vec()
     });
-    let chosen = choose::choose(&games, &platforms, &region_order);
+    let chosen = choose::choose(&games, &platforms, &region_order, unzip_unlisted);
     let mut to_copy = Vec::new();
     let mut on_pocket = 0;
     for (game, chosen) in games.iter().zip(chosen) {
@@ -675,6 +682,13 @@ fn copy_games(
         );
         match copied_game {
             Ok(record) => {
+                // Only now is it known where a game from a zip RomM didn't list went.
+                if let (Unpack::Unlisted { .. }, Some(file)) =
+                    (&choice.unpack, record.files.first())
+                {
+                    let values = [("game", name.as_str()), ("path", file.path.as_str())];
+                    pocket_sync.log(&strings.fill(Key::UnzippedTo, &values));
+                }
                 manifest.record(game.id, record);
                 let saved = save_manifest(
                     run,
@@ -743,10 +757,10 @@ fn log_copy_error(
     error: GameError,
     pocket_sync: &mut impl PocketSync,
 ) {
-    let member = choice
-        .member
-        .as_ref()
-        .map_or("", |member| member.name.as_str());
+    let member = match &choice.unpack {
+        Unpack::Listed(member) => member.name.as_str(),
+        _ => "",
+    };
     let reason = match error {
         GameError::Download(error) => request_error(strings, host, error),
         GameError::FileGone => strings.get(Key::FileGoneFromRomm).into(),
@@ -759,6 +773,18 @@ fn log_copy_error(
         GameError::ZipUnreadable => strings.get(Key::GameZipUnreadable).into(),
         GameError::NotInZip => strings.fill(Key::NotInZip, &[("file", member)]),
         GameError::WrongMember => strings.fill(Key::WrongMember, &[("file", member)]),
+        GameError::NoFileInZip(extensions) => {
+            let extensions = platforms::dotted(&extensions);
+            strings.fill(Key::NoFileInZip, &[("extensions", &extensions)])
+        }
+        GameError::SeveralInZip(names) => {
+            strings.fill(Key::SeveralInZip, &[("files", &names.join(", "))])
+        }
+        GameError::TooBigInZip(size) => {
+            let size = size_text(strings, size);
+            strings.fill(Key::TooBigInZip, &[("size", &size)])
+        }
+        GameError::InTheWay(path) => strings.fill(Key::FileInTheWay, &[("path", &path)]),
         GameError::NotWritten(error) => ui::file_error(strings, &error),
     };
     pocket_sync.log(&strings.fill(Key::GameNotCopied, &[("game", name)]));
@@ -768,12 +794,11 @@ fn log_copy_error(
 /// The log line saying game `name` is being copied as `choice`, logged before its download.
 fn copying_line(strings: &Strings, name: &str, choice: &Choice) -> String {
     let (game, path) = (("game", name), ("path", choice.path.as_str()));
-    match &choice.member {
-        None => strings.fill(Key::CopyingGame, &[game, path]),
-        Some(_) => {
-            let zip = ("zip", choice.file.name.as_str());
-            strings.fill(Key::CopyingGameFromZip, &[game, path, zip])
-        }
+    let zip = ("zip", choice.file.name.as_str());
+    match &choice.unpack {
+        Unpack::No => strings.fill(Key::CopyingGame, &[game, path]),
+        Unpack::Listed(_) => strings.fill(Key::CopyingGameFromZip, &[game, path, zip]),
+        Unpack::Unlisted { .. } => strings.fill(Key::CopyingGameFromUnlistedZip, &[game, zip]),
     }
 }
 
@@ -2237,6 +2262,49 @@ mod tests {
         assert_eq!(question, ui::connect(&english(), HOST));
         let rejected = english().get(Key::SignInRejected).to_string();
         assert_eq!(pocket_sync.lines.last(), Some(&rejected));
+    }
+
+    #[test]
+    fn sync_now_looks_inside_zips_romm_didnt_list_when_server_json_says_so() {
+        let root = signed_in_card();
+        install_core(&root, "gb", &["gb"]);
+        let server = test_json::file(&root, "server.json");
+        let mut file = test_json::read(&server);
+        file["unzip_unlisted_zips"] = json!(true);
+        test_json::write(&server, &file);
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("Tetris (World).gb", options).unwrap();
+        std::io::Write::write_all(&mut zip, TETRIS_BYTES).unwrap();
+        let zip = zip.finish().unwrap().into_inner();
+        let tetris_zip = json!({
+            "id": 33, "file_name": "Tetris (World).zip", "file_size_bytes": zip.len(),
+            "md5_hash": "", "category": null, "archive_members": null
+        });
+        let tetris = json!({
+            "id": 12, "name": "Tetris", "platform_slug": "gb", "is_physical": false,
+            "missing_from_fs": false, "files": [tetris_zip]
+        });
+        let mut pocket_sync = romm_at(HOST);
+        pocket_sync.respond("GET", COLLECTIONS, 200, POCKET_COLLECTION);
+        pocket_sync.respond("GET", GAMES, 200, json!({"items": [tetris]}).to_string());
+        pocket_sync.respond("GET", CONFIG, 200, REGION_CONFIG);
+        let url = "https://romm.example.com/api/roms/12/content/Tetris%20(World).zip?file_ids=33";
+        pocket_sync.respond("GET", url, 200, &zip);
+        play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
+        assert_logged(
+            &pocket_sync.lines,
+            english().get(Key::UnzippingUnlistedZips),
+        );
+        assert_eq!(
+            fs::read(root.path().join(TETRIS_PATH)).unwrap(),
+            TETRIS_BYTES
+        );
+        let went = english().fill(
+            Key::UnzippedTo,
+            &[("game", "Tetris"), ("path", TETRIS_PATH)],
+        );
+        assert_logged(&pocket_sync.lines, &went);
     }
 
     #[test]

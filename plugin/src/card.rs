@@ -242,9 +242,20 @@ impl Card {
     /// Whether games for platforms without a core on the Pocket are copied too, from
     /// `copy_games_without_core` in `romm-sync/server.json`. False unless it's `true`.
     pub fn copy_games_without_core(&self) -> Result<bool, FileError> {
+        self.server_setting("copy_games_without_core")
+    }
+
+    /// Whether zips RomM didn't list the contents of are downloaded and looked inside, from
+    /// `unzip_unlisted_zips` in `romm-sync/server.json`. False unless it's `true`.
+    pub fn unzip_unlisted_zips(&self) -> Result<bool, FileError> {
+        self.server_setting("unzip_unlisted_zips")
+    }
+
+    /// Whether setting `name` in `romm-sync/server.json` is `true`.
+    fn server_setting(&self, name: &str) -> Result<bool, FileError> {
         let file = self.read::<Map<String, Value>>(SERVER_FILE)?;
         Ok(file
-            .and_then(|file| file.get("copy_games_without_core")?.as_bool())
+            .and_then(|file| file.get(name)?.as_bool())
             .unwrap_or(false))
     }
 
@@ -899,6 +910,17 @@ mod tests {
         assert!(card.has(path));
         assert_eq!(fs::read(root.path().join(path)).unwrap(), b"the game");
         assert!(!card.has("Assets/gb/common/Tetris (World).gb.romm-sync.part"));
+    }
+
+    #[test]
+    fn unlisted_zips_are_looked_inside_only_when_server_json_says_true() {
+        let root = test_card();
+        let card = Card::new(root.path());
+        assert_eq!(card.unzip_unlisted_zips(), Ok(false));
+        test_json::write(&server_file(&root), &json!({"unzip_unlisted_zips": true}));
+        assert_eq!(card.unzip_unlisted_zips(), Ok(true));
+        test_json::write(&server_file(&root), &json!({"unzip_unlisted_zips": "yes"}));
+        assert_eq!(card.unzip_unlisted_zips(), Ok(false));
     }
 
     #[test]

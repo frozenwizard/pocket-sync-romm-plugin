@@ -9,8 +9,9 @@ use zip::ZipArchive;
 use zip::result::ZipError;
 
 use crate::card::{Card, FileError, IoProblem};
-use crate::choose::Choice;
+use crate::choose::{self, Choice, Unpack};
 use crate::manifest::{FileRecord, GameRecord, Source};
+use crate::plan::MAX_DOWNLOAD;
 use crate::pocket_sync::PocketSync;
 use crate::romm::{self, ArchiveMember, BaseUrl, Game, ListError, RequestError, SignIn};
 
@@ -49,6 +50,16 @@ pub enum GameError {
     NotInZip,
     /// The file from its zip isn't the one RomM listed: its size or MD5 differs.
     WrongMember,
+    /// Its zip, which RomM didn't list, holds no file with one of these extensions, the platform's.
+    NoFileInZip(Vec<String>),
+    /// Its zip, which RomM didn't list, holds several files that could be the game, and RomM's
+    /// region order doesn't pick one. Holds their names.
+    SeveralInZip(Vec<String>),
+    /// The file to take from its zip is this big, over 32 MiB.
+    TooBigInZip(u64),
+    /// Something is already at this path, where the file from its unlisted zip would go. It's
+    /// never replaced (Architecture §13, rule 1).
+    InTheWay(String),
     /// Writing it to the card failed, in a way that may not stop the next game.
     NotWritten(FileError),
 }
@@ -93,11 +104,27 @@ pub fn copy_game(
     if checks {
         return Err(GameError::WrongHash.into());
     }
-    let (bytes, source) = match &choice.member {
-        None => (downloaded, Source::File),
-        Some(member) => (unzip(&downloaded, member)?, Source::ZipMember),
+    let (bytes, source, path) = match &choice.unpack {
+        Unpack::No => (downloaded, Source::File, choice.path.clone()),
+        Unpack::Listed(member) => {
+            let bytes = unzip(&downloaded, member)?;
+            (bytes, Source::ZipMember, choice.path.clone())
+        }
+        Unpack::Unlisted {
+            extensions,
+            stem,
+            region_order,
+        } => {
+            let (extension, bytes) = unzip_unlisted(&downloaded, extensions, region_order)?;
+            let path = format!("{stem}.{extension}");
+            // The plan checked the path only with the platform's first extension.
+            if path != choice.path && card.has(&path) {
+                return Err(GameError::InTheWay(path).into());
+            }
+            (bytes, Source::ZipMember, path)
+        }
     };
-    if let Err(error) = card.write_game(&choice.path, &bytes) {
+    if let Err(error) = card.write_game(&path, &bytes) {
         let stops = matches!(
             error,
             FileError::Io(IoProblem::Full | IoProblem::ReadOnly | IoProblem::NotAllowed)
@@ -108,7 +135,7 @@ pub fn copy_game(
         });
     }
     let record = FileRecord {
-        path: choice.path.clone(),
+        path,
         size: bytes.len() as u64,
         md5: md5(&bytes),
         romm_file_id: file.id,
@@ -136,10 +163,7 @@ fn unzip(zip: &[u8], member: &ArchiveMember) -> Result<Vec<u8>, GameError> {
     if file.size() != member.size {
         return Err(GameError::WrongMember);
     }
-    let mut bytes = Vec::with_capacity(member.size as usize);
-    // The zip reader checks each file's CRC as it reads it.
-    file.read_to_end(&mut bytes)
-        .map_err(|_| GameError::ZipUnreadable)?;
+    let bytes = read_whole(&mut file)?;
     let matches = member
         .md5_hash
         .as_deref()
@@ -147,6 +171,68 @@ fn unzip(zip: &[u8], member: &ArchiveMember) -> Result<Vec<u8>, GameError> {
     if !matches {
         return Err(GameError::WrongMember);
     }
+    Ok(bytes)
+}
+
+/// The one file in zip `zip`, which RomM didn't list, with one of `extensions`, a platform's: its
+/// extension as `extensions` spells it, and its contents, checked by the zip's own CRC. Of several,
+/// RomM's `region_order` picks one. Folders, and the `__MACOSX` copies a Mac adds, aren't files.
+fn unzip_unlisted(
+    zip: &[u8],
+    extensions: &[String],
+    region_order: &[String],
+) -> Result<(String, Vec<u8>), GameError> {
+    let mut archive = ZipArchive::new(Cursor::new(zip)).map_err(|_| GameError::ZipUnreadable)?;
+    let mut candidates = Vec::new();
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index_raw(index)
+            .map_err(|_| GameError::ZipUnreadable)?;
+        let name = entry
+            .name()
+            .map_err(|_| GameError::ZipUnreadable)?
+            .to_string();
+        let base = choose::base_name(&name);
+        if entry.is_dir() || name.starts_with("__MACOSX/") || base.starts_with("._") {
+            continue;
+        }
+        if let Some(extension) = choose::accepted_extension(extensions, base) {
+            candidates.push((index, name.clone(), extension.to_string()));
+        }
+    }
+    let chosen = match candidates.len() {
+        0 => return Err(GameError::NoFileInZip(extensions.to_vec())),
+        1 => 0,
+        _ => {
+            let names = candidates
+                .iter()
+                .map(|(_, name, _)| choose::base_name(name));
+            match choose::by_region(names, region_order) {
+                Some(chosen) => chosen,
+                None => {
+                    let names = candidates.into_iter().map(|(_, name, _)| name);
+                    return Err(GameError::SeveralInZip(names.collect()));
+                }
+            }
+        }
+    };
+    let (index, _, extension) = candidates.swap_remove(chosen);
+    let mut file = archive
+        .by_index(index)
+        .map_err(|_| GameError::ZipUnreadable)?;
+    let bytes = read_whole(&mut file)?;
+    Ok((extension, bytes))
+}
+
+/// All of `file`, from a zip, when it's 32 MiB or less: it's checked first, so a bigger one is
+/// never held in memory. The zip reader checks the file's CRC as it reads it.
+fn read_whole(file: &mut zip::read::ZipFile<'_, impl Read>) -> Result<Vec<u8>, GameError> {
+    if file.size() > MAX_DOWNLOAD {
+        return Err(GameError::TooBigInZip(file.size()));
+    }
+    let mut bytes = Vec::with_capacity(file.size() as usize);
+    file.read_to_end(&mut bytes)
+        .map_err(|_| GameError::ZipUnreadable)?;
     Ok(bytes)
 }
 
@@ -164,7 +250,7 @@ fn same_md5(bytes: &[u8], md5_hex: &str) -> bool {
 mod tests {
     use super::*;
     use crate::card;
-    use crate::choose::test_choice;
+    use crate::choose::{Unpack, test_choice};
     use crate::pocket_sync::FakePocketSync;
     use crate::romm::{base_url, test_sign_in};
     use std::fs;
@@ -197,11 +283,39 @@ mod tests {
 
     /// A zip holding `GAME` as `roms/Tetris (World).gb`.
     fn zip_of_game() -> Vec<u8> {
+        zip_of(&["roms/Tetris (World).gb"])
+    }
+
+    /// A zip holding `GAME` under each of `names`.
+    fn zip_of(names: &[&str]) -> Vec<u8> {
+        let files: Vec<_> = names.iter().map(|name| (*name, GAME)).collect();
+        zip_with(&files)
+    }
+
+    /// A zip holding each of `files`, a name and its contents.
+    fn zip_with(files: &[(&str, &[u8])]) -> Vec<u8> {
         let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-        zip.start_file("roms/Tetris (World).gb", SimpleFileOptions::default())
-            .unwrap();
-        zip.write_all(GAME).unwrap();
+        for (name, contents) in files {
+            zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(contents).unwrap();
+        }
         zip.finish().unwrap().into_inner()
+    }
+
+    /// Tetris chosen as a zip RomM didn't list, for a platform taking `extensions`.
+    fn unlisted(zip: &[u8], extensions: &[&str]) -> Choice {
+        let mut choice = test_choice("Tetris (World).zip", zip.len() as u64, None);
+        let stem = "Assets/gb/common/Tetris (World)";
+        choice.path = format!("{stem}.{}", extensions[0]);
+        choice.unpack = Unpack::Unlisted {
+            extensions: extensions
+                .iter()
+                .map(|extension| extension.to_string())
+                .collect(),
+            stem: stem.into(),
+            region_order: vec!["us".into(), "eu".into()],
+        };
+        choice
     }
 
     /// Tetris chosen as the `.gb` file inside `zip`, listed as `member`.
@@ -209,7 +323,7 @@ mod tests {
         // RomM's hash for a zip is over its files, so it never matches the zip itself.
         let mut choice = test_choice("Tetris (World).zip", zip.len() as u64, Some(md5(GAME)));
         choice.path = PATH.into();
-        choice.member = Some(member);
+        choice.unpack = Unpack::Listed(member);
         choice
     }
 
@@ -335,6 +449,88 @@ mod tests {
         let choice = zipped(not_a_zip, member(GAME.len() as u64, None));
         let (copied, _) = copy(&choice, ZIPPED, not_a_zip);
         assert_eq!(copied, Err(GameError::ZipUnreadable.into()));
+    }
+
+    #[test]
+    fn the_file_in_a_zip_romm_didnt_list_is_named_after_the_zip() {
+        let zip = zip_with(&[("roms/tetris.gb", GAME), ("readme.txt", b"read me")]);
+        let (copied, root) = copy(&unlisted(&zip, &["gb"]), ZIPPED, &zip);
+        assert_eq!(game_on_card(&root), Some(GAME.to_vec()));
+        let record = &copied.unwrap().files[0];
+        assert_eq!(
+            (record.path.as_str(), record.source),
+            (PATH, Source::ZipMember)
+        );
+    }
+
+    #[test]
+    fn folders_and_the_copies_a_mac_adds_arent_files_in_an_unlisted_zip() {
+        let zip = zip_with(&[
+            ("roms/", b""),
+            ("roms/tetris.gb", GAME),
+            ("__MACOSX/roms/._tetris.gb", b"Mac metadata"),
+            ("roms/._tetris.gb", b"Mac metadata"),
+        ]);
+        let (copied, root) = copy(&unlisted(&zip, &["gb"]), ZIPPED, &zip);
+        assert!(copied.is_ok(), "{copied:?}");
+        assert_eq!(game_on_card(&root), Some(GAME.to_vec()));
+    }
+
+    #[test]
+    fn romms_region_order_picks_between_files_in_a_zip_it_didnt_list() {
+        let zip = zip_with(&[
+            ("Tetris (Japan).gb", b"the Japanese game"),
+            ("Tetris (USA).gb", GAME),
+        ]);
+        let (copied, root) = copy(&unlisted(&zip, &["gb"]), ZIPPED, &zip);
+        assert!(copied.is_ok(), "{copied:?}");
+        assert_eq!(game_on_card(&root), Some(GAME.to_vec()));
+    }
+
+    #[test]
+    fn files_in_an_unlisted_zip_the_region_order_cant_tell_apart_are_skipped() {
+        let zip = zip_of(&["Tetris.gb", "Tetris DX.gb"]);
+        let (copied, root) = copy(&unlisted(&zip, &["gb"]), ZIPPED, &zip);
+        let several = GameError::SeveralInZip(vec!["Tetris.gb".into(), "Tetris DX.gb".into()]);
+        assert_eq!(copied, Err(several.into()));
+        assert_eq!(game_on_card(&root), None);
+    }
+
+    #[test]
+    fn an_unlisted_zip_without_a_file_the_platform_takes_is_skipped() {
+        let zip = zip_of(&["readme.txt"]);
+        let (copied, _) = copy(&unlisted(&zip, &["gb"]), ZIPPED, &zip);
+        let no_file = GameError::NoFileInZip(vec!["gb".into()]);
+        assert_eq!(copied, Err(no_file.into()));
+    }
+
+    #[test]
+    fn a_file_in_a_zip_over_32_mib_is_never_unzipped() {
+        let big = vec![0; MAX_DOWNLOAD as usize + 1];
+        let zip = zip_with(&[("Tetris (World).gb", &big)]);
+        let (copied, root) = copy(&unlisted(&zip, &["gb"]), ZIPPED, &zip);
+        assert_eq!(copied, Err(GameError::TooBigInZip(MAX_DOWNLOAD + 1).into()));
+        assert_eq!(game_on_card(&root), None);
+    }
+
+    #[test]
+    fn a_file_from_an_unlisted_zip_keeps_its_own_extension_and_never_replaces_anything() {
+        let zip = zip_of(&["Tetris (World).gb"]);
+        let choice = unlisted(&zip, &["gbc", "gb"]);
+        assert_eq!(choice.path, "Assets/gb/common/Tetris (World).gbc");
+        let (copied, root) = copy(&choice, ZIPPED, &zip);
+        assert_eq!(copied.unwrap().files[0].path, PATH);
+        assert_eq!(game_on_card(&root), Some(GAME.to_vec()));
+
+        let root = card::test_card();
+        fs::create_dir_all(root.path().join("Assets/gb/common")).unwrap();
+        fs::write(root.path().join(PATH), "the user's own").unwrap();
+        let copied = copy_onto(&root, &choice, ZIPPED, 200, &zip);
+        assert_eq!(copied, Err(GameError::InTheWay(PATH.into()).into()));
+        assert_eq!(
+            fs::read_to_string(root.path().join(PATH)).unwrap(),
+            "the user's own"
+        );
     }
 
     #[test]

@@ -188,6 +188,7 @@ Whichever copy isn't chosen is kept ([10.5](#105-conflicts-and-keeping-the-other
 The menu's **Settings**, once connected, offers:
 - **Change collection:** pick another regular collection. The next sync plans the difference, with the usual confirmation before removals.
 - **Games without a core:** **Skip** them, or **Copy anyway**, saved as `copy_games_without_core` in `server.json` ([9.1](#91-systems)).
+- **Zips RomM didn't list:** **Skip** them, or **Look inside**, saved as `unzip_unlisted_zips` in `server.json` ([9.2](#92-choosing-what-to-copy)).
 - **Unpair:** the same as in Options.
 
 ## 6. Components
@@ -246,7 +247,8 @@ Every file has a `schema` number, so a later plugin can tell an older file. `dev
   "api_key": "rmm_…",
   "romm_device_id": "c1a2…",
   "collection": { "id": 12, "name": "Analogue Pocket" },
-  "copy_games_without_core": false
+  "copy_games_without_core": false,
+  "unzip_unlisted_zips": false
 }
 ```
 
@@ -256,6 +258,7 @@ Every file has a `schema` number, so a later plugin can tell an older file. `dev
 - The permissions granted and the token's expiry aren't stored. RomM narrows a token's permissions to whatever its user's role allows at the time, so a saved list could be wrong, and Connect's check catches an expired token.
 - `collection` is the Pocket collection.
 - `copy_games_without_core`, when `true`, copies games whose platform has no core installed too ([9.1](#91-systems)). Missing or anything else means `false`.
+- `unzip_unlisted_zips`, when `true`, downloads zips RomM didn't list the contents of and looks inside them ([9.2](#92-choosing-what-to-copy), step 4). Missing or anything else means `false`, and those games are skipped.
 - Unpair deletes the whole file ([5.5](#55-options-and-settings)); `device.json` stays.
 - Changing the address (in Options, or by hand) keeps every other field, including fields the plugin doesn't know. The plugin reads the file again each time it needs it, so edits made while it waits are used.
 - A `server.json` with no address in `host` (missing, empty or not text) asks for the address, and entering one keeps the file's other fields. One that can't be read stops the run, wherever it's read, and is left alone, since it may hold the sign-in.
@@ -404,7 +407,7 @@ For each game with a file on the server (physical and missing games are skipped 
 1. Take its files in the `game` category (or uncategorised), ignoring manuals and other documents.
 2. Find the extensions the platform's cores accept: the `extensions` of each core's game slot in `data.json`, the slot with no fixed `filename` that isn't `nonvolatile`, core-specific or an instance JSON. When they list none (ColecoVision's lists none), or the platform has no core, use the table's usual extensions for it. Extensions match whatever their capitalisation.
 3. If a file has an accepted extension, copy it as it is.
-4. If it's a zip and the core doesn't take zips, look in `archive_members` for a file with an accepted extension. The plugin then knows the name, size and hashes it will unpack before downloading. A zip whose contents RomM didn't list, as it doesn't when it doesn't hash ([19](#19-open-questions), question 7), is left out of the choice. When nothing else fits, the game is skipped with a reason.
+4. If it's a zip and the core doesn't take zips, look in `archive_members` for a file with an accepted extension. The plugin then knows the name, size and hashes it will unpack before downloading. A zip whose contents RomM didn't list, as it doesn't when it doesn't hash ([19](#19-open-questions), question 7), is left out of the choice, and when nothing else fits, the game is skipped with a reason. Unless `unzip_unlisted_zips` is `true` ([7.1](#71-on-the-card)): then the zip is chosen, named after itself (`Pokemon Red (USA).zip` becomes `Pokemon Red (USA).gb`, with the platform's first extension until the download shows which file it holds). Once it's downloaded, the one file in it with an accepted extension is taken out, RomM's region order picking between several, with folders and the `__MACOSX` copies a Mac adds ignored; none, or a tie, skips the game with a reason. The file keeps its own extension, and when that changes the path, the path is checked again before writing, so something already there is never replaced. It's checked by the zip's own CRC, since RomM has no hash for it.
 5. More than one file that could be the game (a game folder holding several regions): RomM's region order picks one, by the regions in the files' names (`(USA)`, `(U)`, `[E]`, as RomM reads them). The order is `scan.priority.region` in RomM's `config.yml`, read from `GET /api/config`, or RomM's own `us, wor, ss, eu, jp` when that can't be read. When no file names a region in the order, or the best two tie, the game is skipped with a reason rather than guessed.
 6. Use RomM's file name (for a file in a zip, its name without the zip's folders), with the extension spelled as the platform's first core spells it (`.GBA` → `.gba`), cores taken by folder name. Characters FAT32 and exFAT can't hold (`\ / : * ? " < > |` and control characters) become `_`. A name with nothing else left is skipped with a reason. The path is `Assets/<platform>/common/<name>`.
 7. Two games that would land on the same path, compared without regard to capitals as the card does: keep the first and skip the second with a reason.
@@ -449,7 +452,7 @@ For each game to add or update:
 
 1. **Download** into `host/tmp/<rom_id>/`, in pieces of up to 32 MB with `Range`, appending to one file and logging progress. A piece that fails is retried a few times before the game is marked failed. Until pieces come (M3), each file is downloaded in one request, files over 32 MiB are skipped ([9.3](#93-planning)), and a game is held and checked in memory, then written to the card in one go, with no staging in `host/`. A game that fails is logged with the reason and the run carries on with the next; the next sync tries it again.
 2. **Check** size, and the hash when RomM has one, against RomM's file details. A zip is checked by size only: RomM's hash for a zip is over the files inside it, not the zip ([research](research/romm-api.md#game-files)), so each unpacked file is checked against its own hash in step 3.
-3. **Unpack** if needed, and check the unpacked file against `archive_members`.
+3. **Unpack** if needed, and check the unpacked file against `archive_members`. A file from a zip RomM didn't list is checked by the zip's own CRC. A file over 32 MiB inside a zip is skipped, so it's never held in memory.
 4. **Copy to the card** as `<name>.part`, in large sequential writes, then rename to the final name. A game's own `.part` is named `<name>.romm-sync.part`, so it can never be a file of the user's, and a leftover one is known to be the plugin's.
 5. **Record** the file in the manifest (in memory; written every few games, and for now after each game).
 6. **Delete** the game's staged files from `host/tmp/`.
@@ -699,7 +702,7 @@ Each milestone is small, tested commits, with its tests passing before the next 
 4. **Shared saves:** convert in the plugin or through RomM's sigil; which Game Boy layout to write (gambatte, used by Rommarch and the web player, or mGBA, used by RomP); whether sharing is a per-Pocket setting; how conflicts with libretro clients work in `autosave`. Also confirm whether the Pocket's timestamp is UTC or local time.
 5. **Cores:** core quirks such as PC Engine's MB128 save size. (RomM's system names are settled: PC Engine is `tg16`; see [research/pocket-cores.md](research/pocket-cores.md).)
 6. **A game updated under a new file name:** its save is named after the old file. Should the save follow the game, which suits a new revision though saves aren't always compatible between versions, or start empty? Decide with save sync (M4).
-7. **Files RomM didn't hash:** Adopt ([9.3](#93-planning)) and recovery after a cut-off run ([13](#13-safety-rules), rule 4) need RomM's MD5 to match the card file's. With hashing off in RomM, or on a platform RomM doesn't hash, should the plugin trust the size, or never adopt and download again? RomM also lists no `archive_members` then, so a zip can't be looked into before downloading ([9.2](#92-choosing-what-to-copy), step 4); for now such a zip is skipped. Decide with M3.
+7. **Files RomM didn't hash:** Adopt ([9.3](#93-planning)) and recovery after a cut-off run ([13](#13-safety-rules), rule 4) need RomM's MD5 to match the card file's. With hashing off in RomM, or on a platform RomM doesn't hash, should the plugin trust the size, or never adopt and download again? RomM also lists no `archive_members` then, so a zip can't be looked into before downloading ([9.2](#92-choosing-what-to-copy), step 4); for now such a zip is skipped, unless `unzip_unlisted_zips` is `true`. Decide with M3. For zips, `unzip_unlisted_zips` lets the plugin look inside after downloading, checking by the zip's CRC ([9.2](#92-choosing-what-to-copy)).
 8. **Rewriting `device.json`:** `last_synced_at` would rewrite `device.json` at the end of every sync. On FAT32 and exFAT, replacing a file by rename isn't atomic, so a card pulled mid-rename could leave only `device.json.part`, which the next run deletes as a leftover before reading the Pocket's ID, giving the Pocket a new one. Write it with a backup, as the manifest is, or recover from the `.part`, before writing `last_synced_at`. M3's fast path, which reads it, should also use RomM's clock ([research](research/romm-api.md), gotcha 2). Decide with M3.
 
 ## 20. References
