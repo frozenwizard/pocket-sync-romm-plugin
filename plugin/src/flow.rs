@@ -7,7 +7,9 @@ use crate::card::{
     Card, FileError, PocketId, PocketIdError, Recovered, Unreadable, UnreadableCore,
 };
 use crate::choose::{self, Choice, ROMM_REGION_ORDER, Skip};
+use crate::clock;
 use crate::manifest::{self, DeviceMatch, Manifest};
+use crate::plan::{self, Plan};
 use crate::platforms::{self, Platforms};
 use crate::pocket_sync::PocketSync;
 use crate::romm::pairing::{self, Paired, Permission, Poll, StartError};
@@ -15,6 +17,7 @@ use crate::romm::{
     self, BaseUrl, ConnectError, DeleteDeviceError, Game, ListError, RequestError, SignIn,
     SignInCheck,
 };
+use crate::transfer::{self, CopyError, GameError, Stop};
 use crate::ui::{
     self, BadServerChoice, ConnectChoice, HostMessage, Key, MenuChoice, NewDeviceChoice,
     OptionsChoice, PluginMessage, Strings, UnpairChoice,
@@ -530,10 +533,10 @@ fn unpair_with(
     ui::server(strings, None)
 }
 
-/// For now, opens the manifest, reads the cores, checks the server, logs where each game in the
-/// `Analogue Pocket` collection goes on the Pocket, or why it's skipped, and shows the menu again.
-/// Goes back to Connect when the Pocket isn't paired, the server can't be used or RomM rejects the
-/// sign-in.
+/// Opens the manifest, reads the cores, checks the server, then copies each game in the `Analogue
+/// Pocket` collection that isn't on the Pocket yet, saying why for each one it skips. Shows the
+/// menu again, or goes back to Connect when the Pocket isn't paired, the server can't be used or
+/// RomM rejects the sign-in.
 fn sync_now(run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
     let strings = &run.strings;
     let (host, sign_in) = match saved_server(run, pocket_sync) {
@@ -545,7 +548,7 @@ fn sync_now(run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
         Err(end) => return end,
     };
     // The card's files come first (Architecture §5.2, step 1). Planning reads the manifest.
-    let Some(_manifest) = open_manifest(run, &sign_in, pocket_sync) else {
+    let Some(mut manifest) = open_manifest(run, &sign_in, pocket_sync) else {
         return ui::menu(strings);
     };
     let platforms = match installed_platforms(run, pocket_sync) {
@@ -582,43 +585,229 @@ fn sync_now(run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
         pocket_sync.log(&request_error(strings, &host, error));
         ROMM_REGION_ORDER.map(String::from).to_vec()
     });
-    // For now each game's choice is only logged. Planning and copying come next.
     let chosen = choose::choose(&games, &platforms, &region_order);
-    for (game, chosen) in games.iter().zip(&chosen) {
-        pocket_sync.log(&choice_line(strings, game, chosen));
+    let mut to_copy = Vec::new();
+    let mut on_pocket = 0;
+    for (game, chosen) in games.iter().zip(chosen) {
+        let choice = match chosen {
+            Ok(choice) => choice,
+            Err(skip) => {
+                pocket_sync.log(&skip_line(strings, game, &skip));
+                continue;
+            }
+        };
+        let name = game.log_name();
+        match plan::plan(game.id, &choice, &manifest, |path| run.card.has(path)) {
+            Plan::OnPocket => on_pocket += 1,
+            Plan::InTheWay => {
+                let values = [("game", name.as_str()), ("path", choice.path.as_str())];
+                pocket_sync.log(&strings.fill(Key::InTheWay, &values));
+            }
+            Plan::TooBig => {
+                let size = size_text(strings, choice.file.size);
+                pocket_sync.log(&strings.fill(Key::TooBig, &[("game", &name), ("size", &size)]));
+            }
+            plan => to_copy.push(ToCopy { game, choice, plan }),
+        }
     }
+    if on_pocket > 0 {
+        let count = on_pocket.to_string();
+        pocket_sync.log(&strings.fill(Key::GamesOnPocket, &[("count", &count)]));
+    }
+    let copying = Copying {
+        host: &host,
+        base: &base,
+        sign_in: &sign_in,
+    };
+    copy_games(run, &copying, &mut manifest, &to_copy, pocket_sync)
+}
+
+/// A game to copy onto the Pocket, chosen as `choice`: `Plan::Add` or `Plan::ReAdd`.
+struct ToCopy<'a> {
+    game: &'a Game,
+    choice: Choice,
+    plan: Plan,
+}
+
+/// The RomM server games are copied from, and the sign-in that downloads them.
+struct Copying<'a> {
+    host: &'a str,
+    base: &'a BaseUrl,
+    sign_in: &'a SignIn,
+}
+
+/// Copies each game of `to_copy` onto the Pocket and records it in `manifest`, saving the manifest
+/// after each one: until adopting comes (M3), a game copied but not recorded would be skipped by
+/// every later sync. Stops when the manifest can't be saved, RomM stops accepting the sign-in, or
+/// the card can't be written. Then shows the menu, or Connect when RomM rejected the sign-in.
+fn copy_games(
+    run: &Run,
+    copying: &Copying,
+    manifest: &mut Manifest,
+    to_copy: &[ToCopy],
+    pocket_sync: &mut impl PocketSync,
+) -> PluginMessage {
+    let strings = &run.strings;
+    if to_copy.is_empty() {
+        pocket_sync.log(strings.get(Key::NothingToCopy));
+        return ui::menu(strings);
+    }
+    let count = to_copy.len().to_string();
+    let size = size_text(strings, total_size(to_copy));
+    pocket_sync.log(&strings.fill(Key::GamesToCopy, &[("count", &count), ("size", &size)]));
+    let mut copied = 0;
+    for (index, ToCopy { game, choice, plan }) in to_copy.iter().enumerate() {
+        let name = game.log_name();
+        if *plan == Plan::ReAdd {
+            pocket_sync.log(&strings.fill(Key::ReAdding, &[("game", &name)]));
+        }
+        pocket_sync.log(&copying_line(strings, &name, choice));
+        let first_added = manifest.game(game.id).map(|record| record.added_at.clone());
+        let added_at = first_added.unwrap_or_else(clock::now);
+        let copied_game = transfer::copy_game(
+            pocket_sync,
+            copying.base,
+            copying.sign_in,
+            &run.card,
+            game,
+            choice,
+            &added_at,
+        );
+        match copied_game {
+            Ok(record) => {
+                manifest.record(game.id, record);
+                let saved = save_manifest(
+                    run,
+                    manifest,
+                    Key::ManifestNotSavedWhileCopying,
+                    pocket_sync,
+                );
+                if !saved {
+                    return ui::menu(strings);
+                }
+                copied += 1;
+            }
+            Err(CopyError::Game(error)) => {
+                log_copy_error(strings, copying.host, &name, choice, error, pocket_sync);
+            }
+            Err(CopyError::Stop(Stop::Refused(refused))) => {
+                return list_failed(strings, copying.host, refused, pocket_sync);
+            }
+            Err(CopyError::Stop(Stop::Card(error))) => {
+                let left = &to_copy[index..];
+                let count = left.len().to_string();
+                let size = size_text(strings, total_size(left));
+                let headline =
+                    strings.fill(Key::CardStopped, &[("count", &count), ("size", &size)]);
+                log_file_error(strings, &headline, &error, pocket_sync);
+                return ui::menu(strings);
+            }
+        }
+    }
+    let values = [
+        ("copied", copied.to_string()),
+        ("total", to_copy.len().to_string()),
+    ];
+    let values = values
+        .each_ref()
+        .map(|(name, value)| (*name, value.as_str()));
+    pocket_sync.log(&strings.fill(Key::GamesCopied, &values));
     ui::menu(strings)
 }
 
-/// The log line saying where `game` goes on the Pocket, or why it's skipped.
-fn choice_line(strings: &Strings, game: &Game, chosen: &Result<Choice, Skip>) -> String {
+/// How much the games of `to_copy` download.
+fn total_size(to_copy: &[ToCopy]) -> u64 {
+    to_copy.iter().map(|to_copy| to_copy.choice.file.size).sum()
+}
+
+/// Saves `manifest`, or logs `key`'s line and why it can't be saved. Whether it was saved.
+fn save_manifest(
+    run: &Run,
+    manifest: &mut Manifest,
+    key: Key,
+    pocket_sync: &mut impl PocketSync,
+) -> bool {
+    let Err(error) = manifest::save(&run.card, manifest) else {
+        return true;
+    };
+    log_file_error(&run.strings, run.strings.get(key), &error, pocket_sync);
+    false
+}
+
+/// Says why game `name`, chosen as `choice`, wasn't copied.
+fn log_copy_error(
+    strings: &Strings,
+    host: &str,
+    name: &str,
+    choice: &Choice,
+    error: GameError,
+    pocket_sync: &mut impl PocketSync,
+) {
+    let member = choice
+        .member
+        .as_ref()
+        .map_or("", |member| member.name.as_str());
+    let reason = match error {
+        GameError::Download(error) => request_error(strings, host, error),
+        GameError::FileGone => strings.get(Key::FileGoneFromRomm).into(),
+        GameError::WrongSize { expected, got } => {
+            let (expected, got) = (expected.to_string(), got.to_string());
+            let values = [("expected", expected.as_str()), ("got", got.as_str())];
+            strings.fill(Key::DownloadWrongSize, &values)
+        }
+        GameError::WrongHash => strings.get(Key::DownloadWrongHash).into(),
+        GameError::ZipUnreadable => strings.get(Key::GameZipUnreadable).into(),
+        GameError::NotInZip => strings.fill(Key::NotInZip, &[("file", member)]),
+        GameError::WrongMember => strings.fill(Key::WrongMember, &[("file", member)]),
+        GameError::NotWritten(error) => ui::file_error(strings, &error),
+    };
+    pocket_sync.log(&strings.fill(Key::GameNotCopied, &[("game", name)]));
+    pocket_sync.log(&reason);
+}
+
+/// The log line saying game `name` is being copied as `choice`, logged before its download.
+fn copying_line(strings: &Strings, name: &str, choice: &Choice) -> String {
+    let (game, path) = (("game", name), ("path", choice.path.as_str()));
+    match &choice.member {
+        None => strings.fill(Key::CopyingGame, &[game, path]),
+        Some(_) => {
+            let zip = ("zip", choice.file.name.as_str());
+            strings.fill(Key::CopyingGameFromZip, &[game, path, zip])
+        }
+    }
+}
+
+/// `bytes` for the log, in whole megabytes, or in kilobytes under one: `180 MB`, `24 KB`.
+fn size_text(strings: &Strings, bytes: u64) -> String {
+    let (key, size) = if bytes >= 1_000_000 {
+        (Key::SizeMb, bytes.saturating_add(500_000) / 1_000_000)
+    } else {
+        (Key::SizeKb, bytes.div_ceil(1000))
+    };
+    strings.fill(key, &[("size", &size.to_string())])
+}
+
+/// The log line saying why `game` is skipped.
+fn skip_line(strings: &Strings, game: &Game, skip: &Skip) -> String {
     let name = game.log_name();
     let line = |key, values: &[(&str, &str)]| {
         let mut all = vec![("game", name.as_str())];
         all.extend_from_slice(values);
         strings.fill(key, &all)
     };
-    match chosen {
-        Ok(Choice {
-            path, member: None, ..
-        }) => line(Key::GameGoesTo, &[("path", path)]),
-        Ok(Choice { path, file, .. }) => {
-            line(Key::GameUnzipsTo, &[("path", path), ("zip", &file.name)])
-        }
-        Err(Skip::Physical) => line(Key::GamePhysical, &[]),
-        Err(Skip::Missing) => line(Key::GameMissing, &[]),
-        Err(Skip::NotSynced) => line(Key::SystemNotSynced, &[("system", &game.system)]),
-        Err(Skip::NoCore(platform)) => line(Key::NoCore, &[("platform", platform)]),
-        Err(Skip::NoFile(extensions)) => {
+    match skip {
+        Skip::Physical => line(Key::GamePhysical, &[]),
+        Skip::Missing => line(Key::GameMissing, &[]),
+        Skip::NotSynced => line(Key::SystemNotSynced, &[("system", &game.system)]),
+        Skip::NoCore(platform) => line(Key::NoCore, &[("platform", platform)]),
+        Skip::NoFile(extensions) => {
             let extensions = platforms::dotted(extensions);
             line(Key::NoGameFile, &[("extensions", &extensions)])
         }
-        Err(Skip::ZipNotListed) => line(Key::ZipNotListed, &[]),
-        Err(Skip::SeveralFiles(names)) => {
-            line(Key::SeveralGameFiles, &[("files", &names.join(", "))])
-        }
-        Err(Skip::UnusableName) => line(Key::UnusableName, &[]),
-        Err(Skip::SamePath(first)) => line(Key::SamePath, &[("first", first)]),
+        Skip::ZipNotListed => line(Key::ZipNotListed, &[]),
+        Skip::SeveralFiles(names) => line(Key::SeveralGameFiles, &[("files", &names.join(", "))]),
+        Skip::UnusableName => line(Key::UnusableName, &[]),
+        Skip::SamePath(first) => line(Key::SamePath, &[("first", first)]),
     }
 }
 
@@ -733,9 +922,7 @@ fn open_manifest(
             return None;
         }
     }
-    if changed && let Err(error) = manifest::save(&run.card, &mut manifest) {
-        let headline = strings.get(Key::ManifestNotSaved);
-        log_file_error(strings, headline, &error, pocket_sync);
+    if changed && !save_manifest(run, &mut manifest, Key::ManifestNotSaved, pocket_sync) {
         return None;
     }
     Some(manifest)
@@ -876,7 +1063,7 @@ mod tests {
     fn romm(host: &str) -> FakePocketSync {
         let mut pocket_sync = FakePocketSync::default();
         let heartbeat_url = format!("{host}/api/heartbeat");
-        pocket_sync.respond("GET", &heartbeat_url, 200, &heartbeat("5.4.0"));
+        pocket_sync.respond("GET", &heartbeat_url, 200, heartbeat("5.4.0"));
         pocket_sync
     }
 
@@ -891,7 +1078,7 @@ mod tests {
     /// RomM 5.4.0 at `HOST`, ready to start pairing. The test queues its answers to polls.
     fn romm_to_pair() -> FakePocketSync {
         let mut pocket_sync = romm(HOST);
-        pocket_sync.respond("POST", INIT, 201, &test_init_response());
+        pocket_sync.respond("POST", INIT, 201, test_init_response());
         pocket_sync
     }
 
@@ -900,7 +1087,7 @@ mod tests {
     fn approve(pocket_sync: &mut FakePocketSync, permissions: &[Permission]) {
         let pending = test_error_response("authorization_pending");
         pocket_sync.respond("POST", TOKEN, 400, &pending);
-        pocket_sync.respond("POST", TOKEN, 200, &test_token_response(permissions));
+        pocket_sync.respond("POST", TOKEN, 200, test_token_response(permissions));
     }
 
     /// The sign-in `test_token_response` hands over.
@@ -927,6 +1114,12 @@ mod tests {
         pocket_sync.respond("GET", OLD_DEVICE, 401, &rejected);
         approve(&mut pocket_sync, &Permission::ALL);
         pocket_sync
+    }
+
+    /// Checks `line` is in the log `lines`.
+    fn assert_logged(lines: &[String], line: &str) {
+        let logged = lines.iter().any(|logged| logged == line);
+        assert!(logged, "{line:?} isn't logged in {lines:#?}");
     }
 
     /// Checks no line holds a token or the code pairing polls with.
@@ -1145,7 +1338,7 @@ mod tests {
             (500, ui::connect(&english(), HOST), unexpected),
         ] {
             let mut pocket_sync = romm(HOST);
-            pocket_sync.respond("GET", DEVICE, status, &test_error_response("Forbidden"));
+            pocket_sync.respond("GET", DEVICE, status, test_error_response("Forbidden"));
             assert_eq!(
                 play(&signed_in_card(), &mut pocket_sync, &["Connect"]),
                 question
@@ -1185,12 +1378,7 @@ mod tests {
     fn a_sign_in_romm_rejects_is_replaced_by_pairing_again() {
         let root = signed_in_card();
         let mut pocket_sync = romm_to_pair();
-        pocket_sync.respond(
-            "GET",
-            DEVICE,
-            401,
-            &test_error_response("Not authenticated"),
-        );
+        pocket_sync.respond("GET", DEVICE, 401, test_error_response("Not authenticated"));
         approve(&mut pocket_sync, &Permission::ALL);
         // RomM gives back the same device, so there's nothing to ask.
         let question = play(&root, &mut pocket_sync, &["Connect"]);
@@ -1340,7 +1528,7 @@ mod tests {
         ] {
             let root = card_with_server();
             let mut pocket_sync = romm_to_pair();
-            pocket_sync.respond("POST", TOKEN, 400, &test_error_response(answer));
+            pocket_sync.respond("POST", TOKEN, 400, test_error_response(answer));
             let question = play(&root, &mut pocket_sync, &["Connect"]);
             assert_eq!(question, ui::connect(&english(), HOST));
             assert_eq!(pocket_sync.lines.last(), Some(&reason));
@@ -1351,7 +1539,7 @@ mod tests {
     #[test]
     fn pairing_stops_waiting_when_the_code_expires() {
         let mut pocket_sync = romm_to_pair();
-        pocket_sync.respond("POST", TOKEN, 400, &test_error_response("slow_down"));
+        pocket_sync.respond("POST", TOKEN, 400, test_error_response("slow_down"));
         let question = play(&card_with_server(), &mut pocket_sync, &["Connect"]);
         assert_eq!(question, ui::connect(&english(), HOST));
 
@@ -1421,7 +1609,7 @@ mod tests {
         let question = play(&root, &mut pocket_sync, &["Connect"]);
         assert_eq!(question, PluginMessage::Exit);
         let not_saved = english().get(Key::SignInNotSaved).to_string();
-        assert!(pocket_sync.lines.contains(&not_saved));
+        assert_logged(&pocket_sync.lines, &not_saved);
         assert_no_secrets(&pocket_sync.lines);
     }
 
@@ -1543,7 +1731,7 @@ mod tests {
         ] {
             let root = signed_in_card();
             let mut pocket_sync = romm(HOST);
-            pocket_sync.respond("DELETE", DEVICE, status, &test_error_response("x"));
+            pocket_sync.respond("DELETE", DEVICE, status, test_error_response("x"));
             let question = play(&root, &mut pocket_sync, &["Options", "Unpair", "Unpair"]);
             assert_eq!(question, ui::options(&english()), "{status}");
             assert_eq!(pocket_sync.lines.last(), Some(&reason));
@@ -1608,6 +1796,12 @@ mod tests {
 
     const COLLECTIONS: &str = "https://romm.example.com/api/collections";
     const CONFIG: &str = "https://romm.example.com/api/config";
+    const REGION_CONFIG: &str = r#"{"SCAN_REGION_PRIORITY": ["us", "wor", "ss", "eu", "jp"]}"#;
+    const TETRIS_FILE: &str =
+        "https://romm.example.com/api/roms/12/content/Tetris%20(World).gb?file_ids=31";
+    /// Tetris's file, as small as its listing says: 15 bytes with MD5 d9bc4267….
+    const TETRIS_BYTES: &[u8] = b"a Game Boy game";
+    const TETRIS_PATH: &str = "Assets/gb/common/Tetris (World).gb";
     const GAMES: &str = "https://romm.example.com/api/roms?collection_id=7&with_files=true\
         &with_provider_metadata=false&with_char_index=false&with_filter_values=false\
         &with_rom_id_index=false&order_by=id&order_dir=asc&limit=200&offset=0";
@@ -1619,8 +1813,8 @@ mod tests {
         pocket_sync.respond("GET", COLLECTIONS, 200, collections);
         let games = r#"{"items": [{"id": 12, "name": "Tetris", "platform_slug": "gb",
             "is_physical": false, "missing_from_fs": false, "files": [
-            {"id": 31, "file_name": "Tetris (World).gb", "file_size_bytes": 32768,
-             "md5_hash": "982ed5d2b12a0377eb14bcdc4123744e", "category": null, "archive_members": null},
+            {"id": 31, "file_name": "Tetris (World).gb", "file_size_bytes": 15,
+             "md5_hash": "d9bc4267452b61761144c7c847c9ab22", "category": null, "archive_members": null},
             {"id": 32, "file_name": "Tetris Manual.pdf", "file_size_bytes": 1048576,
              "md5_hash": null, "category": "manual", "archive_members": null}
         ]}]}"#;
@@ -1628,18 +1822,18 @@ mod tests {
         pocket_sync
     }
 
-    /// `romm_listing`, with RomM's config giving its usual region order.
+    /// `romm_listing`, with RomM's config giving its usual region order, and Tetris's file.
     fn romm_with_collections(collections: &str) -> FakePocketSync {
         let mut pocket_sync = romm_listing(collections);
-        let config = r#"{"SCAN_REGION_PRIORITY": ["us", "wor", "ss", "eu", "jp"]}"#;
-        pocket_sync.respond("GET", CONFIG, 200, config);
+        pocket_sync.respond("GET", CONFIG, 200, REGION_CONFIG);
+        pocket_sync.respond("GET", TETRIS_FILE, 200, TETRIS_BYTES);
         pocket_sync
     }
 
-    /// The line saying Tetris goes to the Pocket.
-    fn tetris_goes_to_the_pocket() -> String {
-        let path = ("path", "Assets/gb/common/Tetris (World).gb");
-        english().fill(Key::GameGoesTo, &[("game", "Tetris"), path])
+    /// The line saying Tetris is being copied to the Pocket.
+    fn copying_tetris() -> String {
+        let path = ("path", TETRIS_PATH);
+        english().fill(Key::CopyingGame, &[("game", "Tetris"), path])
     }
 
     #[test]
@@ -1713,7 +1907,7 @@ mod tests {
     #[test]
     fn sync_now_without_permission_to_read_games_says_syncing_games_is_off() {
         let mut pocket_sync = romm_at(HOST);
-        pocket_sync.respond("GET", COLLECTIONS, 403, &test_error_response("Forbidden"));
+        pocket_sync.respond("GET", COLLECTIONS, 403, test_error_response("Forbidden"));
         let question = play(
             &signed_in_card(),
             &mut pocket_sync,
@@ -1858,12 +2052,8 @@ mod tests {
         let (_, pocket_sync) = sync_now_on(&root);
         let platforms = ("platforms", "gb (.gb), gba (.gba)");
         let line = english().fill(Key::PocketPlatforms, &[platforms]);
-        assert!(
-            pocket_sync.lines.contains(&line),
-            "{:#?}",
-            pocket_sync.lines
-        );
-        assert_eq!(pocket_sync.lines.last(), Some(&tetris_goes_to_the_pocket()));
+        assert_logged(&pocket_sync.lines, &line);
+        assert_logged(&pocket_sync.lines, &copying_tetris());
     }
 
     #[test]
@@ -1872,13 +2062,9 @@ mod tests {
         let (question, pocket_sync) = sync_now_on(&root);
         assert_eq!(question, ui::menu(&english()));
         let none = english().get(Key::NoPocketPlatforms).to_string();
-        assert!(
-            pocket_sync.lines.contains(&none),
-            "{:#?}",
-            pocket_sync.lines
-        );
+        assert_logged(&pocket_sync.lines, &none);
         let no_core = english().fill(Key::NoCore, &[("game", "Tetris"), ("platform", "gb")]);
-        assert_eq!(pocket_sync.lines.last(), Some(&no_core));
+        assert_logged(&pocket_sync.lines, &no_core);
     }
 
     #[test]
@@ -1890,12 +2076,8 @@ mod tests {
         test_json::write(&server, &file);
         let (_, pocket_sync) = sync_now_on(&root);
         let copying = english().get(Key::CopyingWithoutCore).to_string();
-        assert!(
-            pocket_sync.lines.contains(&copying),
-            "{:#?}",
-            pocket_sync.lines
-        );
-        assert_eq!(pocket_sync.lines.last(), Some(&tetris_goes_to_the_pocket()));
+        assert_logged(&pocket_sync.lines, &copying);
+        assert_logged(&pocket_sync.lines, &copying_tetris());
     }
 
     #[test]
@@ -1913,7 +2095,7 @@ mod tests {
             .position(|line| *line == unreadable);
         let reason = &pocket_sync.lines[at.expect("the core is logged") + 1];
         assert_eq!(*reason, ends_early());
-        assert_eq!(pocket_sync.lines.last(), Some(&tetris_goes_to_the_pocket()));
+        assert_logged(&pocket_sync.lines, &copying_tetris());
     }
 
     #[test]
@@ -1923,11 +2105,7 @@ mod tests {
         let (_, pocket_sync) = sync_now_on(&root);
         let place = [("core", "Empty.Core"), ("file", "core.json")];
         let missing = english().fill(Key::CoreFileMissing, &place);
-        assert!(
-            pocket_sync.lines.contains(&missing),
-            "{:#?}",
-            pocket_sync.lines
-        );
+        assert_logged(&pocket_sync.lines, &missing);
     }
 
     #[test]
@@ -1936,14 +2114,129 @@ mod tests {
         install_core(&root, "gb", &["gb"]);
         let mut pocket_sync = romm_listing(POCKET_COLLECTION);
         pocket_sync.respond("GET", CONFIG, 500, "oops");
+        pocket_sync.respond("GET", TETRIS_FILE, 200, TETRIS_BYTES);
         play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
         let order = ("order", "us, wor, ss, eu, jp");
         let unread = english().fill(Key::RegionOrderUnread, &[order]);
         let status = [("host", HOST), ("status", "500")];
         let reason = english().fill(Key::UnexpectedAnswer, &status);
         let lines = &pocket_sync.lines;
-        let expected = [unread, reason, tetris_goes_to_the_pocket()];
-        assert_eq!(lines[lines.len() - 3..], expected);
+        let at = lines.iter().position(|line| *line == unread);
+        assert_eq!(lines[at.expect("the order's logged") + 1], reason);
+        assert_logged(lines, &copying_tetris());
+    }
+
+    /// Answers Connect, then Sync now, on the card at `root`, whose Pocket has a Game Boy core,
+    /// with Tetris in the Pocket collection.
+    fn sync_with_a_game_boy_core(root: &TempDir) -> FakePocketSync {
+        install_core(root, "gb", &["gb"]);
+        sync_now_on(root).1
+    }
+
+    #[test]
+    fn sync_now_copies_a_new_game_to_the_pocket_and_records_it() {
+        let root = signed_in_card();
+        let pocket_sync = sync_with_a_game_boy_core(&root);
+        assert_eq!(
+            fs::read(root.path().join(TETRIS_PATH)).unwrap(),
+            TETRIS_BYTES
+        );
+        let tetris = &test_json::read(&manifest_file(&root, ""))["games"]["12"];
+        assert_eq!(tetris["files"][0]["path"], TETRIS_PATH);
+        assert_eq!(tetris["files"][0]["romm_file_id"], 31);
+        // Rewriting device.json every sync could cost the Pocket its ID, so it's left alone.
+        let device = test_json::read(&test_json::file(&root, "device.json"));
+        assert!(device["last_synced_at"].is_null(), "{device}");
+        let english = english();
+        let to_copy = english.fill(Key::GamesToCopy, &[("count", "1"), ("size", "1 KB")]);
+        let copied = english.fill(Key::GamesCopied, &[("copied", "1"), ("total", "1")]);
+        let lines = &pocket_sync.lines;
+        assert_logged(lines, &to_copy);
+        assert_logged(lines, &copied);
+    }
+
+    #[test]
+    fn sync_now_leaves_a_game_already_on_the_pocket_alone() {
+        let root = signed_in_card();
+        sync_with_a_game_boy_core(&root);
+        let pocket_sync = sync_now_on(&root).1;
+        let on_pocket = english().fill(Key::GamesOnPocket, &[("count", "1")]);
+        let nothing = english().get(Key::NothingToCopy).to_string();
+        let lines = &pocket_sync.lines;
+        assert_logged(lines, &on_pocket);
+        assert_logged(lines, &nothing);
+        assert!(pocket_sync.sent.iter().all(|sent| sent.url != TETRIS_FILE));
+    }
+
+    #[test]
+    fn sync_now_copies_a_game_deleted_from_the_pocket_again() {
+        let root = signed_in_card();
+        sync_with_a_game_boy_core(&root);
+        let added_at = |root: &TempDir| {
+            test_json::read(&manifest_file(root, ""))["games"]["12"]["added_at"].clone()
+        };
+        let first_added = added_at(&root);
+        fs::remove_file(root.path().join(TETRIS_PATH)).unwrap();
+        let pocket_sync = sync_now_on(&root).1;
+        let re_adding = english().fill(Key::ReAdding, &[("game", "Tetris")]);
+        assert_logged(&pocket_sync.lines, &re_adding);
+        assert_eq!(
+            fs::read(root.path().join(TETRIS_PATH)).unwrap(),
+            TETRIS_BYTES
+        );
+        assert_eq!(added_at(&root), first_added);
+    }
+
+    #[test]
+    fn sync_now_never_replaces_a_file_it_didnt_put_on_the_pocket() {
+        let root = signed_in_card();
+        let theirs = root.path().join(TETRIS_PATH);
+        fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+        fs::write(&theirs, "the user's own copy").unwrap();
+        let pocket_sync = sync_with_a_game_boy_core(&root);
+        let in_the_way =
+            english().fill(Key::InTheWay, &[("game", "Tetris"), ("path", TETRIS_PATH)]);
+        assert_logged(&pocket_sync.lines, &in_the_way);
+        assert_eq!(fs::read_to_string(&theirs).unwrap(), "the user's own copy");
+        assert!(pocket_sync.sent.iter().all(|sent| sent.url != TETRIS_FILE));
+    }
+
+    /// RomM at `HOST` listing Tetris, whose file it answers with `status`.
+    fn romm_answering_tetris_with(status: u16) -> FakePocketSync {
+        let mut pocket_sync = romm_listing(POCKET_COLLECTION);
+        pocket_sync.respond("GET", CONFIG, 200, REGION_CONFIG);
+        pocket_sync.respond("GET", TETRIS_FILE, status, test_error_response("x"));
+        pocket_sync
+    }
+
+    #[test]
+    fn sync_now_says_why_a_game_wasnt_copied_and_carries_on() {
+        let root = signed_in_card();
+        install_core(&root, "gb", &["gb"]);
+        let mut pocket_sync = romm_answering_tetris_with(404);
+        let question = play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
+        assert_eq!(question, ui::menu(&english()));
+        let not_copied = english().fill(Key::GameNotCopied, &[("game", "Tetris")]);
+        let gone = english().get(Key::FileGoneFromRomm).to_string();
+        let lines = &pocket_sync.lines;
+        let at = lines.iter().position(|line| *line == not_copied);
+        assert_eq!(lines[at.expect("the failure's logged") + 1], gone);
+        assert!(!root.path().join(TETRIS_PATH).exists());
+        assert_eq!(
+            test_json::read(&manifest_file(&root, ""))["games"],
+            json!({})
+        );
+    }
+
+    #[test]
+    fn sync_now_stops_copying_when_romm_rejects_the_sign_in() {
+        let root = signed_in_card();
+        install_core(&root, "gb", &["gb"]);
+        let mut pocket_sync = romm_answering_tetris_with(401);
+        let question = play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
+        assert_eq!(question, ui::connect(&english(), HOST));
+        let rejected = english().get(Key::SignInRejected).to_string();
+        assert_eq!(pocket_sync.lines.last(), Some(&rejected));
     }
 
     #[test]

@@ -1,10 +1,13 @@
 mod card;
 mod choose;
+mod clock;
 mod flow;
 mod manifest;
+mod plan;
 mod platforms;
 mod pocket_sync;
 mod romm;
+mod transfer;
 mod ui;
 
 use std::cell::RefCell;

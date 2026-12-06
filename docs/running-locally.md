@@ -21,8 +21,9 @@ cargo build -p plugin --release --target wasm32-wasip1
 
 - `romm-sync/` holds the Pocket's ID (`device.json`) and the RomM address and sign-in (`server.json`). The sign-in is a secret.
 - `pocket-sync.json` is Pocket Sync's settings for this Pocket.
+- `Assets/`, `Cores/` and `Platforms/` hold the games Sync now copies, and any cores you copy in to try it. They're other people's files, so only the `.gitkeep` files are kept.
 
-To start again as a new Pocket, delete `test-pocket/romm-sync/`. The next run gives the Pocket a new ID, asks for the RomM address, and pairs.
+To start again as a new Pocket, delete `test-pocket/romm-sync/`. To copy the games again, delete them from `test-pocket/Assets/` too. The next run gives the Pocket a new ID, asks for the RomM address, and pairs.
 
 ## In demo_host
 

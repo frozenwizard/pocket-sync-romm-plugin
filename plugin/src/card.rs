@@ -34,6 +34,9 @@ const DEVICE_FILE: &str = "device.json";
 /// The RomM server the Pocket syncs with, and what it syncs. People may edit it by hand.
 const SERVER_FILE: &str = "server.json";
 
+/// What's added to a game's name on the card while it's being written.
+const GAME_PART: &str = ".romm-sync.part";
+
 /// The version of the plugin's file formats, written in each file so a later plugin can tell an
 /// older file.
 pub const SCHEMA: u32 = 1;
@@ -343,6 +346,21 @@ impl Card {
             fs::rename(temporary, &path)
         })?;
         Ok(())
+    }
+
+    /// Writes `bytes` as the file at `path`, from the card's root, creating its folder. It goes to
+    /// `<path>.romm-sync.part` first, then is renamed, so a card pulled out mid-write never holds
+    /// half a game. The name is RomM Sync's own, so a file of the user's is never truncated or
+    /// deleted for it, and a leftover one is known to be the plugin's.
+    pub fn write_game(&self, path: &str, bytes: &[u8]) -> Result<(), FileError> {
+        let path = self.root.join(path);
+        write_then(&path, GAME_PART, bytes, |part| fs::rename(part, &path))?;
+        Ok(())
+    }
+
+    /// Whether anything is at `path`, from the card's root, such as `Assets/gb/common/Tetris.gb`.
+    pub fn has(&self, path: &str) -> bool {
+        self.root.join(path).symlink_metadata().is_ok()
     }
 
     /// Deletes the `.part` files a cut-off write left in the plugin's folder (Architecture §13,
@@ -869,6 +887,18 @@ mod tests {
             test_json::write(&server_file(&root), &file);
             assert_eq!(card.copy_games_without_core(), Ok(copied), "{file}");
         }
+    }
+
+    #[test]
+    fn a_game_is_written_whole_into_its_folder() {
+        let root = test_card();
+        let card = Card::new(root.path());
+        let path = "Assets/gb/common/Tetris (World).gb";
+        assert!(!card.has(path));
+        card.write_game(path, b"the game").unwrap();
+        assert!(card.has(path));
+        assert_eq!(fs::read(root.path().join(path)).unwrap(), b"the game");
+        assert!(!card.has("Assets/gb/common/Tetris (World).gb.romm-sync.part"));
     }
 
     #[test]

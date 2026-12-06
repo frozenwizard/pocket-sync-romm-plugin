@@ -151,11 +151,11 @@ The same Pocket on a second computer needs no setup: the card carries the addres
 2. **(M6) Claim install requests** and add the playable games to the Pocket collection ([section 11](#11-install-on-device)).
 3. **Plan games:** fetch the Pocket collection's games with their files and compare them with the manifest, the card and the installed cores. This gives add, update, rename, adopt, remove, re-add and skip lists ([9.3](#93-planning)).
 4. **Saves:** sync the saves of games in the manifest, including games about to be removed. Ask about each save conflict ([5.4](#54-save-conflicts)). A game to be removed whose conflict is skipped stays on the card for now.
-5. **Confirm:** "Add 12 games (180 MB), update 1, remove 3. **Sync / Show details / Cancel**". **Show details** writes the lists to the log and asks again. Taking over existing files and renames are listed too.
-6. **Transfer:** removals first (frees space), then renames, updates and additions, staged in `host/tmp/` ([9.4](#94-transfer-pipeline)).
+5. **Confirm:** "Add 12 games (180 MB), update 1, remove 3. **Sync / Show details / Cancel**". **Show details** writes the lists to the log and asks again. Adopting existing files and renames are listed too. Not built yet: until removals come (M3), Sync now copies new games without asking, logging how many and how big first.
+6. **Transfer:** removals first (frees space), then renames, updates and additions, staged in `host/tmp/` ([9.4](#94-transfer-pipeline)). Until downloads come in pieces, each game is held and checked in memory instead.
 7. **Saves for new games:** run the save decisions ([10.3](#103-decisions)) for games added in this run, asking about any conflict as in step 4. A game re-added because its file went missing keeps its save record and was handled in step 4.
 8. **(M6) Report install requests:** `done`, `already_installed` or `failed` with a reason.
-9. **Finish:** write the manifest, set `last_synced_at` in `device.json`, empty `host/tmp/`, log a summary, and return to the menu.
+9. **Finish:** write the manifest, set `last_synced_at` in `device.json`, empty `host/tmp/`, log a summary, and return to the menu. `last_synced_at` isn't written yet ([19](#19-open-questions), question 8).
 
 ### 5.3 Removing games
 
@@ -208,7 +208,8 @@ The plugin is one Rust crate with modules split along these lines. Logic that do
 | `manifest` | Loading, saving (safely, with `.bak`) and querying the record of what the plugin put on the card |
 | `choose` | Picking each game's file and its path on the Pocket ([9.2](#92-choosing-what-to-copy)) |
 | `plan` | Comparing the collection, manifest, card and cores into add / update / rename / adopt / remove / re-add / skip |
-| `transfer` | Staging downloads in `host/tmp/`, unzipping, verifying hashes, copying to the card, `.part` then rename |
+| `transfer` | Staging downloads in `host/tmp/` (for now, holding them in memory), unzipping, verifying hashes, copying to the card, `.part` then rename |
+| `clock` | The time now, as RFC 3339, for the plugin's files |
 | `saves` | Decisions, upload, download, conflicts, backups |
 | `installs` | (M6) Claiming, adding to the collection, reporting outcomes |
 | `store` | The plugin's files in `host/`: backups, temp |
@@ -301,7 +302,7 @@ Every file has a `schema` number, so a later plugin can tell an older file. `dev
 - `revision` goes up on every write, so a computer can tell whether a cached copy is current.
 - Written to `manifest.json.tmp`, then the old file is renamed to `manifest.json.bak` and the new one renamed into place. An old file that can't be read isn't kept, so the backup stays the last good copy. On load, a missing or broken `manifest.json` falls back to `.bak`. When neither can be read, Sync now stops and leaves both alone.
 - A Pocket without one gets one at its first Sync now, with `server.json`'s `romm_device_id`, so the card says which device its games are recorded with.
-- Written every few games, right after every save upload, download or deletion, and at the end of a run. Writing after each save change means a cut-off run never mistakes the plugin's own upload for a change in RomM.
+- Written every few games, right after every save upload, download or deletion, and at the end of a run. Writing after each save change means a cut-off run never mistakes the plugin's own upload for a change in RomM. Until adopting comes (M3), it's also written after every game copied: a game copied but not recorded would be skipped by every later sync.
 
 ### 7.2 On the computer (`host/`)
 
@@ -436,6 +437,8 @@ How RomM reports a changed file:
 
 Adopting reads the existing file back from the card once to hash it. That's acceptable for cartridge-sized files, and it only happens the first time.
 
+Built so far (M2): **Add**, **Re-add**, and **Skip** for anything at the target path that isn't in the manifest, an identical file included until **Adopt** comes in M3. A game already in the manifest whose files are on the card is left alone. A file over 32 MiB, the biggest Game Boy Advance cartridge, is skipped with a reason until downloads come in pieces ([9.4](#94-transfer-pipeline)).
+
 For speed on later runs, `GET /api/collections/{id}` gives `rom_ids` and `updated_at`. If neither changed since the last run, only games with `updated_after` the last sync need fetching.
 
 The plugin can't see the card's free space. The confirmation shows the total to download, and running out of space during the transfer stops the run cleanly ([section 13](#13-safety-rules)).
@@ -444,11 +447,11 @@ The plugin can't see the card's free space. The confirmation shows the total to 
 
 For each game to add or update:
 
-1. **Download** into `host/tmp/<rom_id>/`, in pieces of up to 32 MB with `Range`, appending to one file and logging progress. A piece that fails is retried a few times before the game is marked failed.
+1. **Download** into `host/tmp/<rom_id>/`, in pieces of up to 32 MB with `Range`, appending to one file and logging progress. A piece that fails is retried a few times before the game is marked failed. Until pieces come (M3), each file is downloaded in one request, files over 32 MiB are skipped ([9.3](#93-planning)), and a game is held and checked in memory, then written to the card in one go, with no staging in `host/`. A game that fails is logged with the reason and the run carries on with the next; the next sync tries it again.
 2. **Check** size, and the hash when RomM has one, against RomM's file details. A zip is checked by size only: RomM's hash for a zip is over the files inside it, not the zip ([research](research/romm-api.md#game-files)), so each unpacked file is checked against its own hash in step 3.
 3. **Unpack** if needed, and check the unpacked file against `archive_members`.
-4. **Copy to the card** as `<name>.part`, in large sequential writes, then rename to the final name.
-5. **Record** the file in the manifest (in memory; written every few games).
+4. **Copy to the card** as `<name>.part`, in large sequential writes, then rename to the final name. A game's own `.part` is named `<name>.romm-sync.part`, so it can never be a file of the user's, and a leftover one is known to be the plugin's.
+5. **Record** the file in the manifest (in memory; written every few games, and for now after each game).
 6. **Delete** the game's staged files from `host/tmp/`.
 
 Rules:
@@ -590,8 +593,8 @@ Menu ──Exit──► Exit
 ## 13. Safety rules
 
 1. **Never touch a file the plugin didn't write.** Only managed files are replaced, renamed or deleted.
-2. **No half-written files on the card.** Every card write goes to `.part` and is renamed when complete. Leftover `.part` files in the plugin's folders are deleted at the start of a run.
-3. **The manifest is replaced safely** (`.tmp`, `.bak`, rename) and written every few games and after every save change, so a cut-off run loses at most a few game entries and no save records.
+2. **No half-written files on the card.** Every card write goes to `.part` and is renamed when complete. Leftover `.part` files in the plugin's folders are deleted at the start of a run. Leftover `<name>.romm-sync.part` game files in `Assets/` are cleaned up from M3, with removals; until then the next copy of the same game replaces its own.
+3. **The manifest is replaced safely** (`.tmp`, `.bak`, rename) and written every few games and after every save change, so a cut-off run loses at most a few game entries and no save records. Until adopting comes (M3), it's written after every game copied.
 4. **A cut-off run recovers.** A card file with the right name that's missing from the manifest, and whose size and hash match RomM's, is adopted rather than downloaded again. (M6) Claimed requests come back on the next claim.
 5. **Ask before deleting games,** and say how many and which.
 6. **Saves are never lost.** The copy not chosen in a conflict is kept ([10.5](#105-conflicts-and-keeping-the-other-copy)), every card save the plugin replaces or deletes is backed up in `host/backups/`, and saves of removed games stay on the card.
@@ -606,8 +609,8 @@ Menu ──Exit──► Exit
 ## 14. Performance
 
 - Card writes happen once per game, as large sequential writes. No downloading, unpacking or reading back on the card.
-- Downloads are pieces of up to 32 MB (under Extism's 50 MB limit), appended to one file in `host/tmp/`.
-- The manifest is written every few games and after each save change, not per file.
+- Downloads are pieces of up to 32 MB (under Extism's 50 MB limit), appended to one file in `host/tmp/`. Until pieces come (M3), each file is one request held in memory, and files over 32 MiB are skipped.
+- The manifest is written every few games and after each save change, not per file. Until adopting comes (M3), it's written after each game copied.
 - Later syncs fetch only a changed collection and changed games.
 - Saves are hashed on the card, since they're small. Games are hashed on the card only when adopted.
 
@@ -681,7 +684,7 @@ Each milestone is small, tested commits, with its tests passing before the next 
 |---|---|---|
 | M0 | Skeleton | The plugin builds for `wasm32-wasip1`, runs in `demo_host`, shows a menu, logs, and keeps state between calls. Its text comes from bundled locale files with English as the fallback (the language is fixed at `en-US` for now), and answers are matched to the choice they stand for, not to English text |
 | M1 | Server and pairing | Pocket ID, server address in `server.json` with Connect and Options, heartbeat check, pairing with polling, token in `server.json`, permission check, Unpair, new-device check |
-| M2 | Games: add | Choose or create the Pocket collection; plan and copy the games of every mapped system ([9.1](#91-systems)); manifest; staging; `.part` then rename |
+| M2 | Games: add | Choose or create the Pocket collection; plan and copy the games of every mapped system ([9.1](#91-systems)); manifest; checking each game in memory (staging in `host/tmp/` comes with pieces, M3); `.part` then rename |
 | M3 | Games: update, rename, remove, adopt | Hash-based updates, renames, confirmed removals, adopting existing files, recovery after a cut-off run, `Range` downloads |
 | M4 | Saves | Pocket slot, decisions, conflicts, backups, final sync for removed games |
 | M5 | First release | Each mapped system checked on a real Pocket, README, `plugin.json`, release, a real-Pocket test on all three operating systems |
@@ -697,6 +700,7 @@ Each milestone is small, tested commits, with its tests passing before the next 
 5. **Cores:** core quirks such as PC Engine's MB128 save size. (RomM's system names are settled: PC Engine is `tg16`; see [research/pocket-cores.md](research/pocket-cores.md).)
 6. **A game updated under a new file name:** its save is named after the old file. Should the save follow the game, which suits a new revision though saves aren't always compatible between versions, or start empty? Decide with save sync (M4).
 7. **Files RomM didn't hash:** Adopt ([9.3](#93-planning)) and recovery after a cut-off run ([13](#13-safety-rules), rule 4) need RomM's MD5 to match the card file's. With hashing off in RomM, or on a platform RomM doesn't hash, should the plugin trust the size, or never adopt and download again? RomM also lists no `archive_members` then, so a zip can't be looked into before downloading ([9.2](#92-choosing-what-to-copy), step 4); for now such a zip is skipped. Decide with M3.
+8. **Rewriting `device.json`:** `last_synced_at` would rewrite `device.json` at the end of every sync. On FAT32 and exFAT, replacing a file by rename isn't atomic, so a card pulled mid-rename could leave only `device.json.part`, which the next run deletes as a leftover before reading the Pocket's ID, giving the Pocket a new one. Write it with a backup, as the manifest is, or recover from the `.part`, before writing `last_synced_at`. M3's fast path, which reads it, should also use RomM's clock ([research](research/romm-api.md), gotcha 2). Decide with M3.
 
 ## 20. References
 

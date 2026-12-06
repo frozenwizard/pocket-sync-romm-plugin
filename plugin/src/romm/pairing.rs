@@ -328,7 +328,7 @@ mod tests {
     #[test]
     fn pairing_starts_with_the_pocket_id_and_the_permissions() {
         let mut pocket_sync = FakePocketSync::default();
-        pocket_sync.respond("POST", INIT, 201, &test_init_response());
+        pocket_sync.respond("POST", INIT, 201, test_init_response());
         let started = start(&mut pocket_sync, &base(), pocket_id());
         assert_eq!(started, Ok(pairing()));
 

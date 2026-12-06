@@ -2,3 +2,10 @@
 romm-sync/
 # Pocket Sync's settings for this Pocket, written when it opens the folder.
 pocket-sync.json
+# Games Sync now copies, and cores copied in to try it: other people's files, never committed.
+Assets/*
+!Assets/.gitkeep
+Cores/*
+!Cores/.gitkeep
+Platforms/*
+!Platforms/.gitkeep

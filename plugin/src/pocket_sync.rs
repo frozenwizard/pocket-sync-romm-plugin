@@ -107,10 +107,16 @@ pub struct FakePocketSync {
 impl FakePocketSync {
     /// Answers `method` requests to `url` with `status` and `body`. Called again for the same
     /// request, it queues an answer for the next one; the last answer queued is given from then on.
-    pub fn respond(&mut self, method: &'static str, url: &str, status: u16, body: &str) {
+    pub fn respond(
+        &mut self,
+        method: &'static str,
+        url: &str,
+        status: u16,
+        body: impl AsRef<[u8]>,
+    ) {
         let response = Response {
             status,
-            body: body.into(),
+            body: body.as_ref().to_vec(),
         };
         self.queue(method, url, Some(response));
     }
