@@ -45,6 +45,45 @@ pub const NOT_ON_CARD: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|']
 /// older file.
 pub const SCHEMA: u32 = 1;
 
+/// A setting in `romm-sync/server.json` that turns part of syncing on or off (Architecture §7.1).
+/// Settings changes them, and people may edit them by hand.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Setting {
+    /// `copy_games_without_core`: games whose platform has no core on the Pocket are copied too.
+    GamesWithoutCore,
+    /// `unzip_unlisted_zips`: zips RomM didn't list the contents of are downloaded and looked
+    /// inside.
+    UnlistedZips,
+    /// `copy_bios_files`: the BIOS files the Pocket's games need are copied from RomM's firmware.
+    BiosFiles,
+}
+
+impl Setting {
+    /// Every setting, in the order Settings shows them.
+    pub const ALL: [Setting; 3] = [
+        Setting::GamesWithoutCore,
+        Setting::UnlistedZips,
+        Setting::BiosFiles,
+    ];
+
+    /// Its field in `romm-sync/server.json`.
+    fn field(self) -> &'static str {
+        match self {
+            Setting::GamesWithoutCore => "copy_games_without_core",
+            Setting::UnlistedZips => "unzip_unlisted_zips",
+            Setting::BiosFiles => "copy_bios_files",
+        }
+    }
+
+    /// Its value when `romm-sync/server.json` doesn't hold `true` or `false` for it.
+    pub fn usual(self) -> bool {
+        match self {
+            Setting::GamesWithoutCore | Setting::UnlistedZips => false,
+            Setting::BiosFiles => true,
+        }
+    }
+}
+
 /// The Pocket's ID: a random UUID, kept in `romm-sync/device.json`. RomM knows the Pocket by it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PocketId(Uuid);
@@ -243,31 +282,21 @@ impl Card {
         Ok(text_field(file.as_ref(), "romm_device_id"))
     }
 
-    /// Whether games for platforms without a core on the Pocket are copied too, from
-    /// `copy_games_without_core` in `romm-sync/server.json`. False unless it's `true`.
-    pub fn copy_games_without_core(&self) -> Result<bool, FileError> {
-        self.server_setting("copy_games_without_core", false)
-    }
-
-    /// Whether zips RomM didn't list the contents of are downloaded and looked inside, from
-    /// `unzip_unlisted_zips` in `romm-sync/server.json`. False unless it's `true`.
-    pub fn unzip_unlisted_zips(&self) -> Result<bool, FileError> {
-        self.server_setting("unzip_unlisted_zips", false)
-    }
-
-    /// Whether the BIOS files the Pocket's games need are copied from RomM's firmware, from
-    /// `copy_bios_files` in `romm-sync/server.json`. True unless it's `false`.
-    pub fn copy_bios_files(&self) -> Result<bool, FileError> {
-        self.server_setting("copy_bios_files", true)
-    }
-
-    /// Setting `name` in `romm-sync/server.json`: `true` or `false`, or `default` when it's missing
-    /// or anything else.
-    fn server_setting(&self, name: &str, default: bool) -> Result<bool, FileError> {
+    /// Whether `setting` in `romm-sync/server.json` is on: `true` or `false`, or its usual value
+    /// when it's missing or anything else. The error says why the file can't be read.
+    pub fn setting(&self, setting: Setting) -> Result<bool, FileError> {
         let file = self.read::<Map<String, Value>>(SERVER_FILE)?;
         Ok(file
-            .and_then(|file| file.get(name)?.as_bool())
-            .unwrap_or(default))
+            .and_then(|file| file.get(setting.field())?.as_bool())
+            .unwrap_or(setting.usual()))
+    }
+
+    /// Sets `setting` in `romm-sync/server.json` to `on`, keeping the rest of the file. One that
+    /// can't be read is left alone, since it may hold the sign-in.
+    pub fn save_setting(&self, setting: Setting, on: bool) -> Result<(), FileError> {
+        self.change_server_file(|file| {
+            file.insert(setting.field().into(), on.into());
+        })
     }
 
     /// Sets `host` in `romm-sync/server.json`, keeping the rest of the file, sign-in included. A
@@ -899,7 +928,7 @@ mod tests {
     fn games_without_a_core_are_copied_only_when_server_json_says_true() {
         let root = test_card();
         let card = Card::new(root.path());
-        assert_eq!(card.copy_games_without_core(), Ok(false));
+        assert_eq!(card.setting(Setting::GamesWithoutCore), Ok(false));
         for (file, copied) in [
             (json!({"copy_games_without_core": true}), true),
             (json!({"copy_games_without_core": false}), false),
@@ -907,7 +936,11 @@ mod tests {
             (json!({"host": "https://romm.example.com"}), false),
         ] {
             test_json::write(&server_file(&root), &file);
-            assert_eq!(card.copy_games_without_core(), Ok(copied), "{file}");
+            assert_eq!(
+                card.setting(Setting::GamesWithoutCore),
+                Ok(copied),
+                "{file}"
+            );
         }
     }
 
@@ -927,11 +960,11 @@ mod tests {
     fn unlisted_zips_are_looked_inside_only_when_server_json_says_true() {
         let root = test_card();
         let card = Card::new(root.path());
-        assert_eq!(card.unzip_unlisted_zips(), Ok(false));
+        assert_eq!(card.setting(Setting::UnlistedZips), Ok(false));
         test_json::write(&server_file(&root), &json!({"unzip_unlisted_zips": true}));
-        assert_eq!(card.unzip_unlisted_zips(), Ok(true));
+        assert_eq!(card.setting(Setting::UnlistedZips), Ok(true));
         test_json::write(&server_file(&root), &json!({"unzip_unlisted_zips": "yes"}));
-        assert_eq!(card.unzip_unlisted_zips(), Ok(false));
+        assert_eq!(card.setting(Setting::UnlistedZips), Ok(false));
     }
 
     #[test]
@@ -1022,10 +1055,12 @@ mod tests {
     }
 
     #[test]
-    fn bios_files_are_copied_unless_server_json_says_false() {
+    fn a_missing_setting_has_its_usual_value_and_bios_files_are_off_only_when_false() {
         let root = test_card();
         let card = Card::new(root.path());
-        assert_eq!(card.copy_bios_files(), Ok(true));
+        for setting in Setting::ALL {
+            assert_eq!(card.setting(setting), Ok(setting.usual()), "{setting:?}");
+        }
         for (value, copied) in [
             (json!(false), false),
             (json!(true), true),
@@ -1034,7 +1069,29 @@ mod tests {
             (json!(null), true),
         ] {
             test_json::write(&server_file(&root), &json!({"copy_bios_files": value}));
-            assert_eq!(card.copy_bios_files(), Ok(copied), "{value}");
+            assert_eq!(card.setting(Setting::BiosFiles), Ok(copied), "{value}");
         }
+    }
+
+    #[test]
+    fn a_saved_setting_keeps_the_rest_of_server_json() {
+        let root = test_card();
+        let card = Card::new(root.path());
+        let by_hand = json!({"host": "https://romm.example.com", "api_key": "rmm_x", "mine": [1]});
+        test_json::write(&server_file(&root), &by_hand);
+        card.save_setting(Setting::BiosFiles, false).unwrap();
+        card.save_setting(Setting::GamesWithoutCore, true).unwrap();
+        assert_eq!(
+            test_json::read(&server_file(&root)),
+            json!({
+                "schema": 1,
+                "host": "https://romm.example.com",
+                "api_key": "rmm_x",
+                "mine": [1],
+                "copy_bios_files": false,
+                "copy_games_without_core": true
+            })
+        );
+        assert_eq!(card.setting(Setting::BiosFiles), Ok(false));
     }
 }

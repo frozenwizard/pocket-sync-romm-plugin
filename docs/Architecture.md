@@ -188,10 +188,17 @@ Whichever copy isn't chosen is kept ([10.5](#105-conflicts-and-keeping-the-other
 
 The menu's **Settings**, once connected, offers:
 - **Change collection:** pick another regular collection. The next sync plans the difference, with the usual confirmation before removals.
-- **Games without a core:** **Skip** them, or **Copy anyway**, saved as `copy_games_without_core` in `server.json` ([9.1](#91-systems)).
-- **Zips RomM didn't list:** **Skip** them, or **Look inside**, saved as `unzip_unlisted_zips` in `server.json` ([9.2](#92-choosing-what-to-copy)).
-- **BIOS files:** **Copy** them, or **Skip** them, saved as `copy_bios_files` in `server.json` ([9.5](#95-bios-files)).
-- **Unpair:** the same as in Options.
+- **Games without a core:** **Skip them**, or **Copy anyway**, saved as `copy_games_without_core` in `server.json` ([9.1](#91-systems)).
+- **Zips RomM didn't list:** **Skip them**, or **Look inside**, saved as `unzip_unlisted_zips` in `server.json` ([9.2](#92-choosing-what-to-copy)).
+- **BIOS files:** **Copy them**, or **Skip them**, saved as `copy_bios_files` in `server.json` ([9.5](#95-bios-files)).
+- **Unpair:** the same as in Options, except where it goes back to when it doesn't unpair. Cancel, a Pocket that's no longer paired, and a device RomM doesn't delete for another reason come back to Settings. A server that can't be used, or a sign-in RomM rejects, goes to the first question (**Connect**, **Options**, **Exit**) instead: the log then says to check the address in Options or to connect again, and Settings reaches neither.
+- **Back** to the menu.
+
+Settings' question says each setting's value ("BIOS files: copied."), and has a button for each. A setting's button asks its own question, saying its value, with a button for each value, the usual one first, and **Back**. The answer is saved in `server.json` at once, keeping the rest of the file, and logged ("BIOS files: now skipped."), then Settings is shown again. Choosing the value a setting already has changes nothing, so a setting the file leaves out keeps following its usual value. A `server.json` that can't be read ends the run, as anywhere else; one that can't be written is logged, and the setting stays as it was. Each setting has its own words in the locale files, and so does the space between the values in Settings' question, since languages word and join them differently.
+
+The log's lines about a setting point to Settings, not to `server.json`: "BIOS files aren't copied, as set in Settings (BIOS files: skipped).", and a game skipped for a zip RomM didn't list says to choose **Zips RomM didn't list**, then **Look inside**.
+
+Built so far: all but **Change collection**, which comes with choosing the Pocket collection ([5.1](#51-first-run-with-a-pocket), step 7). Until then, Sync now reads the collection named "Analogue Pocket".
 
 ## 6. Components
 
@@ -623,7 +630,12 @@ New device ──► Pair as new device ──► [no collection] ──Choice�
            └─► Cancel ──Choice──► Connect / Options / Exit
 Menu ──Sync now──► (M6 Claim) ──► Plan ──► Saves ──Choice per conflict──► Confirm ──Choice──►
        Transfer ──► New-game saves ──► (M6 Report) ──► Finish ──► Menu
-Menu ──Settings──► change collection / Unpair
+Menu ──Settings──► Change collection (later)
+                └─► a setting ──Choice──► [its value changed] save ──► Settings
+                └─► Unpair ──Choice──► Heartbeat ──► Delete the device in RomM ──► Delete server.json ──Text──► Connect
+                               └─► [Cancel, not paired, device not deleted] ──► Settings
+                               └─► [server can't be used, sign-in rejected] ──Choice──► Connect / Options / Exit
+                └─► Back ──► Menu
 Menu ──Exit──► Exit
 ```
 
