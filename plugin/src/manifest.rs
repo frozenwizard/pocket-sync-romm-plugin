@@ -24,6 +24,10 @@ pub struct Manifest {
     /// The games the plugin put on the Pocket, by RomM game ID. Every lookup is by ID.
     #[serde(default)]
     games: BTreeMap<u64, GameRecord>,
+    /// The BIOS files the plugin put on the Pocket, by their path on the card, since two cores can
+    /// share one.
+    #[serde(default)]
+    bios_files: BTreeMap<String, BiosRecord>,
 }
 
 /// A game the plugin put on the Pocket.
@@ -57,6 +61,20 @@ pub struct FileRecord {
     pub source: Source,
 }
 
+/// A BIOS file the plugin put on the Pocket, and RomM's firmware file it was copied from as it is.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct BiosRecord {
+    /// Its size as written to the card.
+    pub size: u64,
+    /// Its MD5 as written to the card.
+    pub md5: String,
+    pub romm_firmware_id: u64,
+    /// RomM's name for its firmware file, which is often not the core's name for it.
+    pub romm_file_name: String,
+    /// `None` when RomM has no hash for its firmware file.
+    pub romm_file_md5: Option<String>,
+}
+
 /// How a file on the Pocket was made from RomM's.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -86,6 +104,7 @@ impl Manifest {
             revision: 0,
             romm_device_id: romm_device_id.into(),
             games: BTreeMap::new(),
+            bios_files: BTreeMap::new(),
         }
     }
 
@@ -99,12 +118,22 @@ impl Manifest {
         self.games.insert(game_id, record);
     }
 
+    /// The record of the BIOS file at `path` on the card, when the plugin put it there.
+    pub fn bios_file(&self, path: &str) -> Option<&BiosRecord> {
+        self.bios_files.get(path)
+    }
+
+    /// Records the BIOS file at `path` on the card as `record`, replacing any record of it.
+    pub fn record_bios_file(&mut self, path: &str, record: BiosRecord) {
+        self.bios_files.insert(path.into(), record);
+    }
+
     /// Matches the manifest to RomM device `romm_device_id`, the one the Pocket syncs with now. A
-    /// manifest without games has nothing to mix up, so it moves to that device.
+    /// manifest without games or BIOS files has nothing to mix up, so it moves to that device.
     pub fn match_device(&mut self, romm_device_id: &str) -> DeviceMatch {
         if self.romm_device_id == romm_device_id {
             DeviceMatch::Same
-        } else if self.games.is_empty() {
+        } else if self.games.is_empty() && self.bios_files.is_empty() {
             self.romm_device_id = romm_device_id.into();
             DeviceMatch::Moved
         } else {
@@ -132,7 +161,8 @@ mod tests {
     use crate::card::test_json;
     use extism_pdk::json::json;
 
-    /// Device `c1a2`'s manifest, with Metroid Fusion unzipped from RomM's zip.
+    /// Device `c1a2`'s manifest, with Metroid Fusion unzipped from RomM's zip, and the Neo Geo
+    /// Pocket's BIOS file.
     fn metroid_fusion() -> Manifest {
         let mut manifest = Manifest::new("c1a2");
         let file = FileRecord {
@@ -152,6 +182,14 @@ mod tests {
             added_at: "2026-11-18T09:05:00Z".into(),
         };
         manifest.games.insert(1234, game);
+        let bios = BiosRecord {
+            size: 65536,
+            md5: "d87d876c4391935c9d48ef352a3ff02d".into(),
+            romm_firmware_id: 231,
+            romm_file_name: "ngp_bios.ngp".into(),
+            romm_file_md5: Some("d87d876c4391935c9d48ef352a3ff02d".into()),
+        };
+        manifest.record_bios_file("Assets/jtngp/common/ngp.rom", bios);
         manifest
     }
 
@@ -182,6 +220,15 @@ mod tests {
                             "source": "zip-member"
                         }],
                         "added_at": "2026-11-18T09:05:00Z"
+                    }
+                },
+                "bios_files": {
+                    "Assets/jtngp/common/ngp.rom": {
+                        "size": 65536,
+                        "md5": "d87d876c4391935c9d48ef352a3ff02d",
+                        "romm_firmware_id": 231,
+                        "romm_file_name": "ngp_bios.ngp",
+                        "romm_file_md5": "d87d876c4391935c9d48ef352a3ff02d"
                     }
                 }
             })
@@ -225,5 +272,13 @@ mod tests {
         let mut manifest = metroid_fusion();
         assert_eq!(manifest.match_device("b7e9"), DeviceMatch::Other);
         assert_eq!(manifest, metroid_fusion());
+    }
+
+    #[test]
+    fn another_devices_bios_files_are_left_as_they_are_too() {
+        let mut manifest = metroid_fusion();
+        manifest.games.clear();
+        assert_eq!(manifest.match_device("b7e9"), DeviceMatch::Other);
+        assert_eq!(manifest.romm_device_id, "c1a2");
     }
 }

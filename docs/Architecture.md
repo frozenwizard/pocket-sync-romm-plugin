@@ -1,6 +1,6 @@
 # Architecture: RomM Sync, a Pocket Sync plugin
 
-**Status:** draft, revised 2026-11-18 after a design review, and on 2026-11-23 to keep the server address and sign-in on the card, in `romm-sync/server.json`. Terms follow [GLOSSARY.md](../GLOSSARY.md). Decisions with lasting trade-offs are in [docs/adr/](adr/). [Open questions](#19-open-questions) lists what is still undecided.
+**Status:** draft, revised 2026-11-18 after a design review, on 2026-11-23 to keep the server address and sign-in on the card, in `romm-sync/server.json`, and on 2026-12-06 to copy BIOS files in M2. Terms follow [GLOSSARY.md](../GLOSSARY.md). Decisions with lasting trade-offs are in [docs/adr/](adr/). [Open questions](#19-open-questions) lists what is still undecided.
 
 ## 1. Purpose
 
@@ -21,13 +21,13 @@ No tool does this today. Pocket Sync manages cores, firmware and save backups, b
 4. Never lose data: no half-written games, no deleted files the plugin didn't write, and the copy not chosen in a save conflict is always kept.
 5. Keep slow SD card work to a minimum: download, unpack and check on the computer's disk, then copy finished files to the card.
 6. Every single-file cartridge system whose RomM-to-Pocket mapping is confirmed.
+7. The BIOS files the Pocket's games need, from RomM's firmware.
 
 ### Later milestones
 
 - **Install on device** (M6): designed in [section 11](#11-install-on-device), built after the first release.
 - **Shared saves:** carry a game on between the Pocket and Rommarch, RomP or RomM's web player, switched on one system at a time after testing on a real Pocket ([ADR 0001](adr/0001-pocket-saves-stay-separate.md), [10.7](#107-shared-saves-later)).
 - **Restore deleted saves:** a Settings option that brings back RomM's copy of saves deleted on the Pocket, one button per game plus **All**.
-- **BIOS files** from RomM's firmware.
 - **Translations** into other languages (v1 is English only). Support for them is built in M0.
 - **Save states** (the Pocket's Memories).
 - **pupdate** as a second plugin host.
@@ -51,8 +51,9 @@ The parts of the card this plugin reads or writes:
 | Path | What it holds | Plugin use |
 |---|---|---|
 | `Cores/<author>.<core>/core.json` | The core's metadata, including `metadata.platform_ids` | Which platforms this Pocket's cores play |
-| `Cores/<author>.<core>/data.json` | The core's data slots, including the file extensions it accepts | Which file to copy, and with what extension |
-| `Assets/<platform>/common/` | Games and BIOS files shared by every core of that system | Where games go |
+| `Cores/<author>.<core>/data.json` | The core's data slots, including the file extensions it accepts and the BIOS files it needs | Which file to copy, with what extension, and which BIOS files |
+| `Assets/<platform>/common/` | Games and BIOS files shared by every core of that system | Where games and most BIOS files go |
+| `Assets/<platform>/<author>.<core>/` | Files one core uses alone, such as janisc.NGPC's BIOS files | Where such a core's BIOS files go |
 | `Saves/<platform>/common/<rom stem>.sav` | In-game saves, named after the game file, shared by every core of that system | Save sync |
 | `Saves/<platform>/common/<rom stem>.rtc` | A separate clock file some cores write (mincer_ray.GBA) | Not touched in v1 |
 | `Memories/` | Save states | Not touched |
@@ -149,10 +150,10 @@ The same Pocket on a second computer needs no setup: the card carries the addres
 
 1. **Preflight:** check the card looks like a Pocket card (`Cores/`, `Assets/`, `Platforms/`); load the card's files, including the address and sign-in in `server.json`; check the server; delete leftover `.part` files in the plugin's folders; empty `host/tmp/`.
 2. **(M6) Claim install requests** and add the playable games to the Pocket collection ([section 11](#11-install-on-device)).
-3. **Plan games:** fetch the Pocket collection's games with their files and compare them with the manifest, the card and the installed cores. This gives add, update, rename, adopt, remove, re-add and skip lists ([9.3](#93-planning)).
+3. **Plan games:** fetch the Pocket collection's games with their files and compare them with the manifest, the card and the installed cores. This gives add, update, rename, adopt, remove, re-add and skip lists ([9.3](#93-planning)), and the BIOS files the games need ([9.5](#95-bios-files)).
 4. **Saves:** sync the saves of games in the manifest, including games about to be removed. Ask about each save conflict ([5.4](#54-save-conflicts)). A game to be removed whose conflict is skipped stays on the card for now.
-5. **Confirm:** "Add 12 games (180 MB), update 1, remove 3. **Sync / Show details / Cancel**". **Show details** writes the lists to the log and asks again. Adopting existing files and renames are listed too. Not built yet: until removals come (M3), Sync now copies new games without asking, logging how many and how big first.
-6. **Transfer:** removals first (frees space), then renames, updates and additions, staged in `host/tmp/` ([9.4](#94-transfer-pipeline)). Until downloads come in pieces, each game is held and checked in memory instead.
+5. **Confirm:** "Add 12 games and 2 BIOS files (180 MB), update 1, remove 3. **Sync / Show details / Cancel**". **Show details** writes the lists to the log and asks again. Adopting existing files and renames are listed too. Not built yet: until removals come (M3), Sync now copies new games and BIOS files without asking, logging how many and how big first.
+6. **Transfer:** removals first (frees space), then renames, then BIOS files ([9.5](#95-bios-files)), then updates and additions, staged in `host/tmp/` ([9.4](#94-transfer-pipeline)). BIOS files come before any game download, and are copied even when there are no games to copy. Until downloads come in pieces, each game is held and checked in memory instead.
 7. **Saves for new games:** run the save decisions ([10.3](#103-decisions)) for games added in this run, asking about any conflict as in step 4. A game re-added because its file went missing keeps its save record and was handled in step 4.
 8. **(M6) Report install requests:** `done`, `already_installed` or `failed` with a reason.
 9. **Finish:** write the manifest, set `last_synced_at` in `device.json`, empty `host/tmp/`, log a summary, and return to the menu. `last_synced_at` isn't written yet ([19](#19-open-questions), question 8).
@@ -179,7 +180,7 @@ Whichever copy isn't chosen is kept ([10.5](#105-conflicts-and-keeping-the-other
 
 **Options**, on the first screen, works before connecting, so a run that ended on a bad address can still reach it:
 - **Change server address:** asks for the new address, saves it in `server.json` (keeping the rest of the file, the sign-in included) and connects. A server that moved accepts the sign-in, so there's no pairing again. A different server rejects it, so Connect pairs, and the device ID pairing returns differs from the saved one, which is asked about before anything is saved ([13](#13-safety-rules), rule 8). Editing `server.json` by hand works too; the plugin reads it again each time it's needed.
-- **Unpair:** asks first, then checks the server (heartbeat), deletes the Pocket's device in RomM, and deletes `server.json`, so the next step asks for an address and pairs. From M2 the question also says how many games it removes ([13](#13-safety-rules), rule 5), and Unpair removes the games RomM Sync put on the Pocket and deletes `manifest.json` and its backup, whose device ID would otherwise trip rule 8 after pairing again. The Pocket keeps `device.json` (its ID) and its saves.
+- **Unpair:** asks first, then checks the server (heartbeat), deletes the Pocket's device in RomM, and deletes `server.json`, so the next step asks for an address and pairs. From M2 the question also says how many games and BIOS files it removes ([13](#13-safety-rules), rule 5), and Unpair removes the games and BIOS files RomM Sync put on the Pocket and deletes `manifest.json` and its backup, whose device ID would otherwise trip rule 8 after pairing again. The Pocket keeps `device.json` (its ID) and its saves.
   - When RomM doesn't delete the device (it doesn't accept the sign-in, pairing didn't grant `devices.write`, or the device isn't the sign-in's), the plugin says why and how to clean up by hand (in RomM, and by deleting `server.json`), changes nothing on the Pocket, and goes back to Options.
   - When RomM deleted the device but `server.json` can't be deleted, the run stops and says to delete it by hand.
   - A Pocket with no address or no sign-in isn't paired, so there's nothing to unpair.
@@ -189,6 +190,7 @@ The menu's **Settings**, once connected, offers:
 - **Change collection:** pick another regular collection. The next sync plans the difference, with the usual confirmation before removals.
 - **Games without a core:** **Skip** them, or **Copy anyway**, saved as `copy_games_without_core` in `server.json` ([9.1](#91-systems)).
 - **Zips RomM didn't list:** **Skip** them, or **Look inside**, saved as `unzip_unlisted_zips` in `server.json` ([9.2](#92-choosing-what-to-copy)).
+- **BIOS files:** **Copy** them, or **Skip** them, saved as `copy_bios_files` in `server.json` ([9.5](#95-bios-files)).
 - **Unpair:** the same as in Options.
 
 ## 6. Components
@@ -203,13 +205,14 @@ The plugin is one Rust crate with modules split along these lines. Logic that do
 | `pocket_sync` | What the plugin uses of Pocket Sync (the log, HTTP, `open_url`, waiting) behind a trait, so tests use a fake in place of Extism |
 | `romm::client` | HTTP over Extism: base URL, bearer token, JSON, error mapping (401, 403, 404, 409, 429), multipart bodies, `Range` downloads |
 | `romm::pairing` | Device pairing's calls: start it, and poll it once for the token and device ID; the permissions asked for. `flow` opens the approval page, waits between polls and writes the log, since that's text the user sees |
-| `romm::api` | Typed calls: heartbeat, devices, collections, games, files, saves, installs |
-| `card` | Checking the card, reading `core.json` and `data.json`, card paths, the plugin's card files (`device.json`, `server.json`) |
+| `romm::api` | Typed calls: heartbeat, devices, collections, games, files, firmware, systems, saves, installs |
+| `card` | Checking the card, reading `core.json` and `data.json` (game slots and BIOS files), card paths, the plugin's card files (`device.json`, `server.json`) |
 | `platforms` | RomM system ↔ Pocket platform ID mapping, checked against installed cores |
 | `manifest` | Loading, saving (safely, with `.bak`) and querying the record of what the plugin put on the card |
 | `choose` | Picking each game's file and its path on the Pocket ([9.2](#92-choosing-what-to-copy)) |
 | `plan` | Comparing the collection, manifest, card and cores into add / update / rename / adopt / remove / re-add / skip |
-| `transfer` | Staging downloads in `host/tmp/` (for now, holding them in memory), unzipping, verifying hashes, copying to the card, `.part` then rename |
+| `bios` | The BIOS files the Pocket's games need, whether each is on the Pocket, and which of RomM's firmware files each is, from the table of known BIOS files ([9.5](#95-bios-files)) |
+| `transfer` | Staging downloads in `host/tmp/` (for now, holding them in memory), unzipping, verifying hashes, copying games and BIOS files to the card, `.part` then rename |
 | `clock` | The time now, as RFC 3339, for the plugin's files |
 | `saves` | Decisions, upload, download, conflicts, backups |
 | `installs` | (M6) Claiming, adding to the collection, reporting outcomes |
@@ -248,7 +251,8 @@ Every file has a `schema` number, so a later plugin can tell an older file. `dev
   "romm_device_id": "c1a2…",
   "collection": { "id": 12, "name": "Analogue Pocket" },
   "copy_games_without_core": false,
-  "unzip_unlisted_zips": false
+  "unzip_unlisted_zips": false,
+  "copy_bios_files": true
 }
 ```
 
@@ -259,6 +263,7 @@ Every file has a `schema` number, so a later plugin can tell an older file. `dev
 - `collection` is the Pocket collection.
 - `copy_games_without_core`, when `true`, copies games whose platform has no core installed too ([9.1](#91-systems)). Missing or anything else means `false`.
 - `unzip_unlisted_zips`, when `true`, downloads zips RomM didn't list the contents of and looks inside them ([9.2](#92-choosing-what-to-copy), step 4). Missing or anything else means `false`, and those games are skipped.
+- `copy_bios_files` copies the BIOS files the Pocket's games need from RomM's firmware ([9.5](#95-bios-files)) unless it's `false`. Missing or anything else means `true`. When it's `false`, BIOS files already copied stay on the card.
 - Unpair deletes the whole file ([5.5](#55-options-and-settings)); `device.json` stays.
 - Changing the address (in Options, or by hand) keeps every other field, including fields the plugin doesn't know. The plugin reads the file again each time it needs it, so edits made while it waits are used.
 - A `server.json` with no address in `host` (missing, empty or not text) asks for the address, and entering one keeps the file's other fields. One that can't be read stops the run, wherever it's read, and is left alone, since it may hold the sign-in.
@@ -295,6 +300,15 @@ Every file has a `schema` number, so a later plugin can tell an older file. `dev
       },
       "added_at": "2026-11-18T09:05:00Z"
     }
+  },
+  "bios_files": {
+    "Assets/jtngp/common/ngp.rom": {
+      "size": 65536,
+      "md5": "…",
+      "romm_firmware_id": 231,
+      "romm_file_name": "[BIOS] SNK Neo Geo Pocket (Japan, Europe) (En,Ja).bin",
+      "romm_file_md5": "…"
+    }
   }
 }
 ```
@@ -302,10 +316,11 @@ Every file has a `schema` number, so a later plugin can tell an older file. `dev
 - Keyed by RomM game ID; every lookup is by ID, never by name. `name` and `platform` (the Pocket platform) are kept for logs, renames and recovery.
 - `size` and `md5` are the file as written to the card; `romm_file_size` and `romm_file_md5` are RomM's file, which differ when the game was unzipped. `romm_file_md5` is `null` when RomM has no hash for the file. `romm_file_name` spots a rename in RomM ([9.3](#93-planning)). `source` is `file` when RomM's file was copied as it is, and `zip-member` when the card file was unpacked from RomM's zip.
 - `save` is missing until the game has a synced save. If the save file is deleted on the Pocket, the record stays, so the plugin knows it was deleted rather than never made ([10.3](#103-decisions)). When the game is removed, the whole entry goes, save record included.
+- `bios_files` holds the BIOS files the plugin put on the card, keyed by their path, since two cores can share one. `size` and `md5` are the file as written; `romm_firmware_id`, `romm_file_name` and `romm_file_md5` are RomM's firmware file it came from, which is copied as it is. `romm_file_md5` is `null` when RomM has no hash for it.
 - `revision` goes up on every write, so a computer can tell whether a cached copy is current.
 - Written to `manifest.json.tmp`, then the old file is renamed to `manifest.json.bak` and the new one renamed into place. An old file that can't be read isn't kept, so the backup stays the last good copy. On load, a missing or broken `manifest.json` falls back to `.bak`. When neither can be read, Sync now stops and leaves both alone.
 - A Pocket without one gets one at its first Sync now, with `server.json`'s `romm_device_id`, so the card says which device its games are recorded with.
-- Written every few games, right after every save upload, download or deletion, and at the end of a run. Writing after each save change means a cut-off run never mistakes the plugin's own upload for a change in RomM. Until adopting comes (M3), it's also written after every game copied: a game copied but not recorded would be skipped by every later sync.
+- Written every few games, right after every save upload, download or deletion, and at the end of a run. Writing after each save change means a cut-off run never mistakes the plugin's own upload for a change in RomM. Until adopting comes (M3), it's also written after every game and BIOS file copied: a file copied but not recorded would be skipped by every later sync.
 
 ### 7.2 On the computer (`host/`)
 
@@ -350,7 +365,9 @@ Permissions requested when pairing, covering every planned milestone so nobody h
 | (M6) Add claimed games to the collection | `POST /api/collections/{id}/roms` `{rom_ids}` | `collections.write` |
 | (M6) Claim install requests | `POST /api/devices/{device_id}/installs/claim` (only the device's own token) | `devices.write`, `roms.read` |
 | (M6) Report an install request | `PUT /api/devices/{device_id}/installs/{request_id}` `{status, reason}` (only the device's own token) | `devices.write` |
-| (Later) BIOS files | `GET /api/firmware?platform_id=…`, `GET /api/firmware/{id}/content/{file_name}` | `firmware.read` |
+| Firmware files, for BIOS files | `GET /api/firmware` (every system, no `platform_id`) | `firmware.read` |
+| RomM's system for each firmware file, to match BIOS files by name | `GET /api/platforms` | `platforms.read` |
+| Download a BIOS file | `GET /api/firmware/{id}/content/{file_name}` | `firmware.read` |
 
 ### 8.1 Pairing
 
@@ -464,6 +481,25 @@ Rules:
 - Removals run before additions to free space.
 
 Plugins run on one thread, so downloading and copying take turns rather than overlapping.
+
+### 9.5 BIOS files
+
+Some cores won't play a game without a BIOS file, such as jotego's Neo Geo Pocket cores, which need `ngp.rom`. Sync now copies the ones the Pocket's games need from RomM's firmware, unless `copy_bios_files` in `server.json` is `false` ([7.1](#71-on-the-card)). The cores' BIOS files, and the sources of the table below, are in [research/pocket-cores.md](research/pocket-cores.md#bios-files).
+
+1. **Which games:** those on the Pocket after this sync: the games copied in this run and those already there. A game already there counts for the platform its file is in, as the manifest records it, not the one it would go to now, which changes when a core that comes first for its system is installed. Games skipped for any reason don't count, and with no games, no BIOS files are copied.
+2. **Which BIOS files:** each slot, in the `data.json` of the cores installed, that has a fixed `filename`, isn't `nonvolatile` or an instance JSON, and whose own platform (`platform_ids[bits 24–25]` of `parameters`) is one of those games' platforms. Optional slots count. A slot for another platform is left out, as jotego's `crtcfg.bin` is (a CRT setting, for its second platform `jtpatreon`). So is a `filename` that isn't a plain file name: one with a `/` or `\`, `.` or `..`, or a character the card can't hold.
+3. **Where:** `Assets/<platform>/<author>.<core>/<filename>` when bit 1 of `parameters` says the file is the core's alone, as janisc.NGPC's `boot0.rom` is; otherwise `Assets/<platform>/common/<filename>`. Two cores naming the same path share one file.
+4. **Already on the Pocket:** a BIOS file in the manifest whose file is on the card is left alone, and so is anything else at its path, which the plugin never replaces ([13](#13-safety-rules), rule 1): to have RomM's copy instead, delete it. One log line counts both. A BIOS file in the manifest whose file is gone is copied again.
+5. **Which of RomM's files:** when a BIOS file is missing, RomM's firmware is read once (`GET /api/firmware`, every system). RomM computes the MD5 and SHA-1 of every firmware file. Its names are the uploader's and often differ from the cores' (`gb_bios.bin` for `dmg_bios.bin`), and a file can be under another system. A file RomM's last scan couldn't find (`missing_from_fs`) is left out, since it can't be downloaded.
+   - **A BIOS file the plugin knows** (`KNOWN` in `plugin/src/bios.rs`: platform, file name and the SHA-1s of the dumps it takes) takes the RomM file with one of those SHA-1s, whatever its name or system; of several, they're the same dump, so the lowest ID. A RomM file with its name but another SHA-1 isn't used: the log names it and says the core isn't known to take it.
+   - **A BIOS file the plugin doesn't know** takes the RomM file with the same name, ignoring case, on a RomM system that maps to its platform ([9.1](#91-systems)), read with `GET /api/platforms`. One such file is taken, with or without an MD5. Several with different MD5s skip it with a reason rather than guessing; several identical ones give the lowest ID. When RomM's systems can't be read, the log lists these BIOS files as not copied, and the ones the plugin knows are still copied.
+   - **None:** one log line lists every BIOS file RomM has no copy of.
+6. **Copy:** every missing BIOS file is matched to RomM's first, so the log says what RomM lacks, and how many will be copied and how big, before anything is downloaded. Then each is copied as a game is ([9.4](#94-transfer-pipeline)): downloaded whole, checked against RomM's size and MD5, written as `<filename>.romm-sync.part` and renamed into place, then recorded in the manifest's `bios_files` ([7.1](#71-on-the-card)). One over 32 MiB is skipped with a reason. One that fails is logged and the next is copied; a rejected sign-in or a card problem stops the run, before any game is copied. Either way, the log ends the step with how many were copied.
+7. **When:** before the first game download ([5.2](#52-sync-now), step 6), even when there are no games to copy. (M3) The confirmation counts them with the games, and **Show details** lists them.
+8. **Never removed by a sync:** not when RomM no longer has the file, the core is uninstalled or `copy_bios_files` turns `false`, since a core may still need it. Only Unpair removes the BIOS files the plugin put on the Pocket, and its question counts them ([5.5](#55-options-and-settings)). Pair as new device clears their records ([13](#13-safety-rules), rule 8). (M3) Adopting and updates apply to them as to games: an identical file already at the path is recorded, and one whose RomM file changed is replaced.
+9. **Permissions:** `firmware.read`, and `platforms.read` for the name match. When RomM refuses the firmware list, the log says copying BIOS files is off, and the games sync as usual.
+
+Built so far (M2): all of the above except what's marked M3, and Unpair removing BIOS files, which comes with Unpair removing games.
 
 ## 10. Save sync
 
@@ -599,14 +635,14 @@ Menu ──Exit──► Exit
 2. **No half-written files on the card.** Every card write goes to `.part` and is renamed when complete. Leftover `.part` files in the plugin's folders are deleted at the start of a run. Leftover `<name>.romm-sync.part` game files in `Assets/` are cleaned up from M3, with removals; until then the next copy of the same game replaces its own.
 3. **The manifest is replaced safely** (`.tmp`, `.bak`, rename) and written every few games and after every save change, so a cut-off run loses at most a few game entries and no save records. Until adopting comes (M3), it's written after every game copied.
 4. **A cut-off run recovers.** A card file with the right name that's missing from the manifest, and whose size and hash match RomM's, is adopted rather than downloaded again. (M6) Claimed requests come back on the next claim.
-5. **Ask before deleting games,** and say how many and which.
+5. **Ask before deleting games,** and say how many and which. BIOS files are only ever deleted by Unpair, which counts them in its question.
 6. **Saves are never lost.** The copy not chosen in a conflict is kept ([10.5](#105-conflicts-and-keeping-the-other-copy)), every card save the plugin replaces or deletes is backed up in `host/backups/`, and saves of removed games stay on the card.
 7. **Card full:** stop the transfer, delete the current `.part`, write the manifest, and say how much was left. (M6) Waiting install requests stay unreported.
 8. **New device:** a RomM device ID from pairing that differs from the one in `server.json` means the Pocket's device was deleted in RomM, or the address points at a different RomM server; the plugin can't tell which. It saves nothing until the user chooses:
-   - **Pair as new device** saves the new sign-in and starts fresh with it. (M2) `collection` is cleared and the manifest's game records are cleared (the files become unmanaged and are never deleted), so matching files are adopted again on the next plan.
+   - **Pair as new device** saves the new sign-in and starts fresh with it. (M2) `collection` is cleared and the manifest's game and BIOS file records are cleared (the files become unmanaged and are never deleted), so matching files are adopted again on the next plan.
    - **Unpair** asks first, then unpairs as Options does ([5.5](#55-options-and-settings)) with the new sign-in, so it deletes the new device in RomM. Cancel on that question comes back to this one.
    - **Cancel** saves nothing and offers Connect again. The new device stays in RomM, and the next Connect asks again.
-   - (M2) A manifest whose `romm_device_id` differs from `server.json`'s (a run cut off before the manifest was cleared, or a hand edit) gets the same question, with the sign-in in `server.json`. Nothing syncs until the user chooses. A manifest with no games has nothing to mix up, so it takes `server.json`'s device ID instead.
+   - (M2) A manifest whose `romm_device_id` differs from `server.json`'s (a run cut off before the manifest was cleared, or a hand edit) gets the same question, with the sign-in in `server.json`. Nothing syncs until the user chooses. A manifest with no games and no BIOS files has nothing to mix up, so it takes `server.json`'s device ID instead.
 9. **Tokens never appear in logs.** An error about one of the plugin's files says where the problem is (line, column and field) and never quotes the file.
 
 ## 14. Performance
@@ -687,12 +723,12 @@ Each milestone is small, tested commits, with its tests passing before the next 
 |---|---|---|
 | M0 | Skeleton | The plugin builds for `wasm32-wasip1`, runs in `demo_host`, shows a menu, logs, and keeps state between calls. Its text comes from bundled locale files with English as the fallback (the language is fixed at `en-US` for now), and answers are matched to the choice they stand for, not to English text |
 | M1 | Server and pairing | Pocket ID, server address in `server.json` with Connect and Options, heartbeat check, pairing with polling, token in `server.json`, permission check, Unpair, new-device check |
-| M2 | Games: add | Choose or create the Pocket collection; plan and copy the games of every mapped system ([9.1](#91-systems)); manifest; checking each game in memory (staging in `host/tmp/` comes with pieces, M3); `.part` then rename |
-| M3 | Games: update, rename, remove, adopt | Hash-based updates, renames, confirmed removals, adopting existing files, recovery after a cut-off run, `Range` downloads |
+| M2 | Games: add | Choose or create the Pocket collection; plan and copy the games of every mapped system ([9.1](#91-systems)); copy the BIOS files they need from RomM's firmware ([9.5](#95-bios-files)); manifest; checking each game in memory (staging in `host/tmp/` comes with pieces, M3); `.part` then rename |
+| M3 | Games: update, rename, remove, adopt | Hash-based updates, renames, confirmed removals, adopting existing files, recovery after a cut-off run, `Range` downloads, for BIOS files too where it applies |
 | M4 | Saves | Pocket slot, decisions, conflicts, backups, final sync for removed games |
-| M5 | First release | Each mapped system checked on a real Pocket, README, `plugin.json`, release, a real-Pocket test on all three operating systems |
+| M5 | First release | Each mapped system checked on a real Pocket, its cores' BIOS files in the table of known ones ([9.5](#95-bios-files)), README, `plugin.json`, release, a real-Pocket test on all three operating systems |
 | M6 | Install on device | Accept installs, claim, add to the collection, report outcomes |
-| Later | Shared saves (per system), Restore deleted saves (Settings), BIOS from RomM's firmware, translations into other languages, save states, pupdate | |
+| Later | Shared saves (per system), Restore deleted saves (Settings), translations into other languages, save states, pupdate | |
 
 ## 19. Open questions
 

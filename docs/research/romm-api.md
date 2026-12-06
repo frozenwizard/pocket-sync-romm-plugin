@@ -1,13 +1,13 @@
 # RomM API
 
-**Status:** research notes, 2026-11-19; physical, missing and renamed games and empty hashes added 2026-11-28. Read from RomM's source (`rommapp/romm` at `c9d06c8`, 2026-11-19) and RomP's client (`RompEmu/RomP` at `1f16682`, 2026-11-15). Nothing here was called against a live server. Covers every endpoint RomP calls and every endpoint [Architecture.md §8](../Architecture.md#8-romm-api-used) plans for the plugin. RomM has 292 routes in all; the rest are in the OpenAPI spec.
+**Status:** research notes, 2026-11-19; physical, missing and renamed games and empty hashes added 2026-11-28; firmware added 2026-12-06. Read from RomM's source (`rommapp/romm` at `c9d06c8`, 2026-11-19) and RomP's client (`RompEmu/RomP` at `1f16682`, 2026-11-15). Nothing here was called against a live server. Covers every endpoint RomP calls and every endpoint [Architecture.md §8](../Architecture.md#8-romm-api-used) plans for the plugin. RomM has 292 routes in all; the rest are in the OpenAPI spec.
 
 ## Summary
 
 - **OpenAPI:** yes. Every RomM server serves its spec at `/openapi.json`, with Swagger UI at `/api/docs` and ReDoc at `/api/redoc`. RomP doesn't use it; its client is written by hand.
 - **Auth:** a bearer client token (`rmm_…`) from device pairing. Each endpoint needs one or more permissions (scopes).
 - **Shapes:** JSON in and out, except uploads (multipart, with the metadata in the query string, not the form) and file content (raw bytes).
-- **RomP** calls 46 routes plus one Socket.IO channel. The plugin needs 20 of those routes: 14 in v1, 4 more for M6 and 2 later.
+- **RomP** calls 46 routes plus one Socket.IO channel. The plugin needs 20 of those routes: 16 in v1 and 4 more for M6.
 - **What clients get wrong:** `/api/roms` returns heavy extras unless told not to; `updated_after` is strict and its `+00:00` must be escaped; collections take multipart forms and `PUT` replaces the whole membership; save calls with a `device_id` need `devices.*` as well as `assets.*`; a hash RomM didn't compute is `""`; physical and missing games come back in game lists. Details in [Gotchas](#gotchas).
 
 ## OpenAPI
@@ -70,8 +70,8 @@ RomM is a FastAPI app (`backend/main.py:118-124`) that keeps FastAPI's default s
 | `GET /api/roms/{id}/similar` | `roms.read` | ✓ | |
 | `GET /api/recommendations` | `roms.read` | ✓ | |
 | `PUT /api/roms/{id}/props` | `roms.user.write` | ✓ | |
-| `GET /api/firmware` | `firmware.read` | ✓ | later |
-| `GET /api/firmware/{id}/content/{file_name}` | `firmware.read` | ✓ | later |
+| `GET /api/firmware` | `firmware.read` | ✓ | ✓ |
+| `GET /api/firmware/{id}/content/{file_name}` | `firmware.read` | ✓ | ✓ |
 
 ### Collections
 
@@ -335,7 +335,14 @@ RomP downloads one file at a time with its own `file_ids`, resuming with `Range`
 
 ### Firmware
 
-`GET /api/firmware?platform_id=…` → array of `FirmwareSchema`: `id`, `platform_id`, `file_name`, `file_size_bytes`, `crc_hash`, `md5_hash`, `sha1_hash`, `is_verified`. The content is at `GET /api/firmware/{id}/content/{file_name}`.
+`GET /api/firmware` (optional `platform_id`) → array of `FirmwareSchema`: `id`, `platform_id`, `file_name`, `file_name_no_tags`, `file_name_no_ext`, `file_extension`, `file_path`, `full_path`, `file_size_bytes`, `crc_hash`, `md5_hash`, `sha1_hash`, `is_verified`, `missing_from_fs`, `created_at`, `updated_at` (`endpoints/firmware.py`, `get_platform_firmware`; `endpoints/responses/firmware.py`). Checked against RomM `master` on 2026-12-06.
+
+- **Without `platform_id`** it returns every firmware file the user can see, on every system, unpaged. It gives the system only as `platform_id`, so its slug comes from `GET /api/platforms`.
+- **Names are the uploader's.** Firmware lives in `bios/<system>/` in the library (`filesystem.structure.firmware`), under the name it was uploaded or scanned with. A file can sit under the wrong system: one server seen had the ColecoVision BIOS as `BIOS.col` under `gamegear`.
+- **Hashes are always there.** A scan computes MD5, SHA-1 and CRC for every firmware file, whatever `filesystem.skip_hash_calculation` says (`handler/filesystem/firmware_handler.py`, `calculate_file_hashes`).
+- **`is_verified`** is true when the file matches `backend/models/fixtures/known_bios_files.json`, keyed `<system>:<file name>`: by that key with size and a hash, or else by size and MD5 or SHA-1 under any name (`models/firmware.py`, `verify_file_hashes`). Only uploads set it, not scans. The list has no Neo Geo Pocket entry.
+
+`GET /api/firmware/{id}/content/{file_name}` → the file's bytes. The `{file_name}` segment isn't checked against the file; the download is named after RomM's. A file missing on disk is a `404`. It needs `firmware.read`, or nothing when the server sets `DISABLE_DOWNLOAD_ENDPOINT_AUTH`. There's no endpoint that downloads several firmware files at once.
 
 ### Collections
 

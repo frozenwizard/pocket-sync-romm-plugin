@@ -1,10 +1,11 @@
 # Pocket cores and platforms
 
-Status: research notes, 2026-12-02. What a Pocket's cores say about the games they play, and how RomM's systems map to the Pocket's platforms.
+Status: research notes, 2026-12-02; BIOS files added 2026-12-06. What a Pocket's cores say about the games they play and the BIOS files they need, and how RomM's systems map to the Pocket's platforms.
 
 ## Summary
 
 - Each core lives in `Cores/<author>.<core>/`. Its `core.json` lists the platforms it plays, and its `data.json` lists its data slots: the game, the BIOS, saves, and so on.
+- A BIOS file's slot has a fixed `filename`. The cores name them differently from RomM, so the plugin finds the ones it knows by SHA-1 ([BIOS files](#bios-files)).
 - A platform is the Pocket's ID for a kind of game, such as `gba`. Games common to every core of a platform go in `Assets/<platform>/common/`, and saves in `Saves/<platform>/common/`.
 - The game's slot is the one with no fixed `filename` that isn't `nonvolatile`, core-specific or an instance JSON. Its `extensions` are the files the core takes.
 - Cores write these files loosely. Numbers come as `129` or `"0x109"`, fields as `null`, with tabs, and ColecoVision's cartridge slot lists no extensions at all. So the plugin reads only the fields it needs, and keeps its own extensions for each platform.
@@ -66,6 +67,45 @@ A slot holds the game when it has no fixed `filename`, isn't `nonvolatile`, and 
 | Spiritualized.Coleco | `coleco` | Cartridge, **no extensions** | BIOS (core-specific, `coleco.bin`), Save RAM |
 
 Seen in real files: tabs, `"size_exact": null`, `id` and `parameters` as numbers or hex text, slots without `nonvolatile`.
+
+### BIOS files
+
+A slot names a BIOS file when it has a fixed `filename`, isn't `nonvolatile`, and has bit 4 clear. Its platform is `platform_ids[bits 24–25]`, as for games. The file goes in `Assets/<platform>/<author>.<core>/` when bit 1 is set, and in `Assets/<platform>/common/` otherwise. Not every fixed file is a BIOS file: jotego's cores also name `crtcfg.bin`, a CRT setting, but its slot's platform is their second one, `jtpatreon`, so taking only slots for a game's own platform leaves it out ([Architecture §9.5](../Architecture.md#95-bios-files)).
+
+| Core | Platform | BIOS file | `parameters` | Required | Goes in |
+|---|---|---|---|---|---|
+| Spiritualized.GB 1.3.0 | `gb` | `dmg_bios.bin` | `137` | | `Assets/gb/common/` |
+| Spiritualized.GBC 1.3.0 | `gbc` | `gbc_bios.bin` (2304 bytes) | | | `Assets/gbc/common/` |
+| Spiritualized.GBA 1.2.0 | `gba` | `gba_bios.bin` | | | `Assets/gba/common/` |
+| mincer_ray.GBA 1.1.0 | `gba` | `gba_bios.bin` | `"0x88"` | no | `Assets/gba/common/` |
+| Spiritualized.Coleco | `coleco` | `coleco.bin` (8192 bytes) | `139` | yes | `Assets/coleco/Spiritualized.Coleco/` |
+| janisc.NGPC 1.2.0 | `ngpc` | `boot0.rom` (Color BIOS), `boot1.rom` (mono BIOS), 64 KiB each | `"0x2"` | no | `Assets/ngpc/janisc.NGPC/` |
+| jotego.jtngp `e379464` | `jtngp` | `ngp.rom`, slot "firmware" | `"0x108"` | yes | `Assets/jtngp/common/` |
+| jotego.jtngpc `e379464` | `jtngpc` | `ngpc.rom`, slot "firmware" | `"0x108"` | yes | `Assets/jtngpc/common/` |
+
+Sources: the fixtures in `plugin/tests/fixtures/card/Cores/` for Spiritualized.GB, Spiritualized.Coleco and mincer_ray.GBA; the READMEs of [openFPGA-GB-GBC](https://github.com/spiritualized1997/openFPGA-GB-GBC), [openFPGA-GBA](https://github.com/spiritualized1997/openFPGA-GBA) and [openFPGA-Coleco](https://github.com/spiritualized1997/openFPGA-Coleco); janisc's [`data.json`](https://github.com/janisc/openfpga-NGPC/blob/main/pkg/pocket/Cores/janisc.NGPC/data.json) and README; jotego's release zips in [jtbin](https://github.com/jotego/jtbin/tree/master/pocket/zips) (`jotego.jtngp.zip`, `jotego.jtngpc.zip`, 2026-12-04).
+
+jotego's README says to make `ngp.rom` and `ngpc.rom` with the MRA tool, but each is the plain BIOS dump: the MRA (`mra/NeoGeo Pocket.mra` and `mra/_alternatives/_NeoGeo Pocket/NeoGeo Pocket Color.mra` in jtbin) builds ROM 0 from one part, `ngp_bios.ngp` or `ngpcbios.rom`, the whole of MAME's 64 KiB `maincpu` region. So a BIOS dump in RomM can be copied as it is.
+
+#### Known BIOS files
+
+RomM's names for these files often differ from the cores' (`gb_bios.bin` or `dmg_boot.bin` for `dmg_bios.bin`, `colecovision.rom` for `coleco.bin`), and RomM's known-BIOS list has no Neo Geo Pocket entry, so a user's file there is named as they uploaded it. The plugin therefore finds each BIOS file it knows by SHA-1, whatever RomM calls it. `KNOWN` in `plugin/src/bios.rs` holds these:
+
+| Platform | BIOS file | Dump | SHA-1 | Source |
+|---|---|---|---|---|
+| `gb` | `dmg_bios.bin` | Game Boy boot ROM, 256 bytes | `4ed31ec6b0b175bb109c0eb5fd3d193da823339f` | RomM, `gb:dmg_boot.bin` |
+| `gbc` | `gbc_bios.bin` | Game Boy Color boot ROM, 2304 bytes | `1293d68bf9643bc4f36954c1e80e38f39864528d` | RomM, `gbc:gbc_bios.bin` |
+| `gba` | `gba_bios.bin` | Game Boy Advance BIOS, 16 KiB | `300c20df6731a33952ded8c436f7f186d25d3492` | RomM, `gba:gba_bios.bin` |
+| `coleco` | `coleco.bin` | ColecoVision BIOS, 8 KiB | `45bedc4cbdeac66c7df59e9e599195c778d86a92` | RomM, `colecovision:colecovision.rom` |
+| `ngpc` | `boot0.rom` | Neo Geo Pocket Color BIOS, 64 KiB | `edc13192054a59be49c6d55f83b70e2510968e86` | MAME, `ngpcbios.rom` |
+| `ngpc` | `boot1.rom` | Neo Geo Pocket BIOS, 64 KiB | `2f6429b68446536d8b03f35d02f1e98beb6460a0` | MAME, `ngp_bios.ngp` |
+| `jtngp` | `ngp.rom` | Neo Geo Pocket BIOS | as `boot1.rom` | MAME, `ngp_bios.ngp` |
+| `jtngpc` | `ngpc.rom` | Neo Geo Pocket Color BIOS | as `boot0.rom` | MAME, `ngpcbios.rom` |
+
+- **RomM:** `backend/models/fixtures/known_bios_files.json`, keyed `<system>:<file name>`, `master` on 2026-12-06. RomM checks a firmware file against it to set `is_verified`.
+- **MAME:** `src/mame/snk/ngp.cpp`, `ROM_START(ngp)` and `ROM_START(ngpc)`, `master` on 2026-12-06. MAME gives CRC and SHA-1 only, which is why the table holds SHA-1s: RomM gives MD5, SHA-1 and CRC for every firmware file.
+
+A core not in the table still gets its BIOS files, matched by name instead. Add a core's files here, and to `KNOWN`, once its BIOS slots and the dumps it takes are confirmed (Architecture §18, M5).
 
 ## RomM systems and Pocket platforms
 

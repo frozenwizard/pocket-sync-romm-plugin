@@ -2,15 +2,12 @@
 
 use std::collections::HashMap;
 
+use crate::card::NOT_ON_CARD;
 use crate::platforms::{NoTarget, Platforms};
 use crate::romm::{ArchiveMember, Game, GameFile};
 
 /// RomM's own region order, used when its config can't be read.
 pub const ROMM_REGION_ORDER: [&str; 5] = ["us", "wor", "ss", "eu", "jp"];
-
-/// The characters FAT32 and exFAT cards can't hold in a file name, which become `_`. Control
-/// characters do too.
-const NOT_ON_CARD: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
 
 /// A region RomM reads from file names: its short code in a file name (`(U)`), its name (`(USA)`),
 /// and its code in RomM's region order (`us`).
@@ -486,6 +483,7 @@ mod tests {
             Core {
                 platforms: vec![platform.into()],
                 extensions: listed,
+                bios_files: Vec::new(),
             }
         };
         let cores = [core("gb", &["gb"]), core("gba", &["gba", "GBA"])];

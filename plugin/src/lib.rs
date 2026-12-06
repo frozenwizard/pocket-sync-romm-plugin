@@ -1,3 +1,4 @@
+mod bios;
 mod card;
 mod choose;
 mod clock;

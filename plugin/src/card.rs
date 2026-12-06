@@ -16,7 +16,7 @@ use crate::romm::SignIn;
 
 mod cores;
 
-pub use cores::{Core, Extensions, UnreadableCore};
+pub use cores::{BiosFile, Core, Extensions, UnreadableCore};
 
 /// The Pocket's folder of cores.
 const CORES: &str = "Cores";
@@ -34,8 +34,12 @@ const DEVICE_FILE: &str = "device.json";
 /// The RomM server the Pocket syncs with, and what it syncs. People may edit it by hand.
 const SERVER_FILE: &str = "server.json";
 
-/// What's added to a game's name on the card while it's being written.
+/// What's added to a game's or BIOS file's name on the card while it's being written.
 const GAME_PART: &str = ".romm-sync.part";
+
+/// The characters FAT32 and exFAT cards can't hold in a file name. Control characters can't be held
+/// either.
+pub const NOT_ON_CARD: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
 
 /// The version of the plugin's file formats, written in each file so a later plugin can tell an
 /// older file.
@@ -242,21 +246,28 @@ impl Card {
     /// Whether games for platforms without a core on the Pocket are copied too, from
     /// `copy_games_without_core` in `romm-sync/server.json`. False unless it's `true`.
     pub fn copy_games_without_core(&self) -> Result<bool, FileError> {
-        self.server_setting("copy_games_without_core")
+        self.server_setting("copy_games_without_core", false)
     }
 
     /// Whether zips RomM didn't list the contents of are downloaded and looked inside, from
     /// `unzip_unlisted_zips` in `romm-sync/server.json`. False unless it's `true`.
     pub fn unzip_unlisted_zips(&self) -> Result<bool, FileError> {
-        self.server_setting("unzip_unlisted_zips")
+        self.server_setting("unzip_unlisted_zips", false)
     }
 
-    /// Whether setting `name` in `romm-sync/server.json` is `true`.
-    fn server_setting(&self, name: &str) -> Result<bool, FileError> {
+    /// Whether the BIOS files the Pocket's games need are copied from RomM's firmware, from
+    /// `copy_bios_files` in `romm-sync/server.json`. True unless it's `false`.
+    pub fn copy_bios_files(&self) -> Result<bool, FileError> {
+        self.server_setting("copy_bios_files", true)
+    }
+
+    /// Setting `name` in `romm-sync/server.json`: `true` or `false`, or `default` when it's missing
+    /// or anything else.
+    fn server_setting(&self, name: &str, default: bool) -> Result<bool, FileError> {
         let file = self.read::<Map<String, Value>>(SERVER_FILE)?;
         Ok(file
             .and_then(|file| file.get(name)?.as_bool())
-            .unwrap_or(false))
+            .unwrap_or(default))
     }
 
     /// Sets `host` in `romm-sync/server.json`, keeping the rest of the file, sign-in included. A
@@ -359,9 +370,9 @@ impl Card {
         Ok(())
     }
 
-    /// Writes `bytes` as the file at `path`, from the card's root, creating its folder. It goes to
-    /// `<path>.romm-sync.part` first, then is renamed, so a card pulled out mid-write never holds
-    /// half a game. The name is RomM Sync's own, so a file of the user's is never truncated or
+    /// Writes `bytes` as the game or BIOS file at `path`, from the card's root, creating its folder.
+    /// It goes to `<path>.romm-sync.part` first, then is renamed, so a card pulled out mid-write
+    /// never holds half a game. The name is RomM Sync's own, so a file of the user's is never truncated or
     /// deleted for it, and a leftover one is known to be the plugin's.
     pub fn write_game(&self, path: &str, bytes: &[u8]) -> Result<(), FileError> {
         let path = self.root.join(path);
@@ -1007,6 +1018,23 @@ mod tests {
         ] {
             let error: io::Error = error;
             assert_eq!(FileError::from(error), FileError::Io(problem));
+        }
+    }
+
+    #[test]
+    fn bios_files_are_copied_unless_server_json_says_false() {
+        let root = test_card();
+        let card = Card::new(root.path());
+        assert_eq!(card.copy_bios_files(), Ok(true));
+        for (value, copied) in [
+            (json!(false), false),
+            (json!(true), true),
+            (json!("false"), true),
+            (json!(0), true),
+            (json!(null), true),
+        ] {
+            test_json::write(&server_file(&root), &json!({"copy_bios_files": value}));
+            assert_eq!(card.copy_bios_files(), Ok(copied), "{value}");
         }
     }
 }

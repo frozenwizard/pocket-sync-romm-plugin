@@ -1,6 +1,6 @@
-//! Copying a chosen game onto the Pocket: download, check, unzip, write to the card, and the record
-//! for the manifest. See Architecture.md, section 9.4. Until downloads come in pieces, a game is
-//! held and checked in memory, then written to the card in one go.
+//! Copying a chosen game or a BIOS file onto the Pocket: download, check, unzip, write to the card,
+//! and the record for the manifest. See Architecture.md, sections 9.4 and 9.5. Until downloads
+//! come in pieces, a file is held and checked in memory, then written to the card in one go.
 
 use std::io::{Cursor, Read};
 
@@ -8,19 +8,19 @@ use md5::{Digest, Md5};
 use zip::ZipArchive;
 use zip::result::ZipError;
 
-use crate::card::{Card, FileError, IoProblem};
+use crate::card::{BiosFile, Card, FileError, IoProblem};
 use crate::choose::{self, Choice, Unpack};
-use crate::manifest::{FileRecord, GameRecord, Source};
+use crate::manifest::{BiosRecord, FileRecord, GameRecord, Source};
 use crate::plan::MAX_DOWNLOAD;
 use crate::pocket_sync::PocketSync;
-use crate::romm::{self, ArchiveMember, BaseUrl, Game, ListError, RequestError, SignIn};
+use crate::romm::{self, ArchiveMember, BaseUrl, Firmware, Game, ListError, RequestError, SignIn};
 
-/// Why a game wasn't copied.
+/// Why a game or BIOS file wasn't copied.
 #[derive(Debug, PartialEq)]
 pub enum CopyError {
-    /// Copying can't go on, for this game or any other.
+    /// Copying can't go on, for this file or any other.
     Stop(Stop),
-    /// This game can't be copied, but the next one may be.
+    /// This game or BIOS file can't be copied, but the next one may be.
     Game(GameError),
 }
 
@@ -33,7 +33,7 @@ pub enum Stop {
     Card(FileError),
 }
 
-/// Why one game wasn't copied.
+/// Why one game wasn't copied. A BIOS file fails only as a download, or when it can't be written.
 #[derive(Debug, PartialEq)]
 pub enum GameError {
     /// The download got no answer RomM Sync can use.
@@ -124,16 +124,7 @@ pub fn copy_game(
             (bytes, Source::ZipMember, path)
         }
     };
-    if let Err(error) = card.write_game(&path, &bytes) {
-        let stops = matches!(
-            error,
-            FileError::Io(IoProblem::Full | IoProblem::ReadOnly | IoProblem::NotAllowed)
-        );
-        return Err(match stops {
-            true => CopyError::Stop(Stop::Card(error)),
-            false => GameError::NotWritten(error).into(),
-        });
-    }
+    write(card, &path, &bytes)?;
     let record = FileRecord {
         path,
         size: bytes.len() as u64,
@@ -149,6 +140,60 @@ pub fn copy_game(
         platform: choice.platform.into(),
         files: vec![record],
         added_at: added_at.into(),
+    })
+}
+
+/// Copies BIOS file `bios`, which is RomM's firmware file `firmware`, onto the Pocket as it is, and
+/// returns its record for the manifest. Nothing is written to the card until the file is checked
+/// against RomM's size and MD5.
+pub fn copy_bios_file(
+    pocket_sync: &mut impl PocketSync,
+    base: &BaseUrl,
+    sign_in: &SignIn,
+    card: &Card,
+    bios: &BiosFile,
+    firmware: &Firmware,
+) -> Result<BiosRecord, CopyError> {
+    let downloaded = match romm::download_firmware(pocket_sync, base, sign_in, firmware) {
+        Ok(Some(downloaded)) => downloaded,
+        Ok(None) => return Err(GameError::FileGone.into()),
+        Err(ListError::Request(error)) => return Err(GameError::Download(error).into()),
+        Err(refused) => return Err(CopyError::Stop(Stop::Refused(refused))),
+    };
+    let got = downloaded.len() as u64;
+    if got != firmware.file_size_bytes {
+        let expected = firmware.file_size_bytes;
+        return Err(GameError::WrongSize { expected, got }.into());
+    }
+    let wrong_hash = firmware
+        .md5_hash
+        .as_deref()
+        .is_some_and(|md5| !same_md5(&downloaded, md5));
+    if wrong_hash {
+        return Err(GameError::WrongHash.into());
+    }
+    write(card, &bios.path, &downloaded)?;
+    Ok(BiosRecord {
+        size: got,
+        md5: md5(&downloaded),
+        romm_firmware_id: firmware.id,
+        romm_file_name: firmware.file_name.clone(),
+        romm_file_md5: firmware.md5_hash.clone(),
+    })
+}
+
+/// Writes `bytes` as the game or BIOS file at `path` on the card. A full, read-only or forbidden
+/// card stops copying; any other problem may be this file's alone.
+fn write(card: &Card, path: &str, bytes: &[u8]) -> Result<(), CopyError> {
+    card.write_game(path, bytes).map_err(|error| {
+        let stops = matches!(
+            error,
+            FileError::Io(IoProblem::Full | IoProblem::ReadOnly | IoProblem::NotAllowed)
+        );
+        match stops {
+            true => CopyError::Stop(Stop::Card(error)),
+            false => GameError::NotWritten(error).into(),
+        }
     })
 }
 
@@ -575,5 +620,86 @@ mod tests {
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
         let not_allowed = FileError::Io(IoProblem::NotAllowed);
         assert_eq!(copied, Err(CopyError::Stop(Stop::Card(not_allowed))));
+    }
+
+    const BIOS: &[u8] = b"a Neo Geo Pocket BIOS";
+    const BIOS_PATH: &str = "Assets/jtngp/common/ngp.rom";
+    const BIOS_URL: &str = "https://romm.example.com/api/firmware/9/content/ngp_bios.ngp";
+
+    /// RomM's copy of the Neo Geo Pocket BIOS, `BIOS`, with MD5 `md5`.
+    fn ngp_bios(md5: Option<String>) -> Firmware {
+        Firmware {
+            id: 9,
+            platform_id: 5,
+            file_name: "ngp_bios.ngp".into(),
+            file_size_bytes: BIOS.len() as u64,
+            md5_hash: md5,
+            sha1_hash: None,
+            missing_from_fs: false,
+        }
+    }
+
+    /// Copies `firmware` as jotego's `ngp.rom` onto a new card, with RomM answering its download
+    /// with `status` and `body`.
+    fn copy_bios(
+        firmware: &Firmware,
+        status: u16,
+        body: &[u8],
+    ) -> (Result<BiosRecord, CopyError>, tempfile::TempDir) {
+        let root = card::test_card();
+        let mut pocket_sync = FakePocketSync::default();
+        pocket_sync.respond("GET", BIOS_URL, status, body);
+        let bios = BiosFile {
+            platform: "jtngp".into(),
+            name: "ngp.rom".into(),
+            path: BIOS_PATH.into(),
+        };
+        let copied = copy_bios_file(
+            &mut pocket_sync,
+            &base_url("https://romm.example.com").unwrap(),
+            &test_sign_in("rmm_secret"),
+            &Card::new(root.path()),
+            &bios,
+            firmware,
+        );
+        (copied, root)
+    }
+
+    #[test]
+    fn a_checked_bios_file_is_written_under_the_cores_name_and_recorded() {
+        let (copied, root) = copy_bios(&ngp_bios(Some(md5(BIOS))), 200, BIOS);
+        assert_eq!(fs::read(root.path().join(BIOS_PATH)).unwrap(), BIOS);
+        let record = BiosRecord {
+            size: BIOS.len() as u64,
+            md5: md5(BIOS),
+            romm_firmware_id: 9,
+            romm_file_name: "ngp_bios.ngp".into(),
+            romm_file_md5: Some(md5(BIOS)),
+        };
+        assert_eq!(copied, Ok(record));
+    }
+
+    #[test]
+    fn a_bios_file_that_doesnt_match_romm_isnt_written() {
+        let (copied, root) = copy_bios(&ngp_bios(Some(md5(b"another BIOS"))), 200, BIOS);
+        assert_eq!(copied, Err(GameError::WrongHash.into()));
+        assert!(!root.path().join(BIOS_PATH).exists());
+        let (copied, _) = copy_bios(&ngp_bios(None), 200, b"a cut-off BIOS");
+        let wrong_size = GameError::WrongSize {
+            expected: BIOS.len() as u64,
+            got: 14,
+        };
+        assert_eq!(copied, Err(wrong_size.into()));
+    }
+
+    #[test]
+    fn a_bios_file_romm_no_longer_has_fails_and_a_refused_sign_in_stops_copying() {
+        let (copied, _) = copy_bios(&ngp_bios(None), 404, b"{}");
+        assert_eq!(copied, Err(GameError::FileGone.into()));
+        let (copied, _) = copy_bios(&ngp_bios(None), 401, b"{}");
+        assert_eq!(
+            copied,
+            Err(CopyError::Stop(Stop::Refused(ListError::Rejected)))
+        );
     }
 }

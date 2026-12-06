@@ -1,5 +1,5 @@
 //! The cores installed on the Pocket, from `Cores/<author>.<core>/core.json` and `data.json`. See
-//! Architecture.md, sections 3.1 and 9.2, and docs/research/pocket-cores.md.
+//! Architecture.md, sections 3.1, 9.2 and 9.5, and docs/research/pocket-cores.md.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -10,7 +10,7 @@ use extism_pdk::json::Value;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use super::{CORES, Card, FileError, read_json};
+use super::{CORES, Card, FileError, NOT_ON_CARD, read_json};
 
 /// A data slot whose file belongs to this core only, in `Assets/<platform>/<core>/`, not to its
 /// platform (bit 1 of `parameters`).
@@ -30,6 +30,21 @@ pub struct Core {
     pub platforms: Vec<String>,
     /// The file extensions its game slots take, by platform, as `data.json` writes them.
     pub extensions: Extensions,
+    /// The BIOS files its `data.json` names, in the order of its slots.
+    pub bios_files: Vec<BiosFile>,
+}
+
+/// A BIOS file a core needs: a data slot with a fixed `filename` that isn't a save or an instance
+/// JSON.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BiosFile {
+    /// The Pocket platform whose folder it's in.
+    pub platform: String,
+    /// Its file name, as the core spells it: `ngp.rom`.
+    pub name: String,
+    /// Where it goes, from the card's root: `Assets/<platform>/common/<name>`, or
+    /// `Assets/<platform>/<author>.<core>/<name>` when it's the core's alone.
+    pub path: String,
 }
 
 /// File extensions by platform, each listed once, in the order first seen. A platform can be
@@ -125,6 +140,37 @@ impl DataSlot {
         }
         platforms.get(((parameters >> PLATFORM_INDEX) & 0b11) as usize)
     }
+
+    /// The BIOS file this slot names, for core `folder` playing `platforms`, or `None` when it
+    /// isn't a BIOS file's slot: one with no fixed `filename`, a `nonvolatile` one (a save), or an
+    /// instance JSON. A name that isn't a plain file name the card can hold isn't one either, so a
+    /// core's `data.json` can't send a file anywhere else on the card.
+    fn bios_file(&self, platforms: &[String], folder: &str) -> Option<BiosFile> {
+        let name = self.filename.as_deref()?;
+        let parameters = self.parameters.as_ref().map_or(0, number);
+        if self.nonvolatile == Some(true) || parameters & INSTANCE_JSON != 0 || !plain_name(name) {
+            return None;
+        }
+        let platform = platforms.get(((parameters >> PLATFORM_INDEX) & 0b11) as usize)?;
+        let owner = match parameters & CORE_SPECIFIC {
+            0 => "common",
+            _ => folder,
+        };
+        Some(BiosFile {
+            platform: platform.clone(),
+            name: name.into(),
+            path: format!("Assets/{platform}/{owner}/{name}"),
+        })
+    }
+}
+
+/// Whether `name` is a plain file name the card can hold: not empty, `.` or `..`, and with no
+/// folder separator, control character or other character FAT32 and exFAT can't hold.
+fn plain_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..")
+        && !name
+            .chars()
+            .any(|c| c.is_control() || NOT_ON_CARD.contains(&c))
 }
 
 /// A number as cores write them: `129`, `"129"` or `"0x81"`. Anything else counts as 0.
@@ -184,14 +230,18 @@ impl Card {
         let data: DataFile = core_file(&path, &folder, "data.json")?;
         let platforms = core.core.metadata.platform_ids.unwrap_or_default();
         let mut extensions = Extensions::default();
+        let mut bios_files = Vec::new();
         for slot in data.data.data_slots.unwrap_or_default() {
-            if let Some(platform) = slot.game_platform(&platforms) {
+            if let Some(bios_file) = slot.bios_file(&platforms, &folder) {
+                bios_files.push(bios_file);
+            } else if let Some(platform) = slot.game_platform(&platforms) {
                 extensions.add(platform, slot.extensions.unwrap_or_default());
             }
         }
         Ok(Core {
             platforms,
             extensions,
+            bios_files,
         })
     }
 }
@@ -238,11 +288,42 @@ mod tests {
                 .map(|platform| platform.to_string())
                 .collect(),
             extensions: listed,
+            bios_files: Vec::new(),
         }
     }
 
+    /// `core`, needing BIOS files at `paths`, each `Assets/<platform>/<folder>/<name>`.
+    fn with_bios(core: Core, paths: &[&str]) -> Core {
+        let bios_files = paths
+            .iter()
+            .map(|path| {
+                let mut parts = path.split('/').skip(1);
+                let platform = parts.next().unwrap().to_string();
+                let name = parts.nth(1).unwrap().to_string();
+                BiosFile {
+                    platform,
+                    name,
+                    path: path.to_string(),
+                }
+            })
+            .collect();
+        Core { bios_files, ..core }
+    }
+
+    /// The BIOS files a core with `platforms` names in its one data slot, `slot`.
+    fn bios_files_of(platforms: &[&str], slot: Value) -> Vec<BiosFile> {
+        let root = super::super::test_card();
+        let folder = root.path().join("Cores/Fixture.Core");
+        let core = json!({"core": {"metadata": {"platform_ids": platforms}}});
+        crate::card::test_json::write(&folder.join("core.json"), &core);
+        let data = json!({"data": {"data_slots": [slot]}});
+        crate::card::test_json::write(&folder.join("data.json"), &data);
+        let mut cores = Card::new(root.path()).cores().unwrap();
+        cores.pop().unwrap().unwrap().bios_files
+    }
+
     #[test]
-    fn each_cores_game_slots_are_read_and_its_bios_and_save_slots_left_out() {
+    fn each_cores_game_slots_and_bios_files_are_read_and_its_save_slots_left_out() {
         let cores = fixture_card().cores().unwrap();
         let broken = FileError::Format {
             problem: FormatProblem::NotJson,
@@ -263,12 +344,65 @@ mod tests {
                     error: None,
                 }),
                 Ok(core(&["gbc", "gb"], &[("gbc", &["gbc"]), ("gb", &["gb"])])),
-                Ok(core(&["coleco"], &[("coleco", &[])])),
-                Ok(core(&["gb"], &[("gb", &["gb"])])),
-                Ok(core(&["jtngpc"], &[("jtngpc", &["ngp", "ngc"])])),
-                Ok(core(&["gba"], &[("gba", &["gba"])])),
+                Ok(with_bios(
+                    core(&["coleco"], &[("coleco", &[])]),
+                    &["Assets/coleco/Spiritualized.Coleco/coleco.bin"],
+                )),
+                Ok(with_bios(
+                    core(&["gb"], &[("gb", &["gb"])]),
+                    &["Assets/gb/common/dmg_bios.bin"],
+                )),
+                // Its CRT setting is for its second platform, so no game's platform needs it.
+                Ok(with_bios(
+                    core(&["jtngpc", "jtpatreon"], &[("jtngpc", &["ngp", "ngc"])]),
+                    &[
+                        "Assets/jtngpc/common/ngpc.rom",
+                        "Assets/jtpatreon/common/crtcfg.bin",
+                    ],
+                )),
+                Ok(with_bios(
+                    core(&["gba"], &[("gba", &["gba"])]),
+                    &["Assets/gba/common/gba_bios.bin"],
+                )),
             ]
         );
+    }
+
+    #[test]
+    fn a_bios_file_is_the_cores_own_or_its_platforms_as_its_slot_says() {
+        let own = json!({"filename": "boot0.rom", "parameters": "0x2"});
+        assert_eq!(
+            bios_files_of(&["ngpc"], own),
+            [BiosFile {
+                platform: "ngpc".into(),
+                name: "boot0.rom".into(),
+                path: "Assets/ngpc/Fixture.Core/boot0.rom".into(),
+            }]
+        );
+        let second_platform = json!({"filename": "gbc_bios.bin", "parameters": "0x1000000"});
+        let platforms = &["gb", "gbc"];
+        let found = bios_files_of(platforms, second_platform);
+        assert_eq!(found[0].path, "Assets/gbc/common/gbc_bios.bin");
+    }
+
+    #[test]
+    fn saves_instance_files_and_names_that_arent_plain_file_names_arent_bios_files() {
+        for slot in [
+            json!({"filename": "x.sav", "nonvolatile": true}),
+            json!({"filename": "x.json", "parameters": "0x10"}),
+            json!({"filename": "", "parameters": 0}),
+            json!({"filename": null}),
+            json!({"filename": "../../romm-sync/server.json"}),
+            json!({"filename": "bios/x.bin"}),
+            json!({"filename": "..\\x.bin"}),
+            json!({"filename": ".."}),
+            json!({"filename": "a:b.bin"}),
+            json!({"filename": "a\u{7}.bin"}),
+            // Its platform index is past the core's one platform.
+            json!({"filename": "x.bin", "parameters": "0x1000000"}),
+        ] {
+            assert_eq!(bios_files_of(&["gb"], slot.clone()), [], "{slot}");
+        }
     }
 
     #[test]
