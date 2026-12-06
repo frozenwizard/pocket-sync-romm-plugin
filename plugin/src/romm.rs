@@ -130,13 +130,14 @@ impl From<RequestError> for DeleteDeviceError {
     }
 }
 
-/// Why RomM didn't list the collections or games asked for.
+/// Why RomM didn't give the collections, games or file asked for.
 #[derive(Debug, PartialEq)]
 pub enum ListError {
     /// RomM doesn't accept the token (expired, revoked, its device deleted, or from another
     /// server).
     Rejected,
-    /// The token works, but pairing didn't grant the permission the list needs.
+    /// The token works, but pairing didn't grant the permission asked for: `collections.read`,
+    /// `roms.read`.
     NotAllowed,
     Request(RequestError),
 }
@@ -415,6 +416,34 @@ pub fn collection_games(
     }
 }
 
+/// File `file_id` of game `game_id`, named `file_name`, whole, or `None` when RomM has no such
+/// file, as when it changed after the game list was read. It must fit in one response, which
+/// Extism limits to 50 MB.
+pub fn download_file(
+    pocket_sync: &mut impl PocketSync,
+    base: &BaseUrl,
+    sign_in: &SignIn,
+    game_id: u64,
+    file_id: u64,
+    file_name: &str,
+) -> Result<Option<Vec<u8>>, ListError> {
+    let game_id = game_id.to_string();
+    let file_ids = file_id.to_string();
+    let url = base.api_with_query(
+        &["roms", &game_id, "content", file_name],
+        &[("file_ids", &file_ids)],
+    );
+    let request = Request::get(url).with_bearer(sign_in.api_key());
+    let response = send(pocket_sync, &request)?;
+    match response.status {
+        200 => Ok(Some(response.body)),
+        401 => Err(ListError::Rejected),
+        403 => Err(ListError::NotAllowed),
+        404 => Ok(None),
+        status => Err(RequestError::Unexpected(status).into()),
+    }
+}
+
 /// Sends `request` for a list and reads its JSON body.
 fn get_list<T: DeserializeOwned>(
     pocket_sync: &mut impl PocketSync,
@@ -638,7 +667,7 @@ mod tests {
 
     fn delete(status: u16) -> (Result<(), DeleteDeviceError>, FakePocketSync) {
         let mut pocket_sync = FakePocketSync::default();
-        pocket_sync.respond("DELETE", DEVICE, status, &test_error_response("x"));
+        pocket_sync.respond("DELETE", DEVICE, status, test_error_response("x"));
         let deleted = delete_device(
             &mut pocket_sync,
             &base("https://romm.example.com"),
@@ -705,7 +734,7 @@ mod tests {
             (500, ListError::Request(RequestError::Unexpected(500))),
         ] {
             let mut pocket_sync = FakePocketSync::default();
-            pocket_sync.respond("GET", COLLECTIONS, status, &test_error_response("x"));
+            pocket_sync.respond("GET", COLLECTIONS, status, test_error_response("x"));
             let listed = collections(
                 &mut pocket_sync,
                 &base("https://romm.example.com"),
@@ -752,8 +781,8 @@ mod tests {
     #[test]
     fn a_collections_games_are_read_a_page_at_a_time() {
         let mut pocket_sync = FakePocketSync::default();
-        pocket_sync.respond("GET", &games_page(0), 200, &games_body(1..=200));
-        pocket_sync.respond("GET", &games_page(200), 200, &games_body(201..=201));
+        pocket_sync.respond("GET", &games_page(0), 200, games_body(1..=200));
+        pocket_sync.respond("GET", &games_page(200), 200, games_body(201..=201));
         let games = collection_games(
             &mut pocket_sync,
             &base("https://romm.example.com"),
@@ -837,6 +866,45 @@ mod tests {
             pocket_sync.respond("GET", CONFIG, status, body);
             let order = region_order(&mut pocket_sync, &base("https://romm.example.com"));
             assert_eq!(order, Err(RequestError::Unexpected(status)), "{body}");
+        }
+    }
+
+    const TETRIS_FILE: &str =
+        "https://romm.example.com/api/roms/12/content/Tetris%20(World)%23%3F.gb?file_ids=31";
+
+    fn download(status: u16, body: &str) -> (Result<Option<Vec<u8>>, ListError>, FakePocketSync) {
+        let mut pocket_sync = FakePocketSync::default();
+        pocket_sync.respond("GET", TETRIS_FILE, status, body);
+        let downloaded = download_file(
+            &mut pocket_sync,
+            &base("https://romm.example.com"),
+            &test_sign_in("rmm_secret"),
+            12,
+            31,
+            "Tetris (World)#?.gb",
+        );
+        (downloaded, pocket_sync)
+    }
+
+    #[test]
+    fn a_games_file_is_downloaded_whole_with_the_sign_in() {
+        let (downloaded, pocket_sync) = download(200, "the game");
+        assert_eq!(downloaded, Ok(Some(b"the game".to_vec())));
+        assert_eq!(
+            pocket_sync.sent[0].headers,
+            [("Authorization", "Bearer rmm_secret".to_string())]
+        );
+    }
+
+    #[test]
+    fn romm_may_refuse_a_download() {
+        for (status, answer) in [
+            (401, Err(ListError::Rejected)),
+            (403, Err(ListError::NotAllowed)),
+            (404, Ok(None)),
+            (500, Err(ListError::Request(RequestError::Unexpected(500)))),
+        ] {
+            assert_eq!(download(status, "{}").0, answer, "{status}");
         }
     }
 

@@ -85,6 +85,13 @@ pub struct RommFile {
     pub md5: Option<String>,
 }
 
+impl RommFile {
+    /// Whether it's a zip, whose hash in RomM isn't the zip's own.
+    pub fn is_zip(&self) -> bool {
+        is_zip(&self.name)
+    }
+}
+
 /// Why a game doesn't go on the Pocket.
 #[derive(Debug, PartialEq)]
 pub enum Skip {
@@ -169,7 +176,7 @@ fn choose_one(game: &Game, platforms: &Platforms, region_order: &[String]) -> Re
                 name,
                 extension,
             });
-        } else if extension_of(&file.file_name).eq_ignore_ascii_case("zip") {
+        } else if is_zip(&file.file_name) {
             let Some(members) = &file.archive_members else {
                 unlisted_zip = true;
                 continue;
@@ -222,6 +229,11 @@ fn accepted_extension<'a>(target: &'a Target, name: &str) -> Option<&'a str> {
         .iter()
         .find(|accepted| !extension.is_empty() && accepted.eq_ignore_ascii_case(extension))
         .map(String::as_str)
+}
+
+/// Whether file `name` is a zip, by its extension.
+fn is_zip(name: &str) -> bool {
+    extension_of(name).eq_ignore_ascii_case("zip")
 }
 
 /// The extension of file `name`, without its dot, or `""` when it has none.
@@ -381,6 +393,23 @@ fn once_each(extensions: Vec<String>) -> Vec<String> {
         }
     }
     listed
+}
+
+/// Game file `name` (`Tetris (World).gb`), RomM's file 31 with `size` and `md5`, chosen for the
+/// Game Boy's common folder.
+#[cfg(test)]
+pub fn test_choice(name: &str, size: u64, md5: Option<String>) -> Choice {
+    Choice {
+        platform: "gb",
+        path: format!("Assets/gb/common/{name}"),
+        file: RommFile {
+            id: 31,
+            name: name.into(),
+            size,
+            md5,
+        },
+        member: None,
+    }
 }
 
 #[cfg(test)]

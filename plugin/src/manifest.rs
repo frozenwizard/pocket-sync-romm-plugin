@@ -89,6 +89,16 @@ impl Manifest {
         }
     }
 
+    /// The record of game `game_id`, when the plugin put it on the Pocket.
+    pub fn game(&self, game_id: u64) -> Option<&GameRecord> {
+        self.games.get(&game_id)
+    }
+
+    /// Records game `game_id` as `record`, replacing any record of it.
+    pub fn record(&mut self, game_id: u64, record: GameRecord) {
+        self.games.insert(game_id, record);
+    }
+
     /// Matches the manifest to RomM device `romm_device_id`, the one the Pocket syncs with now. A
     /// manifest without games has nothing to mix up, so it moves to that device.
     pub fn match_device(&mut self, romm_device_id: &str) -> DeviceMatch {
