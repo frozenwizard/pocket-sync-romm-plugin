@@ -15,6 +15,7 @@ use crate::manifest::{self, DeviceMatch, Manifest};
 use crate::plan::{self, Plan};
 use crate::platforms::{self, Platforms};
 use crate::pocket_sync::PocketSync;
+use crate::removal::{self, OnPocket};
 use crate::romm::pairing::{self, Paired, Permission, Poll, StartError};
 use crate::romm::{
     self, BaseUrl, Collection, ConnectError, CreateError, DeleteDeviceError, Game, ListError,
@@ -68,8 +69,8 @@ pub struct Run {
     pocket_id: PocketId,
     /// The question waiting for its answer, asked again when an answer doesn't fit it.
     asked: PluginMessage,
-    /// The pairing the new-device questions are about, kept while the new-device question, or the
-    /// Unpair question asked from it, waits.
+    /// What the new-device questions are about, kept while the new-device question, or the Unpair
+    /// question asked from it, waits.
     new_device: Option<NewDevice>,
     /// The collections the collection question offers, kept while it waits.
     collections: Option<OfferedCollections>,
@@ -129,6 +130,9 @@ enum BackTo {
     /// first question instead: the log then says to check the address in Options or to connect
     /// again, and only the first question reaches both.
     Settings,
+    /// The menu, from the new-device question Sync now asks. When the server can't be used, or
+    /// RomM rejects the sign-in, it goes to the first question instead, as from Settings.
+    Menu,
 }
 
 impl BackTo {
@@ -137,6 +141,7 @@ impl BackTo {
         match self {
             BackTo::Options => ui::options(&run.strings),
             BackTo::Settings => settings_question(run, pocket_sync),
+            BackTo::Menu => ui::menu(&run.strings),
         }
     }
 
@@ -145,16 +150,30 @@ impl BackTo {
     fn question_to_fix(self, strings: &Strings, host: &str) -> PluginMessage {
         match self {
             BackTo::Options => ui::options(strings),
-            BackTo::Settings => ui::connect(strings, host),
+            BackTo::Settings | BackTo::Menu => ui::connect(strings, host),
         }
     }
 }
 
-/// A pairing that gave the Pocket a new device, not yet saved (Architecture §13, rule 8).
-struct NewDevice {
-    /// The server that paired it, the only one its sign-in is sent to.
-    host: String,
-    paired: Paired,
+/// What the new-device questions are about: a device the Pocket's games and BIOS files weren't
+/// recorded with (Architecture §13, rule 8).
+enum NewDevice {
+    /// Pairing with the server at `host` gave the Pocket a new device, not yet saved. Its sign-in is
+    /// only ever sent to `host`.
+    Paired { host: String, paired: Paired },
+    /// Sync now found the manifest's games and BIOS files recorded with another device than the
+    /// one in `server.json`, on the server at `host`.
+    Recorded { host: String },
+}
+
+impl NewDevice {
+    /// The new-device question about it.
+    fn question(&self, strings: &Strings) -> PluginMessage {
+        match self {
+            NewDevice::Paired { host, .. } => ui::new_device(strings, host),
+            NewDevice::Recorded { host } => ui::other_device_records(strings, host),
+        }
+    }
 }
 
 /// Checks the card is a Pocket's and gives the Pocket an ID if it has none, then returns the run,
@@ -276,7 +295,7 @@ fn answer(
                 Err(end) => end,
             },
             OptionsChoice::Unpair => match saved_sign_in(run, pocket_sync) {
-                Ok(Some(_)) => ui::unpair(strings),
+                Ok(Some(_)) => ask_to_unpair(run, ui::unpair, pocket_sync),
                 Ok(None) => not_paired(strings, pocket_sync),
                 Err(end) => end,
             },
@@ -287,24 +306,34 @@ fn answer(
             UnpairChoice::Cancel => ui::options(strings),
         },
         ui::NEW_DEVICE => match ui::chosen(strings, value)? {
-            NewDeviceChoice::PairAsNewDevice => {
-                let held = run.new_device.take()?;
-                save_pairing(run, &held.host, &held.paired, true, pocket_sync)
-            }
-            NewDeviceChoice::Unpair => ui::unpair_new_device(strings),
-            NewDeviceChoice::Cancel => {
-                pocket_sync.log(strings.get(Key::NewDeviceCancelled));
-                server_question(run, pocket_sync)
-            }
+            NewDeviceChoice::PairAsNewDevice => match run.new_device.take()? {
+                NewDevice::Paired { host, paired } => {
+                    save_pairing(run, &host, &paired, true, pocket_sync)
+                }
+                NewDevice::Recorded { .. } => clear_records_and_sync(run, pocket_sync),
+            },
+            NewDeviceChoice::Unpair => ask_to_unpair(run, ui::unpair_new_device, pocket_sync),
+            NewDeviceChoice::Cancel => match run.new_device.as_ref()? {
+                NewDevice::Paired { .. } => {
+                    pocket_sync.log(strings.get(Key::NewDeviceCancelled));
+                    server_question(run, pocket_sync)
+                }
+                NewDevice::Recorded { .. } => {
+                    pocket_sync.log(strings.get(Key::OtherDeviceRecordsCancelled));
+                    ui::menu(strings)
+                }
+            },
         },
         ui::UNPAIR_NEW_DEVICE => {
-            let held = held_pairing(run);
+            let held = run.new_device.as_ref()?;
             match ui::chosen(strings, value)? {
-                UnpairChoice::Unpair => {
-                    let (host, sign_in) = (&held.host, &held.paired.sign_in);
-                    unpair_with(run, host, sign_in, BackTo::Options, pocket_sync)
-                }
-                UnpairChoice::Cancel => ui::new_device(strings, &held.host),
+                UnpairChoice::Unpair => match held {
+                    NewDevice::Paired { host, paired } => {
+                        unpair_with(run, host, &paired.sign_in, BackTo::Options, pocket_sync)
+                    }
+                    NewDevice::Recorded { .. } => unpair(run, BackTo::Menu, pocket_sync),
+                },
+                UnpairChoice::Cancel => held.question(strings),
             }
         }
         ui::MENU => match ui::chosen(strings, value)? {
@@ -328,7 +357,7 @@ fn answer(
                 Err(error) => server_file_unreadable(strings, error, pocket_sync),
             },
             SettingsChoice::Unpair => match saved_sign_in(run, pocket_sync) {
-                Ok(Some(_)) => ui::unpair_from_settings(strings),
+                Ok(Some(_)) => ask_to_unpair(run, ui::unpair_from_settings, pocket_sync),
                 Ok(None) => {
                     pocket_sync.log(strings.get(Key::NotPaired));
                     settings_question(run, pocket_sync)
@@ -848,7 +877,7 @@ fn pair(
         Err(end) => return end,
     };
     if saved.is_some_and(|device_id| device_id != paired.sign_in.device_id()) {
-        run.new_device = Some(NewDevice {
+        run.new_device = Some(NewDevice::Paired {
             host: host.into(),
             paired,
         });
@@ -857,17 +886,11 @@ fn pair(
     save_pairing(run, host, &paired, false, pocket_sync)
 }
 
-/// The pairing the new-device questions are about, held in `Run::new_device`.
-fn held_pairing(run: &Run) -> &NewDevice {
-    run.new_device
-        .as_ref()
-        .expect("held while the new-device questions wait")
-}
-
 /// Saves the sign-in pairing with the server at `host` gave, says which features the permissions
 /// granted leave off, and shows the menu, asking for a collection first when there's none. A
-/// `new_device` starts fresh: the collection, which may be another server's, is forgotten first
-/// (Architecture §13, rule 8), so a cut-off run never syncs it with the new sign-in.
+/// `new_device` starts fresh (Architecture §13, rule 8): the manifest's records and the collection,
+/// which may be another server's, are cleared first, so a cut-off run never syncs them with the
+/// new sign-in.
 fn save_pairing(
     run: &mut Run,
     host: &str,
@@ -876,17 +899,13 @@ fn save_pairing(
     pocket_sync: &mut impl PocketSync,
 ) -> PluginMessage {
     let strings = &run.strings;
-    // Not built yet (Architecture §13, rule 8, M2): a new device should clear the manifest's game
-    // and BIOS file records here too, since their RomM IDs may be another server's. Until it does,
-    // the manifest keeps the old device's ID, and Sync now stops at it (`open_manifest`) until the
-    // user deletes manifest.json and manifest.json.bak. To build it: load the manifest as
-    // `open_manifest` does, clear `games` and `bios_files`, set `romm_device_id` to the new
-    // device's, and save it with `manifest::save`, here, before the sign-in is saved, so a run cut
-    // off in between never syncs the old records with the new sign-in. The files on the card are
-    // left alone: no longer recorded, they're never replaced or deleted, and M3's Adopt records the
-    // ones that match RomM's again.
-    if new_device && let Err(error) = run.card.forget_pocket_collection() {
-        return end_run(strings, Key::SignInNotSaved, &error, pocket_sync);
+    if new_device {
+        if let Err(error) = clear_records(run, paired.sign_in.device_id(), pocket_sync) {
+            return end_run(strings, Key::RecordsNotCleared, &error, pocket_sync);
+        }
+        if let Err(error) = run.card.forget_pocket_collection() {
+            return end_run(strings, Key::SignInNotSaved, &error, pocket_sync);
+        }
     }
     if let Err(error) = run.card.save_sign_in(&paired.sign_in) {
         return end_run(strings, Key::SignInNotSaved, &error, pocket_sync);
@@ -909,11 +928,129 @@ fn unpair(run: &Run, back_to: BackTo, pocket_sync: &mut impl PocketSync) -> Plug
     }
 }
 
+/// Clears the manifest's game and BIOS file records and moves it to RomM device `device_id`: Pair
+/// as new device (Architecture §13, rule 8). The files stay on the Pocket, no longer managed, and
+/// the backup holding the old records goes too. A manifest that can't be read is replaced by an
+/// empty one, once the log says why; a backup that can't be read is left for the user to fix or
+/// delete. With no manifest, or no records, there's nothing to clear: Sync now moves a manifest
+/// without records to the Pocket's device. The error says why it can't be saved.
+fn clear_records(
+    run: &Run,
+    device_id: &str,
+    pocket_sync: &mut impl PocketSync,
+) -> Result<(), FileError> {
+    let strings = &run.strings;
+    let mut manifest = match manifest::load(&run.card) {
+        Ok(Some(recovered)) => recovered.into_inner(),
+        Ok(None) => return Ok(()),
+        Err(unreadable) => {
+            let (key, error) = match unreadable {
+                Unreadable::File(error) => (Key::ManifestReplaced, error),
+                Unreadable::Backup(error) => (Key::ManifestBackupLeft, error),
+            };
+            log_file_error(strings, strings.get(key), &error, pocket_sync);
+            // Neither is kept as the backup: `write_with_backup` keeps only a file it can read.
+            return manifest::save(&run.card, &mut Manifest::new(device_id));
+        }
+    };
+    if manifest.is_empty() {
+        return Ok(());
+    }
+    manifest.clear(device_id);
+    manifest::save_cleared(&run.card, &mut manifest)?;
+    pocket_sync.log(strings.get(Key::RecordsCleared));
+    Ok(())
+}
+
+/// Pair as new device, on the question Sync now asks about another device's records: clears them
+/// for the device in `server.json`, then syncs.
+fn clear_records_and_sync(run: &mut Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
+    let strings = &run.strings;
+    let sign_in = match saved_sign_in(run, pocket_sync) {
+        Ok(Some(sign_in)) => sign_in,
+        Ok(None) => {
+            pocket_sync.log(strings.get(Key::NotPaired));
+            return server_question(run, pocket_sync);
+        }
+        Err(end) => return end,
+    };
+    if let Err(error) = clear_records(run, sign_in.device_id(), pocket_sync) {
+        log_file_error(
+            strings,
+            strings.get(Key::ManifestNotSaved),
+            &error,
+            pocket_sync,
+        );
+        return ui::menu(strings);
+    }
+    sync_now(run, pocket_sync)
+}
+
+/// Asks before unpairing, with `question`, saying how many games and BIOS files it removes. Only
+/// the manifest itself counts, never its backup, which Unpair deletes unread. When the manifest
+/// can't be read, the log says why first, and the question says they stay.
+fn ask_to_unpair(
+    run: &Run,
+    question: fn(&Strings, Option<OnPocket>) -> PluginMessage,
+    pocket_sync: &mut impl PocketSync,
+) -> PluginMessage {
+    let strings = &run.strings;
+    let on_pocket = match manifest::load_without_backup(&run.card) {
+        Ok(Some(manifest)) => Some(removal::on_pocket(&run.card, &manifest)),
+        Ok(None) => Some(OnPocket::default()),
+        Err(error) => {
+            let headline = strings.get(Key::ManifestUnreadableAtUnpair);
+            log_file_error(strings, headline, &error, pocket_sync);
+            None
+        }
+    };
+    question(strings, on_pocket)
+}
+
+/// Removes the games and BIOS files the manifest records, by the paths it records, and the leftovers
+/// of cut-off copies, then deletes the manifest and its backup, for Unpair (Architecture §5.5). A
+/// file that can't be deleted is logged and stays, and so does every file when the manifest can't
+/// be read: the question already said why, so the log only says they stay. A manifest that can't be deleted is logged too, and the next Sync now
+/// asks about it.
+fn remove_from_pocket(run: &Run, pocket_sync: &mut impl PocketSync) {
+    let strings = &run.strings;
+    let manifest = match manifest::load_without_backup(&run.card) {
+        Ok(manifest) => manifest,
+        Err(_) => {
+            pocket_sync.log(strings.get(Key::FilesLeftOnPocket));
+            None
+        }
+    };
+    run.card.remove_leftover_game_parts();
+    if let Some(manifest) = manifest
+        && !manifest.is_empty()
+    {
+        pocket_sync.log(strings.get(Key::RemovingFiles));
+        let removed = removal::remove_all(&run.card, &manifest);
+        for (path, error) in &removed.failed {
+            let headline = strings.fill(Key::FileNotRemoved, &[("path", path)]);
+            log_file_error(strings, &headline, error, pocket_sync);
+        }
+        let (games, bios_files) = (removed.games.to_string(), removed.bios_files.to_string());
+        pocket_sync.log(&strings.fill(Key::GamesRemoved, &[("count", &games)]));
+        pocket_sync.log(&strings.fill(Key::BiosRemoved, &[("count", &bios_files)]));
+    }
+    if let Err(error) = manifest::delete(&run.card) {
+        log_file_error(
+            strings,
+            strings.get(Key::ManifestNotDeleted),
+            &error,
+            pocket_sync,
+        );
+    }
+}
+
 /// Unpairs the Pocket with `sign_in`: checks the server at `host`, deletes the Pocket's device in
-/// RomM, then the RomM address and sign-in on the Pocket, and asks for a server's address. The
-/// Pocket keeps its ID. When RomM doesn't delete the device, says why, changes nothing on the
-/// Pocket, and goes back as `back_to` says. Takes the sign-in rather than reading it, so one
-/// pairing just returned, not yet saved, works too.
+/// RomM, then the games and BIOS files the plugin put on the Pocket, the manifest, and the RomM
+/// address and sign-in on the Pocket, and asks for a server's address. The Pocket keeps its ID and
+/// its saves. When RomM doesn't delete the device, says why, changes nothing on the Pocket, and
+/// goes back as `back_to` says. Takes the sign-in rather than reading it, so one pairing just
+/// returned, not yet saved, works too.
 fn unpair_with(
     run: &Run,
     host: &str,
@@ -940,6 +1077,9 @@ fn unpair_with(
             false => back_to.question(run, pocket_sync),
         };
     }
+    // Before server.json goes: a run cut off in between keeps the sign-in, so the next Connect pairs
+    // again, finds a new device, and offers Unpair again.
+    remove_from_pocket(run, pocket_sync);
     if let Err(error) = run.card.delete_server_file() {
         return end_run(strings, Key::ServerFileNotDeleted, &error, pocket_sync);
     }
@@ -952,19 +1092,20 @@ fn unpair_with(
 /// menu again, or goes back to Connect when the Pocket isn't paired, the server can't be used or
 /// RomM rejects the sign-in.
 fn sync_now(run: &mut Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
-    let strings = &run.strings;
     let (host, sign_in) = match saved_server(run, pocket_sync) {
         Ok(Some(saved)) => saved,
         Ok(None) => {
-            pocket_sync.log(strings.get(Key::NotPaired));
+            pocket_sync.log(run.strings.get(Key::NotPaired));
             return server_question(run, pocket_sync);
         }
         Err(end) => return end,
     };
     // The card's files come first (Architecture §5.2, step 1). Planning reads the manifest.
-    let Some(mut manifest) = open_manifest(run, &sign_in, pocket_sync) else {
-        return ui::menu(strings);
+    let mut manifest = match open_manifest(run, &host, &sign_in, pocket_sync) {
+        Ok(manifest) => manifest,
+        Err(question) => return question,
     };
+    let strings = &run.strings;
     let (platforms, bios_files) = match installed_platforms(run, pocket_sync) {
         Ok(installed) => installed,
         Err(end) => return end,
@@ -1585,15 +1726,16 @@ fn log_unreadable_core(
     }
 }
 
-/// The manifest, for syncing with `sign_in`'s device. A Pocket without one gets one, saved at once
-/// so the card says which device its games are recorded with. `None`, once the log says why, when
-/// it can't be read or saved, or holds another device's games (Architecture §13, rule 8): for now
-/// that only stops the sync, and resolving it comes later.
+/// The manifest, for syncing with `sign_in`'s device on the server at `host`. A Pocket without one
+/// gets one, saved at once so the card says which device its games are recorded with. The error is
+/// the question to ask instead: the menu, once the log says why, when it can't be read or saved,
+/// and the new-device question when it holds another device's games (Architecture §13, rule 8).
 fn open_manifest(
-    run: &Run,
+    run: &mut Run,
+    host: &str,
     sign_in: &SignIn,
     pocket_sync: &mut impl PocketSync,
-) -> Option<Manifest> {
+) -> Result<Manifest, PluginMessage> {
     let strings = &run.strings;
     let device_id = sign_in.device_id();
     let (mut manifest, mut changed) = match manifest::load(&run.card) {
@@ -1613,21 +1755,23 @@ fn open_manifest(
                 Unreadable::Backup(error) => (Key::ManifestBackupUnreadable, error),
             };
             log_file_error(strings, strings.get(key), &error, pocket_sync);
-            return None;
+            return Err(ui::menu(strings));
         }
     };
     match manifest.match_device(device_id) {
         DeviceMatch::Same => {}
         DeviceMatch::Moved => changed = true,
         DeviceMatch::Other => {
-            pocket_sync.log(strings.get(Key::ManifestOtherDevice));
-            return None;
+            let recorded = NewDevice::Recorded { host: host.into() };
+            let question = recorded.question(strings);
+            run.new_device = Some(recorded);
+            return Err(question);
         }
     }
     if changed && !save_manifest(run, &mut manifest, Key::ManifestNotSaved, pocket_sync) {
-        return None;
+        return Err(ui::menu(&run.strings));
     }
-    Some(manifest)
+    Ok(manifest)
 }
 
 /// Says why RomM at `host` didn't list what Sync now asked for. Goes back to Connect, which pairs
@@ -2158,6 +2302,72 @@ mod tests {
     }
 
     #[test]
+    fn pair_as_new_device_clears_the_old_devices_records_and_leaves_their_files() {
+        let root = card_with_a_deleted_device();
+        put_tetris_and_its_bios_file(&root, "b7e9");
+        let mut pocket_sync = romm_with_a_new_device();
+        pocket_sync.respond("GET", DEVICE, 200, r#"{"id": "c1a2", "user_id": 1}"#);
+        pocket_sync.respond("GET", COLLECTIONS, 200, MY_COLLECTIONS);
+        play(&root, &mut pocket_sync, &["Connect", "Pair as new device"]);
+        assert_eq!(
+            test_json::read(&manifest_file(&root, "")),
+            json!({
+                "schema": 1, "revision": 5, "romm_device_id": "c1a2", "games": {}, "bios_files": {}
+            })
+        );
+        // The backup held the old records, which it would bring back.
+        assert!(!manifest_file(&root, ".bak").exists());
+        assert!(root.path().join(TETRIS_PATH).is_file());
+        assert!(root.path().join(DMG_BIOS_PATH).is_file());
+        assert_logged(&pocket_sync.lines, english().get(Key::RecordsCleared));
+        assert_eq!(Card::new(root.path()).sign_in(), Ok(Some(paired_sign_in())));
+    }
+
+    #[test]
+    fn pair_as_new_device_replaces_a_manifest_it_cant_read() {
+        let root = card_with_a_deleted_device();
+        test_json::write_text(&manifest_file(&root, ""), "{");
+        let mut pocket_sync = romm_with_a_new_device();
+        pocket_sync.respond("GET", DEVICE, 200, r#"{"id": "c1a2", "user_id": 1}"#);
+        pocket_sync.respond("GET", COLLECTIONS, 200, MY_COLLECTIONS);
+        play(&root, &mut pocket_sync, &["Connect", "Pair as new device"]);
+        assert_eq!(
+            test_json::read(&manifest_file(&root, "")),
+            json!({
+                "schema": 1, "revision": 1, "romm_device_id": "c1a2", "games": {}, "bios_files": {}
+            })
+        );
+        let replaced = english().get(Key::ManifestReplaced).to_string();
+        let lines = &pocket_sync.lines;
+        let at = lines.iter().position(|line| *line == replaced);
+        assert_eq!(
+            lines[at.expect("the replacement is logged") + 1],
+            ends_early()
+        );
+        assert_eq!(Card::new(root.path()).sign_in(), Ok(Some(paired_sign_in())));
+    }
+
+    #[test]
+    fn pair_as_new_device_leaves_a_backup_it_cant_read_for_the_user() {
+        let root = card_with_a_deleted_device();
+        test_json::write_text(&manifest_file(&root, ".bak"), "{");
+        let mut pocket_sync = romm_with_a_new_device();
+        pocket_sync.respond("GET", DEVICE, 200, r#"{"id": "c1a2", "user_id": 1}"#);
+        pocket_sync.respond("GET", COLLECTIONS, 200, MY_COLLECTIONS);
+        play(&root, &mut pocket_sync, &["Connect", "Pair as new device"]);
+        let manifest = test_json::read(&manifest_file(&root, ""));
+        assert_eq!(manifest["romm_device_id"], "c1a2");
+        assert_eq!(
+            fs::read_to_string(manifest_file(&root, ".bak")).unwrap(),
+            "{"
+        );
+        let left = english().get(Key::ManifestBackupLeft).to_string();
+        let lines = &pocket_sync.lines;
+        let at = lines.iter().position(|line| *line == left);
+        assert_eq!(lines[at.expect("the backup is logged") + 1], ends_early());
+    }
+
+    #[test]
     fn unpair_from_the_new_device_question_deletes_the_new_device() {
         let root = card_with_a_deleted_device();
         let mut pocket_sync = romm_with_a_new_device();
@@ -2181,7 +2391,10 @@ mod tests {
         let root = card_with_a_deleted_device();
         let mut pocket_sync = romm_with_a_new_device();
         let asked = play(&root, &mut pocket_sync, &["Connect", "Unpair"]);
-        assert_eq!(asked, ui::unpair_new_device(&english()));
+        assert_eq!(
+            asked,
+            ui::unpair_new_device(&english(), Some(OnPocket::default()))
+        );
         let mut pocket_sync = romm_with_a_new_device();
         let question = play(&root, &mut pocket_sync, &["Connect", "Unpair", "Cancel"]);
         assert_eq!(question, ui::new_device(&english(), HOST));
@@ -2228,6 +2441,25 @@ mod tests {
         ] {
             handle(answer_to(name, value), &mut run, &mut pocket_sync);
             assert_eq!(run.new_device.is_some(), held, "{value} to {name}");
+        }
+    }
+
+    #[test]
+    fn an_answer_to_the_new_device_question_without_its_device_asks_again() {
+        let strings = english();
+        let asked = ui::new_device(&strings, HOST);
+        let mut run = Run {
+            asked: asked.clone(),
+            strings,
+            card: Card::new("unused"),
+            pocket_id: PocketId::parse("6f1c5d0e-2b7a-4c1e-9a3d-0e5f8b2c4d71").unwrap(),
+            new_device: None,
+            collections: None,
+        };
+        let mut pocket_sync = FakePocketSync::default();
+        for value in ["Pair as new device", "Cancel"] {
+            let answer = answer_to(ui::NEW_DEVICE, value);
+            assert_eq!(handle(answer, &mut run, &mut pocket_sync), asked, "{value}");
         }
     }
 
@@ -2414,11 +2646,159 @@ mod tests {
         let root = signed_in_card();
         let mut pocket_sync = FakePocketSync::default();
         let asked = play(&root, &mut pocket_sync, &["Options", "Unpair"]);
-        assert_eq!(asked, ui::unpair(&english()));
+        assert_eq!(asked, ui::unpair(&english(), Some(OnPocket::default())));
         let question = play(&root, &mut pocket_sync, &["Options", "Unpair", "Cancel"]);
         assert_eq!(question, ui::options(&english()));
         assert!(pocket_sync.sent.is_empty());
         assert_eq!(Card::new(root.path()).sign_in(), Ok(Some(card_sign_in())));
+    }
+
+    /// Puts Tetris and the Game Boy boot ROM on the card at `root` as RomM Sync does, recorded in
+    /// a manifest, and its backup, for RomM device `device_id`.
+    fn put_tetris_and_its_bios_file(root: &TempDir, device_id: &str) {
+        let card = Card::new(root.path());
+        card.write_game(TETRIS_PATH, TETRIS_BYTES).unwrap();
+        card.write_game(DMG_BIOS_PATH, DMG_BOOT).unwrap();
+        let tetris_md5 = crate::hash::md5(TETRIS_BYTES);
+        let tetris = json!({
+            "path": TETRIS_PATH, "size": TETRIS_BYTES.len(), "md5": tetris_md5,
+            "romm_file_id": 31, "romm_file_name": "Tetris (World).gb",
+            "romm_file_size": TETRIS_BYTES.len(), "romm_file_md5": tetris_md5, "source": "file"
+        });
+        let game = json!({
+            "name": "Tetris", "platform": "gb", "files": [tetris], "added_at": "2026-11-18T09:05:00Z"
+        });
+        let bios_md5 = crate::hash::md5(DMG_BOOT);
+        let bios = json!({
+            "size": DMG_BOOT.len(), "md5": bios_md5, "romm_firmware_id": 6,
+            "romm_file_name": "gb_bios.bin", "romm_file_md5": bios_md5
+        });
+        let manifest = json!({
+            "schema": 1, "revision": 4, "romm_device_id": device_id,
+            "games": {"12": game}, "bios_files": {DMG_BIOS_PATH: bios}
+        });
+        test_json::write(&manifest_file(root, ""), &manifest);
+        test_json::write(&manifest_file(root, ".bak"), &manifest);
+    }
+
+    /// What unpairing a Pocket with Tetris and its BIOS file on it removes.
+    const TETRIS_AND_ITS_BIOS_FILE: OnPocket = OnPocket {
+        games: 1,
+        bios_files: 1,
+    };
+
+    /// The lines saying how many games and BIOS files were removed.
+    fn removed(games: &str, bios_files: &str) -> [String; 2] {
+        [
+            english().fill(Key::GamesRemoved, &[("count", games)]),
+            english().fill(Key::BiosRemoved, &[("count", bios_files)]),
+        ]
+    }
+
+    #[test]
+    fn unpair_says_how_many_games_and_bios_files_it_removes() {
+        let root = signed_in_card();
+        put_tetris_and_its_bios_file(&root, "c1a2");
+        let mut pocket_sync = FakePocketSync::default();
+        let asked = play(&root, &mut pocket_sync, &["Options", "Unpair"]);
+        assert_eq!(
+            asked,
+            ui::unpair(&english(), Some(TETRIS_AND_ITS_BIOS_FILE))
+        );
+        let PluginMessage::Choice { query, .. } = asked else {
+            panic!("{asked:?}");
+        };
+        assert!(query.contains("(games: 1, BIOS files: 1)"), "{query}");
+    }
+
+    #[test]
+    fn unpair_removes_the_games_and_bios_files_it_put_on_the_pocket_and_their_record() {
+        let root = signed_in_card();
+        put_tetris_and_its_bios_file(&root, "c1a2");
+        let save = root.path().join("Saves/gb/common/Tetris (World).sav");
+        test_json::write_text(&save, "a save");
+        // Left by cut-off writes: a game copy, and the manifest's.
+        let part = root
+            .path()
+            .join("Assets/gba/common/Metroid.gba.romm-sync.part");
+        test_json::write_text(&part, "half a game");
+        test_json::write_text(&manifest_file(&root, ".tmp"), "{");
+        let mut pocket_sync = romm(HOST);
+        pocket_sync.respond("DELETE", DEVICE, 204, "");
+        let question = play(&root, &mut pocket_sync, &["Options", "Unpair", "Unpair"]);
+        assert_eq!(question, ui::server(&english(), None));
+        assert!(!root.path().join(TETRIS_PATH).exists());
+        assert!(!root.path().join(DMG_BIOS_PATH).exists());
+        assert!(save.is_file());
+        assert!(!part.exists());
+        assert!(!manifest_file(&root, "").exists());
+        assert!(!manifest_file(&root, ".bak").exists());
+        assert!(!manifest_file(&root, ".tmp").exists());
+        assert!(!test_json::file(&root, "server.json").exists());
+        let [games, bios_files] = removed("1", "1");
+        assert_eq!(
+            pocket_sync.lines[2..],
+            [
+                english().get(Key::Unpairing).to_string(),
+                english().get(Key::RemovingFiles).to_string(),
+                games,
+                bios_files,
+                english().get(Key::Unpaired).to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn unpair_removes_a_file_even_when_it_changed_since_it_was_put_on_the_pocket() {
+        let root = signed_in_card();
+        put_tetris_and_its_bios_file(&root, "c1a2");
+        // A patched Tetris, still where the manifest records it.
+        fs::write(root.path().join(TETRIS_PATH), b"a patched game").unwrap();
+        let mut pocket_sync = romm(HOST);
+        pocket_sync.respond("DELETE", DEVICE, 204, "");
+        play(&root, &mut pocket_sync, &["Options", "Unpair", "Unpair"]);
+        assert!(!root.path().join(TETRIS_PATH).exists());
+        let [games, _] = removed("1", "1");
+        assert_logged(&pocket_sync.lines, &games);
+    }
+
+    #[test]
+    fn unpair_with_a_manifest_it_cant_read_leaves_the_files_and_deletes_it() {
+        let root = signed_in_card();
+        put_tetris_and_its_bios_file(&root, "c1a2");
+        test_json::write_text(&manifest_file(&root, ""), "{");
+        test_json::write_text(&manifest_file(&root, ".bak"), "{");
+        let mut pocket_sync = romm(HOST);
+        pocket_sync.respond("DELETE", DEVICE, 204, "");
+        let question = play(&root, &mut pocket_sync, &["Options", "Unpair", "Unpair"]);
+        assert_eq!(question, ui::server(&english(), None));
+        // Said once, before the question, which says the files stay; then only that they did.
+        let unreadable = english().get(Key::ManifestUnreadableAtUnpair).to_string();
+        let left = english().get(Key::FilesLeftOnPocket).to_string();
+        assert_eq!(pocket_sync.lines[..2], [unreadable, ends_early()]);
+        assert_eq!(
+            pocket_sync.lines[4..6],
+            [english().get(Key::Unpairing), &left]
+        );
+        assert!(root.path().join(TETRIS_PATH).is_file());
+        assert!(root.path().join(DMG_BIOS_PATH).is_file());
+        assert!(!manifest_file(&root, "").exists());
+        assert!(!manifest_file(&root, ".bak").exists());
+        assert!(!test_json::file(&root, "server.json").exists());
+    }
+
+    #[test]
+    fn unpair_never_uses_the_manifests_backup() {
+        let root = signed_in_card();
+        put_tetris_and_its_bios_file(&root, "c1a2");
+        fs::remove_file(manifest_file(&root, "")).unwrap();
+        let mut pocket_sync = romm(HOST);
+        pocket_sync.respond("DELETE", DEVICE, 204, "");
+        let asked = play(&root, &mut pocket_sync, &["Options", "Unpair"]);
+        assert_eq!(asked, ui::unpair(&english(), Some(OnPocket::default())));
+        play(&root, &mut pocket_sync, &["Options", "Unpair", "Unpair"]);
+        assert!(root.path().join(TETRIS_PATH).is_file());
+        assert!(!manifest_file(&root, ".bak").exists());
     }
 
     #[test]
@@ -2447,6 +2827,7 @@ mod tests {
             (500, unexpected),
         ] {
             let root = signed_in_card();
+            put_tetris_and_its_bios_file(&root, "c1a2");
             let mut pocket_sync = romm(HOST);
             pocket_sync.respond("DELETE", DEVICE, status, test_error_response("x"));
             let question = play(&root, &mut pocket_sync, &["Options", "Unpair", "Unpair"]);
@@ -2455,6 +2836,8 @@ mod tests {
             let card = Card::new(root.path());
             assert_eq!(card.sign_in(), Ok(Some(card_sign_in())));
             assert_eq!(card.server_host(), Ok(Some(HOST.into())));
+            assert!(card.has(TETRIS_PATH) && card.has(DMG_BIOS_PATH));
+            assert!(manifest_file(&root, "").is_file());
         }
     }
 
@@ -2708,27 +3091,91 @@ mod tests {
     }
 
     #[test]
-    fn sync_now_stops_at_another_devices_games_and_leaves_them_alone() {
+    fn sync_now_asks_about_another_devices_games_before_asking_romm_and_leaves_them_alone() {
         let root = signed_in_card();
-        let tetris = json!({
-            "path": "Assets/gb/common/Tetris (World).gb",
-            "size": 32768,
-            "md5": "982ed5d2b12a0377eb14bcdc4123744e",
-            "romm_file_id": 31,
-            "romm_file_name": "Tetris (World).gb",
-            "romm_file_size": 32768,
-            "romm_file_md5": "982ed5d2b12a0377eb14bcdc4123744e",
-            "source": "file"
-        });
-        let game = json!({"name": "Tetris", "platform": "gb", "files": [tetris], "added_at": "x"});
-        let before =
-            json!({"schema": 1, "revision": 4, "romm_device_id": "b7e9", "games": {"12": game}});
-        test_json::write(&manifest_file(&root, ""), &before);
+        put_tetris_and_its_bios_file(&root, "b7e9");
+        let before = test_json::read(&manifest_file(&root, ""));
         let (question, pocket_sync) = sync_now_on(&root);
-        assert_eq!(question, ui::menu(&english()));
-        let other = english().get(Key::ManifestOtherDevice).to_string();
-        assert_eq!(pocket_sync.lines.last(), Some(&other));
+        assert_eq!(question, ui::other_device_records(&english(), HOST));
+        // Only Connect's heartbeat and sign-in check.
+        assert_eq!(pocket_sync.sent.len(), 2);
         assert_eq!(test_json::read(&manifest_file(&root, "")), before);
+    }
+
+    /// Answers Connect, Sync now, then `answers`, on the card at `root` holding Tetris and its BIOS
+    /// file recorded with another device, `b7e9`. Returns the last question and what Pocket Sync
+    /// saw.
+    fn at_other_device_records(
+        root: &TempDir,
+        answers: &[&str],
+    ) -> (PluginMessage, FakePocketSync) {
+        put_tetris_and_its_bios_file(root, "b7e9");
+        let mut pocket_sync = romm_with_collection();
+        pocket_sync.respond("DELETE", DEVICE, 204, "");
+        let mut all = vec!["Connect", "Sync now"];
+        all.extend_from_slice(answers);
+        let question = play(root, &mut pocket_sync, &all);
+        (question, pocket_sync)
+    }
+
+    #[test]
+    fn pair_as_new_device_on_sync_nows_question_clears_the_records_and_syncs() {
+        let root = signed_in_card();
+        install_core(&root, "gb", &["gb"]);
+        let (question, pocket_sync) = at_other_device_records(&root, &["Pair as new device"]);
+        assert_eq!(question, ui::menu(&english()));
+        assert_logged(&pocket_sync.lines, english().get(Key::RecordsCleared));
+        // Its file is no longer managed, so it's in the way until it's adopted (M3).
+        let in_the_way =
+            english().fill(Key::InTheWay, &[("game", "Tetris"), ("path", TETRIS_PATH)]);
+        assert_logged(&pocket_sync.lines, &in_the_way);
+        let manifest = test_json::read(&manifest_file(&root, ""));
+        assert_eq!(manifest["romm_device_id"], "c1a2");
+        assert_eq!(manifest["games"], json!({}));
+        assert!(root.path().join(TETRIS_PATH).is_file());
+    }
+
+    #[test]
+    fn cancel_on_sync_nows_question_goes_back_to_the_menu_and_changes_nothing() {
+        let root = signed_in_card();
+        let (question, pocket_sync) = at_other_device_records(&root, &["Cancel"]);
+        assert_eq!(question, ui::menu(&english()));
+        let cancelled = english().get(Key::OtherDeviceRecordsCancelled).to_string();
+        assert_eq!(pocket_sync.lines.last(), Some(&cancelled));
+        let manifest = test_json::read(&manifest_file(&root, ""));
+        assert_eq!(manifest["romm_device_id"], "b7e9");
+    }
+
+    #[test]
+    fn unpair_on_sync_nows_question_asks_first_and_unpairs_with_the_saved_sign_in() {
+        let root = signed_in_card();
+        let (asked, _) = at_other_device_records(&root, &["Unpair"]);
+        let counted = Some(TETRIS_AND_ITS_BIOS_FILE);
+        assert_eq!(asked, ui::unpair_new_device(&english(), counted));
+        let (question, _) = at_other_device_records(&root, &["Unpair", "Cancel"]);
+        assert_eq!(question, ui::other_device_records(&english(), HOST));
+        let (question, pocket_sync) = at_other_device_records(&root, &["Unpair", "Unpair"]);
+        assert_eq!(question, ui::server(&english(), None));
+        let deleted = pocket_sync.sent.last().unwrap();
+        assert_eq!((deleted.method, deleted.url.as_str()), ("DELETE", DEVICE));
+        assert_eq!(
+            deleted.headers,
+            [("Authorization", "Bearer rmm_saved".to_string())]
+        );
+        assert!(!root.path().join(TETRIS_PATH).exists());
+        assert!(!manifest_file(&root, "").exists());
+    }
+
+    #[test]
+    fn unpair_on_sync_nows_question_that_romm_refuses_goes_back_to_the_menu() {
+        let root = signed_in_card();
+        put_tetris_and_its_bios_file(&root, "b7e9");
+        let mut pocket_sync = romm_with_collection();
+        pocket_sync.respond("DELETE", DEVICE, 403, test_error_response("Forbidden"));
+        let answers = ["Connect", "Sync now", "Unpair", "Unpair"];
+        let question = play(&root, &mut pocket_sync, &answers);
+        assert_eq!(question, ui::menu(&english()));
+        assert!(root.path().join(TETRIS_PATH).is_file());
     }
 
     #[test]
@@ -3056,10 +3503,9 @@ mod tests {
     /// RomM's firmware file `id` on RomM system 3, `gb`, named `name`, holding `bytes` that have
     /// SHA-1 `sha1`.
     fn firmware_file(id: u64, name: &str, bytes: &[u8], sha1: &str) -> extism_pdk::json::Value {
-        use md5::{Digest, Md5};
         json!({
             "id": id, "platform_id": 3, "file_name": name, "file_size_bytes": bytes.len(),
-            "md5_hash": format!("{:x}", Md5::digest(bytes)), "sha1_hash": sha1
+            "md5_hash": crate::hash::md5(bytes), "sha1_hash": sha1
         })
     }
 
@@ -3685,7 +4131,8 @@ mod tests {
     fn unpair_in_settings_asks_first_and_cancel_goes_back_to_settings() {
         let root = signed_in_card();
         let (asked, _) = in_settings(&root, &["Unpair"]);
-        assert_eq!(asked, ui::unpair_from_settings(&english()));
+        let nothing = Some(OnPocket::default());
+        assert_eq!(asked, ui::unpair_from_settings(&english(), nothing));
         let (question, pocket_sync) = in_settings(&root, &["Unpair", "Cancel"]);
         assert_eq!(question, settings_with(Setting::usual));
         assert!(pocket_sync.sent.iter().all(|sent| sent.method != "DELETE"));

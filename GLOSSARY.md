@@ -29,7 +29,7 @@ What pairing gives the Pocket: a token, saved as `api_key` in `server.json`, tha
 _Avoid_: login, credentials, session
 
 **Unpair**:
-Undoing pairing: deleting the Pocket's device in RomM, which ends its sign-in, then removing the games and BIOS files RomM Sync put on the Pocket and deleting `server.json`. The Pocket keeps its ID and its saves.
+Undoing pairing: deleting the Pocket's device in RomM, which ends its sign-in, then removing the games and BIOS files RomM Sync put on the Pocket, its manifest and `server.json`. The Pocket keeps its ID and its saves.
 _Avoid_: sign out, reset, forget
 
 ### What goes on the Pocket
@@ -73,7 +73,7 @@ The record on the Pocket of every file the plugin put there, and the last-synced
 _Avoid_: index, database, state file
 
 **Managed file**:
-A file on the Pocket that is in the manifest and still matches it. The only kind of file the plugin replaces or deletes.
+A file on the Pocket that the manifest records, at the path it records. The only kind of file the plugin replaces or deletes.
 _Avoid_: owned file, synced file
 
 **Adopt**:
