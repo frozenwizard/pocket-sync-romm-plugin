@@ -84,6 +84,16 @@ impl Setting {
     }
 }
 
+/// The Pocket collection saved in `romm-sync/server.json`: the RomM collection whose games belong
+/// on the Pocket (Architecture §7.1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PocketCollection {
+    /// RomM's ID for it. Every lookup is by ID, so it can be renamed in RomM.
+    pub id: u64,
+    /// Its name when it was chosen, or last synced, for the log.
+    pub name: String,
+}
+
 /// The Pocket's ID: a random UUID, kept in `romm-sync/device.json`. RomM knows the Pocket by it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PocketId(Uuid);
@@ -289,6 +299,52 @@ impl Card {
         Ok(file
             .and_then(|file| file.get(setting.field())?.as_bool())
             .unwrap_or(setting.usual()))
+    }
+
+    /// The Pocket collection, from `collection` in `romm-sync/server.json`. `None` when there's
+    /// none, or it isn't an object with a whole-number `id`, so the user is asked for one. Its
+    /// name is empty when `name` is missing or isn't text.
+    pub fn pocket_collection(&self) -> Result<Option<PocketCollection>, FileError> {
+        let file = self.read::<Map<String, Value>>(SERVER_FILE)?;
+        let saved = file
+            .as_ref()
+            .and_then(|file| file.get("collection")?.as_object());
+        let Some(id) = saved.and_then(|saved| saved.get("id")?.as_u64()) else {
+            return Ok(None);
+        };
+        let name = saved.and_then(|saved| saved.get("name")?.as_str());
+        Ok(Some(PocketCollection {
+            id,
+            name: name.unwrap_or_default().into(),
+        }))
+    }
+
+    /// Saves `collection` as the Pocket collection in `romm-sync/server.json`, keeping the rest of
+    /// the file. While it's the same collection, as when it was renamed in RomM, the fields in
+    /// `collection` the plugin doesn't know are kept too; another collection starts afresh, since
+    /// they were about the old one. One that can't be read is left alone.
+    pub fn save_pocket_collection(&self, collection: &PocketCollection) -> Result<(), FileError> {
+        self.change_server_file(|file| {
+            let mut saved = match file.remove("collection") {
+                Some(Value::Object(saved))
+                    if saved.get("id").and_then(Value::as_u64) == Some(collection.id) =>
+                {
+                    saved
+                }
+                _ => Map::new(),
+            };
+            saved.insert("id".into(), collection.id.into());
+            saved.insert("name".into(), collection.name.clone().into());
+            file.insert("collection".into(), Value::Object(saved));
+        })
+    }
+
+    /// Removes the Pocket collection from `romm-sync/server.json`, keeping the rest of the file, so
+    /// the next Connect asks for one. One that can't be read is left alone.
+    pub fn forget_pocket_collection(&self) -> Result<(), FileError> {
+        self.change_server_file(|file| {
+            file.remove("collection");
+        })
     }
 
     /// Sets `setting` in `romm-sync/server.json` to `on`, keeping the rest of the file. One that
@@ -1071,6 +1127,88 @@ mod tests {
             test_json::write(&server_file(&root), &json!({"copy_bios_files": value}));
             assert_eq!(card.setting(Setting::BiosFiles), Ok(copied), "{value}");
         }
+    }
+
+    #[test]
+    fn the_pocket_collection_is_read_from_server_json_when_it_has_an_id() {
+        let root = test_card();
+        let card = Card::new(root.path());
+        assert_eq!(card.pocket_collection(), Ok(None));
+        let favourites = PocketCollection {
+            id: 3,
+            name: "Favourites".into(),
+        };
+        for (collection, read) in [
+            (
+                json!({"id": 3, "name": "Favourites"}),
+                Some(favourites.clone()),
+            ),
+            (
+                json!({"id": 3}),
+                Some(PocketCollection {
+                    id: 3,
+                    name: "".into(),
+                }),
+            ),
+            (json!({"name": "Favourites"}), None),
+            (json!({"id": "3", "name": "Favourites"}), None),
+            (json!(3), None),
+            (json!(null), None),
+        ] {
+            test_json::write(&server_file(&root), &json!({"collection": collection}));
+            assert_eq!(card.pocket_collection(), Ok(read), "{collection}");
+        }
+    }
+
+    #[test]
+    fn the_pocket_collection_is_saved_and_forgotten_keeping_the_rest_of_server_json() {
+        let root = test_card();
+        let card = Card::new(root.path());
+        let by_hand = json!({"host": "https://romm.example.com", "api_key": "rmm_x", "mine": 1});
+        test_json::write(&server_file(&root), &by_hand);
+        let favourites = PocketCollection {
+            id: 3,
+            name: "Favourites".into(),
+        };
+        card.save_pocket_collection(&favourites).unwrap();
+        assert_eq!(
+            test_json::read(&server_file(&root)),
+            json!({
+                "schema": 1,
+                "host": "https://romm.example.com",
+                "api_key": "rmm_x",
+                "mine": 1,
+                "collection": {"id": 3, "name": "Favourites"}
+            })
+        );
+        assert_eq!(card.pocket_collection(), Ok(Some(favourites)));
+        card.forget_pocket_collection().unwrap();
+        let server = test_json::read(&server_file(&root));
+        assert!(server["collection"].is_null(), "{server}");
+        assert_eq!(server["api_key"], "rmm_x");
+    }
+
+    #[test]
+    fn a_renamed_pocket_collection_keeps_its_other_fields_and_another_starts_afresh() {
+        let root = test_card();
+        let card = Card::new(root.path());
+        let by_hand = json!({"collection": {"id": 7, "name": "Analogue Pocket", "note": "mine"}});
+        test_json::write(&server_file(&root), &by_hand);
+        let renamed = PocketCollection {
+            id: 7,
+            name: "Pocket games".into(),
+        };
+        card.save_pocket_collection(&renamed).unwrap();
+        let server = test_json::read(&server_file(&root));
+        let kept = json!({"id": 7, "name": "Pocket games", "note": "mine"});
+        assert_eq!(server["collection"], kept);
+        let another = PocketCollection {
+            id: 3,
+            name: "Favourites".into(),
+        };
+        card.save_pocket_collection(&another).unwrap();
+        let server = test_json::read(&server_file(&root));
+        assert_eq!(server["collection"], json!({"id": 3, "name": "Favourites"}));
     }
 
     #[test]

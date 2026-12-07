@@ -353,11 +353,13 @@ RomP downloads one file at a time with its own `file_ids`, resuming with `Range`
   - `created_at`, `updated_at`;
   - `path_cover_small`, `path_cover_large`.
 - **`GET /api/collections/smart`** → `SmartCollectionSchema` (adds `filter_criteria`, `filter_summary`). **`GET /api/collections/virtual?type=…`** → `VirtualCollectionSchema`, whose `id` is a string, not a number.
-- **`GET /api/collections/{id}`** → one `CollectionSchema`. The plugin uses its `rom_ids` and `updated_at` as a quick check for changes.
+- **`GET /api/collections/{id}`** → one `CollectionSchema`, or `404` when the user can't see it (deleted, or another user's private one). The plugin reads the Pocket collection this way, and can use its `rom_ids` and `updated_at` as a quick check for changes.
+- **Whose:** `GET /api/collections` returns the user's own collections and other users' public ones (`CollectionSchema.for_user`: `c.user_id == user_id or c.is_public`). A client tells them apart by `user_id`. Without `me.read`, the user's ID comes from the device: `GET /api/devices/{device_id}` returns `DeviceSchema`, which includes `user_id` (`endpoints/responses/device/__init__.py`, checked on `master` 2026-12-06).
 - **`POST /api/collections`** takes a **multipart form**, not JSON:
   - Query string: `is_public` and `is_favorite`.
   - Form fields: `name` (plus optional `description`, `url_cover`, and an `artwork` file).
   - Returns the new `CollectionSchema`.
+  - `409` when the user already has a collection with that name (`add_collection` in `endpoints/collections.py`). The check is a database lookup by name, so on MariaDB, which RomM's example setup uses, it ignores capitals: "analogue pocket" takes the name "Analogue Pocket". `name` is a `Form` field, so the body could be URL-encoded too; the plugin sends multipart.
 
   ```
   POST /api/collections?is_public=false&is_favorite=false

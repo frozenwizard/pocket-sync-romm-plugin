@@ -32,10 +32,21 @@
     "settings": "Settings",
     "exit": "Exit"
   },
+  "sentence_separator": " ",
+  "collection": {
+    "query": "Which of your RomM collections should this Pocket mirror? The games in it are copied onto the Pocket.",
+    "now": "It mirrors {collection} now.",
+    "page": "Page {page} of {pages}.",
+    "use_analogue_pocket": "Use \"Analogue Pocket\"",
+    "more": "More…",
+    "previous": "Previous"
+  },
   "settings": {
     "query": "What would you like to change? {values}",
     "value": "{setting}: {state}.",
-    "separator": " ",
+    "change_collection": "Change collection",
+    "collection": "Collection: {collection}.",
+    "no_collection": "none chosen",
     "games_without_core": {
       "name": "Games without a core",
       "query": "Games for a platform no core on this Pocket plays: {now}. Skip them, or copy them anyway, ready for when a core is installed?",
@@ -100,8 +111,14 @@
     "unpair_no_device": "RomM has no device with the ID in romm-sync/server.json for this sign-in, so the Pocket can't be unpaired. Nothing has changed on the Pocket. Delete this Pocket's device in RomM, then delete romm-sync/server.json on the card.",
     "server_file_not_deleted": "This Pocket's device is deleted in RomM, but romm-sync/server.json couldn't be deleted from the card. Delete it by hand.",
     "reading_collection": "Reading the {collection} collection on {host}…",
-    "no_collection": "{host} has no collection named {collection}. Make it in RomM, add games to it, then sync again.",
+    "collection_gone": "{host} no longer has the {collection} collection this Pocket mirrors: it was deleted, or you can't see it any more. Choose another.",
     "collection_games": "Games in {collection}: {count}",
+    "reading_collections": "Reading your collections on {host}…",
+    "all_collections_listed": "RomM didn't say which collections are yours, which needs {permissions}, so every collection you can see is listed.",
+    "creating_collection": "Creating the {collection} collection on {host}…",
+    "collection_chosen": "This Pocket now mirrors the {collection} collection.",
+    "collection_not_saved": "Couldn't save the collection to romm-sync/server.json on the card.",
+    "collection_exists": "{host} says you already have a collection named {collection}, maybe spelled with other capitals, so RomM Sync reads your collections again. If it's in the list, choose it there.",
     "manifest_unreadable": "romm-sync/manifest.json on the card, RomM Sync's record of the games it put on this Pocket, can't be read, and there's no backup of it RomM Sync can use, so nothing was synced. Fix the problem below, or delete romm-sync/manifest.json and manifest.json.bak: RomM Sync then leaves the games already on the Pocket alone.",
     "manifest_backup_unreadable": "romm-sync/manifest.json, RomM Sync's record of the games it put on this Pocket, is missing from the card, and its backup, manifest.json.bak, can't be read, so nothing was synced. Fix the problem below in manifest.json.bak, or delete it: RomM Sync then leaves the games already on the Pocket alone.",
     "manifest_from_backup": "romm-sync/manifest.json on the card is missing or can't be read, so RomM Sync is using its backup, manifest.json.bak.",
