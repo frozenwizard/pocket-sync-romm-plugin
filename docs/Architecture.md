@@ -140,6 +140,10 @@ The card is the whole record: any computer that syncs the Pocket sees the same P
 5. **Pair:** start pairing with the Pocket ID and the name "Analogue Pocket", log the approval link and code, open RomM's approval page (`open_url`), and poll every 2 seconds until it's approved, denied or expired ([8.1](#81-pairing)). The approver can rename the device on that page. A denial, an expired code or a failed request offers Connect again.
 6. **Save the sign-in:** if `server.json` has no RomM device ID, or has the one pairing returned, save the token as `api_key` and the device ID as `romm_device_id` there. A different ID means pairing gave the Pocket a new device: ask **Pair as new device**, **Unpair** or **Cancel** before saving anything ([13](#13-safety-rules), rule 8). Once saved, check the granted permissions against the ones requested and say which features are off if any were left out.
 7. **Choose the Pocket collection:** offer **Use "Analogue Pocket"** (created if it doesn't exist) or the user's other regular collections as buttons. Smart and virtual collections are never listed. Save the choice as `collection` in `server.json`.
+   - The user's collections are those whose `user_id` is the Pocket's device's (`GET /api/devices/{romm_device_id}`). Other users' public collections are left out: Install on device (M6) adds games to the Pocket collection, which only its owner can do. Without `devices.read` the plugin can't tell, so it lists every collection the user can see and says why. When the collections can't be read, the log says why and the question isn't asked: it goes back where it was asked from (below), or to Connect, which pairs again, when RomM rejects the sign-in.
+   - **Use "Analogue Pocket"** comes first and takes the user's collection of that name, or makes it in RomM when there's none (`POST /api/collections`, private); RomM refusing (`collections.write` not granted) is logged and the question asked again. The name is matched without regard to capitals, as RomM's database checks a name already taken. Without `devices.read`, only a private "Analogue Pocket" is surely the user's, since only its owner can see it; a public one stays in the list for the user to pick. When RomM answers that the user has one already (`409`), as it can then, the log says so and the collections are read again. The other collections follow, by name, 8 a page, with **Previous** and **More…** between pages, then **Back**. A collection whose name is empty, another's too, or one of those buttons' labels gets its ID added (`Favourites (#3)`), since Pocket Sync sends back only the label.
+   - The question is asked when Connect finds no `collection`, from Settings' **Change collection**, and by Sync now when RomM no longer has the saved one (deleted, or no longer the user's to see). **Back** goes back where it was asked: the first question (**Connect**, **Options**, **Exit**), Settings, or the menu; nothing is saved. A choice is saved and logged, then goes to the menu, or back to Settings.
+   - A `server.json` that can't be written ends the run, as the sign-in does.
 8. Offer **Sync now**.
 
 Once `server.json` exists, a run starts with **Connect**, **Options** and **Exit**. Connect runs the heartbeat check (step 4), checks the saved sign-in by reading the Pocket's device (`GET /api/devices/{romm_device_id}`), pairs if there's no sign-in or RomM rejects it (steps 5 and 6), saying the sign-in expired or the Pocket's device was deleted in RomM, asks for a collection if there's none (step 7), and shows the menu. Options is described in [5.5](#55-options-and-settings).
@@ -187,18 +191,17 @@ Whichever copy isn't chosen is kept ([10.5](#105-conflicts-and-keeping-the-other
 - **Pocket name** (later): the name RomM shows for this Pocket's device, "Analogue Pocket" until it's changed here or on RomM's approval page.
 
 The menu's **Settings**, once connected, offers:
-- **Change collection:** pick another regular collection. The next sync plans the difference, with the usual confirmation before removals.
+- **Change collection:** pick another regular collection, with the question in [5.1](#51-first-run-with-a-pocket), step 7. The next sync plans the difference, with the usual confirmation before removals; until removals come (M3), the old collection's games stay on the Pocket.
 - **Games without a core:** **Skip them**, or **Copy anyway**, saved as `copy_games_without_core` in `server.json` ([9.1](#91-systems)).
 - **Zips RomM didn't list:** **Skip them**, or **Look inside**, saved as `unzip_unlisted_zips` in `server.json` ([9.2](#92-choosing-what-to-copy)).
 - **BIOS files:** **Copy them**, or **Skip them**, saved as `copy_bios_files` in `server.json` ([9.5](#95-bios-files)).
 - **Unpair:** the same as in Options, except where it goes back to when it doesn't unpair. Cancel, a Pocket that's no longer paired, and a device RomM doesn't delete for another reason come back to Settings. A server that can't be used, or a sign-in RomM rejects, goes to the first question (**Connect**, **Options**, **Exit**) instead: the log then says to check the address in Options or to connect again, and Settings reaches neither.
 - **Back** to the menu.
 
-Settings' question says each setting's value ("BIOS files: copied."), and has a button for each. A setting's button asks its own question, saying its value, with a button for each value, the usual one first, and **Back**. The answer is saved in `server.json` at once, keeping the rest of the file, and logged ("BIOS files: now skipped."), then Settings is shown again. Choosing the value a setting already has changes nothing, so a setting the file leaves out keeps following its usual value. A `server.json` that can't be read ends the run, as anywhere else; one that can't be written is logged, and the setting stays as it was. Each setting has its own words in the locale files, and so does the space between the values in Settings' question, since languages word and join them differently.
+Settings' question says which collection the Pocket mirrors ("Collection: Favourites.") and each setting's value ("BIOS files: copied."), and has a button for each. A setting's button asks its own question, saying its value, with a button for each value, the usual one first, and **Back**. The answer is saved in `server.json` at once, keeping the rest of the file, and logged ("BIOS files: now skipped."), then Settings is shown again. Choosing the value a setting already has changes nothing, so a setting the file leaves out keeps following its usual value. A `server.json` that can't be read ends the run, as anywhere else; one that can't be written is logged, and the setting stays as it was. Each setting has its own words in the locale files, and so does the space between the values in Settings' question, since languages word and join them differently.
 
 The log's lines about a setting point to Settings, not to `server.json`: "BIOS files aren't copied, as set in Settings (BIOS files: skipped).", and a game skipped for a zip RomM didn't list says to choose **Zips RomM didn't list**, then **Look inside**.
 
-Built so far: all but **Change collection**, which comes with choosing the Pocket collection ([5.1](#51-first-run-with-a-pocket), step 7). Until then, Sync now reads the collection named "Analogue Pocket".
 
 ## 6. Components
 
@@ -267,7 +270,7 @@ Every file has a `schema` number, so a later plugin can tell an older file. `dev
 - `api_key` is the client token from pairing. `romm_device_id` is RomM's ID for this Pocket's device, returned by pairing. It says which RomM server the manifest's IDs belong to: pairing with a different server, or after the device was deleted in RomM, gives a different device ID ([13](#13-safety-rules), rule 8).
 - Connect checks the sign-in each time. When either field is missing, `api_key` holds a space or a line break (which can't be sent), or RomM rejects it (expired, revoked, its device deleted, or from another server), the Pocket pairs again.
 - The permissions granted and the token's expiry aren't stored. RomM narrows a token's permissions to whatever its user's role allows at the time, so a saved list could be wrong, and Connect's check catches an expired token.
-- `collection` is the Pocket collection.
+- `collection` is the Pocket collection: RomM's `id` for it, which every lookup uses, and its `name` for the log. Sync now reads it by ID (`GET /api/collections/{id}`), and saves the name again when it was renamed in RomM, keeping the other fields in `collection`; choosing another collection writes it afresh, since those fields were about the old one. One that's missing, or isn't an object with a whole-number `id`, is asked for again (5.1, step 7).
 - `copy_games_without_core`, when `true`, copies games whose platform has no core installed too ([9.1](#91-systems)). Missing or anything else means `false`.
 - `unzip_unlisted_zips`, when `true`, downloads zips RomM didn't list the contents of and looks inside them ([9.2](#92-choosing-what-to-copy), step 4). Missing or anything else means `false`, and those games are skipped.
 - `copy_bios_files` copies the BIOS files the Pocket's games need from RomM's firmware ([9.5](#95-bios-files)) unless it's `false`. Missing or anything else means `true`. When it's `false`, BIOS files already copied stay on the card.
@@ -355,11 +358,12 @@ Permissions requested when pairing, covering every planned milestone so nobody h
 | Start pairing | `POST /api/auth/device/init` `{client_device_identifier, name, client, platform, client_version, requested_scopes}` → `device_code`, `user_code`, `verification_path`, `verification_path_complete`, `expires_in`, `interval` | none (rate-limited) |
 | Finish pairing | `POST /api/auth/device/token` `{device_code}` → `access_token`, `device_id`, `scopes`, `expires_at` | none |
 | Check the sign-in on Connect | `GET /api/devices/{device_id}` | `devices.read`; a `403` still means signed in |
+| The user whose collections are offered | `GET /api/devices/{device_id}` → `user_id` | `devices.read`; without it every visible collection is offered |
 | Unpair | `DELETE /api/devices/{device_id}` (only the device's own token); RomM deletes the device's tokens with it | `devices.write` |
 | Systems | `GET /api/platforms` | `platforms.read` |
 | List collections | `GET /api/collections` (regular only are offered) | `collections.read` |
-| One collection (quick change check) | `GET /api/collections/{id}` → `rom_ids`, `updated_at` | `collections.read` |
-| Create the Pocket collection | `POST /api/collections` | `collections.write` |
+| The Pocket collection, on Sync now; later also a quick change check | `GET /api/collections/{id}` (`404` when it's gone) → `name`, `rom_ids`, `updated_at` | `collections.read` |
+| Create the Pocket collection | `POST /api/collections?is_public=false&is_favorite=false`, multipart field `name`; `409` when the user has one of that name | `collections.write` |
 | Games in the collection | `GET /api/roms?collection_id=…&with_files=true&limit=…&offset=…`, optionally `&updated_after=…` | `roms.read` |
 | One game | `GET /api/roms/{id}` | `roms.read` |
 | Read RomM's region order | `GET /api/config` (`SCAN_REGION_PRIORITY`), without the sign-in | none |
@@ -506,7 +510,10 @@ Some cores won't play a game without a BIOS file, such as jotego's Neo Geo Pocke
 8. **Never removed by a sync:** not when RomM no longer has the file, the core is uninstalled or `copy_bios_files` turns `false`, since a core may still need it. Only Unpair removes the BIOS files the plugin put on the Pocket, and its question counts them ([5.5](#55-options-and-settings)). Pair as new device clears their records ([13](#13-safety-rules), rule 8). (M3) Adopting and updates apply to them as to games: an identical file already at the path is recorded, and one whose RomM file changed is replaced.
 9. **Permissions:** `firmware.read`, and `platforms.read` for the name match. When RomM refuses the firmware list, the log says copying BIOS files is off, and the games sync as usual.
 
-Built so far (M2): all of the above except what's marked M3, and Unpair removing BIOS files, which comes with Unpair removing games.
+Built so far (M2): all of the above except what's marked M3, and:
+- Unpair removing BIOS files, which comes with Unpair removing games.
+- Pair as new device clearing their records, which comes with clearing the games' (§13, rule 8).
+- Games of a collection the Pocket no longer mirrors, which stay on the card until M3 removes them: they don't count in step 1 yet, so a BIOS file only they need isn't copied. Deferred: once M3 removes such games, only games recorded but kept back (a skipped save conflict) are left to count.
 
 ## 10. Save sync
 
@@ -622,15 +629,19 @@ start ──► Check card, Pocket ID ──► [no server.json] ──Text─�
                                 └─► [server.json] ──Choice──► Connect / Options / Exit
 Options ──► Change server address ──Text──► Connect
         └─► Unpair ──Choice──► Heartbeat ──► Delete the device in RomM ──► Delete server.json ──Text──► Connect
-Connect ──► Heartbeat ──► Sign-in check ──► [none, or rejected] Pair ──► [no collection] ──Choice──► Menu
+Connect ──► Heartbeat ──► Sign-in check ──► [none, or rejected] Pair ──► [no collection] ──Choice──► Collection
                                                                      └─► [new device] ──Choice──► New device
-New device ──► Pair as new device ──► [no collection] ──Choice──► Menu
+New device ──► Pair as new device ──► Forget the collection ──Choice──► Collection
            └─► Unpair ──Choice──► Heartbeat ──► Delete the new device in RomM ──► Delete server.json ──Text──► Connect
                       └─► Cancel ──Choice──► New device
            └─► Cancel ──Choice──► Connect / Options / Exit
-Menu ──Sync now──► (M6 Claim) ──► Plan ──► Saves ──Choice per conflict──► Confirm ──Choice──►
-       Transfer ──► New-game saves ──► (M6 Report) ──► Finish ──► Menu
-Menu ──Settings──► Change collection (later)
+Collection ──► a collection, or Use "Analogue Pocket" (made if missing) ──► save ──► Menu, or Settings
+           └─► More… / Previous ──Choice──► Collection
+           └─► Back ──► where it was asked: Connect / Options / Exit, Settings, or Menu
+Menu ──Sync now──► [no collection, or RomM no longer has it] ──Choice──► Collection
+                └─► (M6 Claim) ──► Plan ──► Saves ──Choice per conflict──► Confirm ──Choice──►
+                    Transfer ──► New-game saves ──► (M6 Report) ──► Finish ──► Menu
+Menu ──Settings──► Change collection ──Choice──► Collection
                 └─► a setting ──Choice──► [its value changed] save ──► Settings
                 └─► Unpair ──Choice──► Heartbeat ──► Delete the device in RomM ──► Delete server.json ──Text──► Connect
                                └─► [Cancel, not paired, device not deleted] ──► Settings
@@ -651,7 +662,7 @@ Menu ──Exit──► Exit
 6. **Saves are never lost.** The copy not chosen in a conflict is kept ([10.5](#105-conflicts-and-keeping-the-other-copy)), every card save the plugin replaces or deletes is backed up in `host/backups/`, and saves of removed games stay on the card.
 7. **Card full:** stop the transfer, delete the current `.part`, write the manifest, and say how much was left. (M6) Waiting install requests stay unreported.
 8. **New device:** a RomM device ID from pairing that differs from the one in `server.json` means the Pocket's device was deleted in RomM, or the address points at a different RomM server; the plugin can't tell which. It saves nothing until the user chooses:
-   - **Pair as new device** saves the new sign-in and starts fresh with it. (M2) `collection` is cleared and the manifest's game and BIOS file records are cleared (the files become unmanaged and are never deleted), so matching files are adopted again on the next plan.
+   - **Pair as new device** saves the new sign-in and starts fresh with it. `collection` is cleared first, so the collection is asked for again, and a run cut off between the two never syncs the old server's collection ID with the new sign-in. (M2) The manifest's game and BIOS file records are cleared (the files become unmanaged and are never deleted), so matching files are adopted again on the next plan. Not built yet: until it is, the manifest keeps the old device's ID, so Sync now stops at it, as the last bullet below says, and the log says to delete `manifest.json` and `manifest.json.bak`. `save_pairing` in `plugin/src/flow.rs` says how to build it.
    - **Unpair** asks first, then unpairs as Options does ([5.5](#55-options-and-settings)) with the new sign-in, so it deletes the new device in RomM. Cancel on that question comes back to this one.
    - **Cancel** saves nothing and offers Connect again. The new device stays in RomM, and the next Connect asks again.
    - (M2) A manifest whose `romm_device_id` differs from `server.json`'s (a run cut off before the manifest was cleared, or a hand edit) gets the same question, with the sign-in in `server.json`. Nothing syncs until the user chooses. A manifest with no games and no BIOS files has nothing to mix up, so it takes `server.json`'s device ID instead.

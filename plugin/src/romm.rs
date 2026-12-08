@@ -150,10 +150,37 @@ impl From<RequestError> for ListError {
 
 /// A regular collection in RomM: the user's own, or another user's public one. Keeps only what the
 /// plugin reads.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Collection {
     pub id: u64,
     pub name: String,
+    /// The RomM user it belongs to.
+    #[serde(default)]
+    pub user_id: Option<u64>,
+    /// Whether every user can see it. Only its owner sees one that isn't.
+    #[serde(default)]
+    pub is_public: bool,
+}
+
+/// Why RomM didn't create a collection.
+#[derive(Debug, PartialEq)]
+pub enum CreateError {
+    /// The user already has a collection with that name. RomM compares names without regard to
+    /// capitals, as its database does.
+    NameTaken,
+    Refused(ListError),
+}
+
+impl From<RequestError> for CreateError {
+    fn from(error: RequestError) -> Self {
+        CreateError::Refused(error.into())
+    }
+}
+
+/// The Pocket's device, as far as the plugin reads it.
+#[derive(Deserialize)]
+struct Device {
+    user_id: u64,
 }
 
 /// A game in a collection, with its files. Keeps only the fields syncing needs.
@@ -389,6 +416,59 @@ pub fn collections(
 ) -> Result<Vec<Collection>, ListError> {
     let request = Request::get(base.api(&["collections"])).with_bearer(sign_in.api_key());
     get_list(pocket_sync, &request)
+}
+
+/// Collection `id`, or `None` when `sign_in`'s user can't see it, as when it was deleted.
+pub fn collection(
+    pocket_sync: &mut impl PocketSync,
+    base: &BaseUrl,
+    sign_in: &SignIn,
+    id: u64,
+) -> Result<Option<Collection>, ListError> {
+    let id = id.to_string();
+    let request = Request::get(base.api(&["collections", &id])).with_bearer(sign_in.api_key());
+    match get_list(pocket_sync, &request) {
+        Err(ListError::Request(RequestError::Unexpected(404))) => Ok(None),
+        read => read.map(Some),
+    }
+}
+
+/// Creates a private collection named `name` for `sign_in`'s user, and returns it.
+pub fn create_collection(
+    pocket_sync: &mut impl PocketSync,
+    base: &BaseUrl,
+    sign_in: &SignIn,
+    name: &str,
+) -> Result<Collection, CreateError> {
+    let query = [("is_public", "false"), ("is_favorite", "false")];
+    let url = base.api_with_query(&["collections"], &query);
+    let request = Request::post_form(url, &[("name", name)]).with_bearer(sign_in.api_key());
+    let response = send(pocket_sync, &request)?;
+    match response.status {
+        200..=299 => Ok(parse(&response)?),
+        401 => Err(CreateError::Refused(ListError::Rejected)),
+        403 => Err(CreateError::Refused(ListError::NotAllowed)),
+        409 => Err(CreateError::NameTaken),
+        status => Err(RequestError::Unexpected(status).into()),
+    }
+}
+
+/// The RomM user `sign_in` acts as: the user of the Pocket's device, which owns the collections
+/// the Pocket may mirror. `None` when pairing didn't grant `devices.read`.
+pub fn signed_in_user(
+    pocket_sync: &mut impl PocketSync,
+    base: &BaseUrl,
+    sign_in: &SignIn,
+) -> Result<Option<u64>, ListError> {
+    let request =
+        Request::get(base.api(&["devices", sign_in.device_id()])).with_bearer(sign_in.api_key());
+    match get_list::<Device>(pocket_sync, &request) {
+        Ok(device) => Ok(Some(device.user_id)),
+        Err(ListError::NotAllowed) => Ok(None),
+        // RomM hides another device's ID from a token bound to one device as a 404.
+        Err(ListError::Request(RequestError::Unexpected(404))) => Err(ListError::Rejected),
+        Err(error) => Err(error),
+    }
 }
 
 /// RomM's region order, `scan.priority.region` in its `config.yml`, most wanted first, such as
@@ -1055,6 +1135,106 @@ mod tests {
         assert_eq!(downloaded, Ok(Some(b"the BIOS".to_vec())));
         let downloaded = download_firmware(&mut pocket_sync, &base, &sign_in, &file);
         assert_eq!(downloaded, Ok(None));
+    }
+
+    #[test]
+    fn one_collection_is_read_by_its_id() {
+        let mut pocket_sync = FakePocketSync::default();
+        let url = "https://romm.example.com/api/collections/7";
+        let body = r#"{"id": 7, "name": "Analogue Pocket", "user_id": 1, "rom_ids": [12]}"#;
+        pocket_sync.respond("GET", url, 200, body);
+        pocket_sync.respond("GET", url, 404, test_error_response("Collection not found"));
+        let base = base("https://romm.example.com");
+        let sign_in = test_sign_in("rmm_secret");
+        let pocket = Collection {
+            id: 7,
+            name: "Analogue Pocket".into(),
+            user_id: Some(1),
+            is_public: false,
+        };
+        assert_eq!(
+            collection(&mut pocket_sync, &base, &sign_in, 7),
+            Ok(Some(pocket))
+        );
+        assert_eq!(collection(&mut pocket_sync, &base, &sign_in, 7), Ok(None));
+    }
+
+    #[test]
+    fn a_collection_is_created_with_a_multipart_form() {
+        let mut pocket_sync = FakePocketSync::default();
+        let url = "https://romm.example.com/api/collections?is_public=false&is_favorite=false";
+        let body = r#"{"id": 11, "name": "Analogue Pocket", "user_id": 1}"#;
+        pocket_sync.respond("POST", url, 200, body);
+        let base = base("https://romm.example.com");
+        let created = create_collection(
+            &mut pocket_sync,
+            &base,
+            &test_sign_in("rmm_secret"),
+            "Analogue Pocket",
+        );
+        assert_eq!(created.map(|collection| collection.id), Ok(11));
+        let sent = &pocket_sync.sent[0];
+        let content_type = &sent.headers[0];
+        assert_eq!(content_type.0, "Content-Type");
+        let boundary = content_type
+            .1
+            .strip_prefix("multipart/form-data; boundary=")
+            .unwrap();
+        let form = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\n\
+             Analogue Pocket\r\n--{boundary}--\r\n"
+        );
+        assert_eq!(String::from_utf8(sent.body.clone().unwrap()).unwrap(), form);
+        assert_eq!(
+            sent.headers[1],
+            ("Authorization", "Bearer rmm_secret".into())
+        );
+    }
+
+    #[test]
+    fn romm_may_refuse_to_create_a_collection() {
+        for (status, refused) in [
+            (401, CreateError::Refused(ListError::Rejected)),
+            (403, CreateError::Refused(ListError::NotAllowed)),
+            (409, CreateError::NameTaken),
+            (
+                500,
+                CreateError::Refused(RequestError::Unexpected(500).into()),
+            ),
+        ] {
+            let mut pocket_sync = FakePocketSync::default();
+            let url = "https://romm.example.com/api/collections?is_public=false&is_favorite=false";
+            pocket_sync.respond("POST", url, status, test_error_response("x"));
+            let base = base("https://romm.example.com");
+            let sign_in = test_sign_in("rmm_secret");
+            let created = create_collection(&mut pocket_sync, &base, &sign_in, "Analogue Pocket");
+            assert_eq!(created, Err(refused), "{status}");
+        }
+    }
+
+    #[test]
+    fn the_signed_in_user_is_read_from_the_pockets_device() {
+        let url = "https://romm.example.com/api/devices/c1a2";
+        for (status, body, user) in [
+            (
+                200,
+                r#"{"id": "c1a2", "user_id": 4, "name": "Analogue Pocket"}"#,
+                Ok(Some(4)),
+            ),
+            (403, r#"{"detail": "Forbidden"}"#, Ok(None)),
+            (404, r#"{"detail": "Not found"}"#, Err(ListError::Rejected)),
+            (
+                401,
+                r#"{"detail": "Not authenticated"}"#,
+                Err(ListError::Rejected),
+            ),
+        ] {
+            let mut pocket_sync = FakePocketSync::default();
+            pocket_sync.respond("GET", url, status, body);
+            let base = base("https://romm.example.com");
+            let read = signed_in_user(&mut pocket_sync, &base, &test_sign_in("rmm_secret"));
+            assert_eq!(read, user, "{status}");
+        }
     }
 
     #[test]

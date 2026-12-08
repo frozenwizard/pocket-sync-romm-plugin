@@ -7,6 +7,10 @@ use std::time::Duration;
 use extism_pdk::json;
 use serde::Serialize;
 
+/// What separates a multipart form's fields. The plugin only sends fields it writes itself, which
+/// never hold it.
+const FORM_BOUNDARY: &str = "romm-sync-form-7d1f3c9a";
+
 /// An HTTP request.
 #[derive(Clone)]
 pub struct Request {
@@ -34,6 +38,24 @@ impl Request {
             url,
             headers: Vec::new(),
             body: None,
+        }
+    }
+
+    /// A POST request sending `fields`, each a name and its value, to `url` as a multipart form.
+    pub fn post_form(url: String, fields: &[(&str, &str)]) -> Self {
+        let mut body = String::new();
+        for (name, value) in fields {
+            body.push_str(&format!(
+                "--{FORM_BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            ));
+        }
+        body.push_str(&format!("--{FORM_BOUNDARY}--\r\n"));
+        let content_type = format!("multipart/form-data; boundary={FORM_BOUNDARY}");
+        Request {
+            method: "POST",
+            url,
+            headers: vec![("Content-Type", content_type)],
+            body: Some(body.into_bytes()),
         }
     }
 

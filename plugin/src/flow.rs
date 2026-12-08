@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use crate::bios::{self, NotFound};
 use crate::card::{
-    BiosFile, Card, FileError, PocketId, PocketIdError, Recovered, Setting, Unreadable,
-    UnreadableCore,
+    BiosFile, Card, FileError, PocketCollection, PocketId, PocketIdError, Recovered, Setting,
+    Unreadable, UnreadableCore,
 };
 use crate::choose::{self, Choice, ROMM_REGION_ORDER, Skip, Unpack};
 use crate::clock;
@@ -17,13 +17,14 @@ use crate::platforms::{self, Platforms};
 use crate::pocket_sync::PocketSync;
 use crate::romm::pairing::{self, Paired, Permission, Poll, StartError};
 use crate::romm::{
-    self, BaseUrl, ConnectError, DeleteDeviceError, Game, ListError, RequestError, SignIn,
-    SignInCheck,
+    self, BaseUrl, Collection, ConnectError, CreateError, DeleteDeviceError, Game, ListError,
+    RequestError, SignIn, SignInCheck,
 };
 use crate::transfer::{self, CopyError, GameError, Stop};
 use crate::ui::{
-    self, BadServerChoice, ConnectChoice, HostMessage, Key, MenuChoice, NewDeviceChoice,
-    OptionsChoice, PluginMessage, SettingChoice, SettingsChoice, Strings, UnpairChoice,
+    self, BadServerChoice, CollectionChoice, ConnectChoice, HostMessage, Key, MenuChoice,
+    NewDeviceChoice, OptionsChoice, PluginMessage, SettingChoice, SettingsChoice, Strings,
+    UnpairChoice,
 };
 
 /// The permissions syncing games needs (Architecture §8).
@@ -54,9 +55,9 @@ const FEATURES: [(Key, &[Permission]); 4] = [
     ),
 ];
 
-/// The collection Sync now reads, until the Pocket collection can be chosen (Architecture §5.1,
-/// step 7).
-const POCKET_COLLECTION_NAME: &str = "Analogue Pocket";
+/// The collection the collection question offers first, made in RomM when the user has none
+/// (Architecture §5.1, step 7).
+const ANALOGUE_POCKET: &str = "Analogue Pocket";
 
 /// What a run remembers between calls. Later phases add the plan, pending conflicts and claimed
 /// requests.
@@ -70,6 +71,54 @@ pub struct Run {
     /// The pairing the new-device questions are about, kept while the new-device question, or the
     /// Unpair question asked from it, waits.
     new_device: Option<NewDevice>,
+    /// The collections the collection question offers, kept while it waits.
+    collections: Option<OfferedCollections>,
+}
+
+/// The collections the collection question offers, and where it was asked.
+struct OfferedCollections {
+    /// The server they're on.
+    host: String,
+    asked_from: AskedFrom,
+    /// The user's collection named "Analogue Pocket", when there is one.
+    analogue_pocket: Option<Collection>,
+    /// The user's other collections, by name, and their buttons' labels.
+    others: Vec<Collection>,
+    labels: Vec<String>,
+    /// The page shown, counted from 0.
+    page: usize,
+    /// The name of the collection the Pocket mirrors now, when there is one.
+    now: Option<String>,
+}
+
+/// Where the collection question was asked: what Back, and choosing a collection, lead to.
+#[derive(Clone, Copy)]
+enum AskedFrom {
+    /// Connecting, when the Pocket has no collection yet.
+    Connect,
+    /// Settings, to change it.
+    Settings,
+    /// Sync now, when the collection is gone from RomM.
+    SyncNow,
+}
+
+impl AskedFrom {
+    /// The question after going back without choosing a collection, for the server at `host`.
+    fn back(self, run: &Run, host: &str, pocket_sync: &mut impl PocketSync) -> PluginMessage {
+        match self {
+            AskedFrom::Connect => ui::connect(&run.strings, host),
+            AskedFrom::Settings => settings_question(run, pocket_sync),
+            AskedFrom::SyncNow => ui::menu(&run.strings),
+        }
+    }
+
+    /// The question after a collection is chosen.
+    fn chosen(self, run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
+        match self {
+            AskedFrom::Settings => settings_question(run, pocket_sync),
+            AskedFrom::Connect | AskedFrom::SyncNow => ui::menu(&run.strings),
+        }
+    }
 }
 
 /// Where Unpair goes back to when it doesn't unpair the Pocket.
@@ -125,6 +174,7 @@ pub fn start(
         pocket_id,
         asked: PluginMessage::Exit,
         new_device: None,
+        collections: None,
     };
     let question = server_question(&run, pocket_sync);
     run.asked = question.clone();
@@ -152,6 +202,10 @@ pub fn handle(
         Some(ui::NEW_DEVICE | ui::UNPAIR_NEW_DEVICE)
     ) {
         run.new_device = None;
+    }
+    // Leaving the collection question drops the collections it offers.
+    if question.name() != Some(ui::COLLECTION) {
+        run.collections = None;
     }
     run.asked = question.clone();
     question
@@ -234,7 +288,8 @@ fn answer(
         },
         ui::NEW_DEVICE => match ui::chosen(strings, value)? {
             NewDeviceChoice::PairAsNewDevice => {
-                save_pairing(run, &held_pairing(run).paired, pocket_sync)
+                let held = run.new_device.take()?;
+                save_pairing(run, &held.host, &held.paired, true, pocket_sync)
             }
             NewDeviceChoice::Unpair => ui::unpair_new_device(strings),
             NewDeviceChoice::Cancel => {
@@ -258,6 +313,16 @@ fn answer(
             MenuChoice::Exit => PluginMessage::Exit,
         },
         ui::SETTINGS => match ui::chosen(strings, value)? {
+            SettingsChoice::ChangeCollection => match saved_server(run, pocket_sync) {
+                Ok(Some((host, sign_in))) => {
+                    ask_for_collection(run, &host, &sign_in, AskedFrom::Settings, pocket_sync)
+                }
+                Ok(None) => {
+                    pocket_sync.log(strings.get(Key::NotPaired));
+                    settings_question(run, pocket_sync)
+                }
+                Err(end) => end,
+            },
             SettingsChoice::Change(setting) => match run.card.setting(setting) {
                 Ok(on) => ui::setting(strings, setting, on),
                 Err(error) => server_file_unreadable(strings, error, pocket_sync),
@@ -276,6 +341,23 @@ fn answer(
             UnpairChoice::Unpair => unpair(run, BackTo::Settings, pocket_sync),
             UnpairChoice::Cancel => settings_question(run, pocket_sync),
         },
+        ui::COLLECTION => {
+            let offered = run.collections.as_ref()?;
+            let chosen = ui::chosen_collection(strings, &offered.labels, offered.page, value)?;
+            match chosen {
+                CollectionChoice::UseAnaloguePocket => use_analogue_pocket(run, pocket_sync),
+                CollectionChoice::Collection(index) => {
+                    let chosen = offered.others[index].clone();
+                    choose_collection(run, chosen, pocket_sync)
+                }
+                CollectionChoice::Previous => turn_page(run, false),
+                CollectionChoice::More => turn_page(run, true),
+                CollectionChoice::Back => {
+                    let (asked_from, host) = (offered.asked_from, offered.host.clone());
+                    asked_from.back(run, &host, pocket_sync)
+                }
+            }
+        }
         ui::GAMES_WITHOUT_CORE | ui::UNLISTED_ZIPS | ui::BIOS_FILES => {
             let setting = ui::setting_asked(name)?;
             match ui::chosen_setting(strings, setting, value)? {
@@ -291,6 +373,10 @@ fn answer(
 /// Settings, with each setting's value read from `server.json` (Architecture §5.5). `Exit`, once
 /// the log says why, when it can't be read.
 fn settings_question(run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
+    let collection = match run.card.pocket_collection() {
+        Ok(collection) => collection,
+        Err(error) => return server_file_unreadable(&run.strings, error, pocket_sync),
+    };
     let mut on = Vec::new();
     for setting in Setting::ALL {
         match run.card.setting(setting) {
@@ -299,7 +385,207 @@ fn settings_question(run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMess
             Err(error) => return server_file_unreadable(&run.strings, error, pocket_sync),
         }
     }
-    ui::settings(&run.strings, |setting| on.contains(&setting))
+    let collection = collection
+        .as_ref()
+        .map(|collection| collection.name.as_str());
+    ui::settings(&run.strings, collection, |setting| on.contains(&setting))
+}
+
+/// Asks which of the user's collections the Pocket mirrors, `asked_from` Connect, Settings or Sync
+/// now, reading them from the server at `host` with `sign_in` (Architecture §5.1, step 7). Only
+/// the user's own regular collections are offered, the user being the Pocket's device's, unless
+/// pairing didn't grant `devices.read`: then every collection the user can see is. When they can't
+/// be read, says why and goes back where the question was asked, or to Connect, which pairs again,
+/// when RomM rejects the sign-in.
+fn ask_for_collection(
+    run: &mut Run,
+    host: &str,
+    sign_in: &SignIn,
+    asked_from: AskedFrom,
+    pocket_sync: &mut impl PocketSync,
+) -> PluginMessage {
+    let strings = &run.strings;
+    let Some(base) = romm::base_url(host) else {
+        pocket_sync.log(&strings.fill(Key::BadSavedHost, &[("host", host)]));
+        return ui::connect(strings, host);
+    };
+    // Logged first: when the server can't be reached, Extism ends the call before anything else is.
+    pocket_sync.log(&strings.fill(Key::ReadingCollections, &[("host", host)]));
+    let user = match romm::signed_in_user(pocket_sync, &base, sign_in) {
+        Ok(user) => user,
+        Err(error) => return collections_unread(run, host, error, asked_from, pocket_sync),
+    };
+    if user.is_none() {
+        let needs = ("permissions", Permission::DevicesRead.name());
+        pocket_sync.log(&strings.fill(Key::AllCollectionsListed, &[needs]));
+    }
+    let listed = match romm::collections(pocket_sync, &base, sign_in) {
+        Ok(listed) => listed,
+        Err(error) => return collections_unread(run, host, error, asked_from, pocket_sync),
+    };
+    let now = match run.card.pocket_collection() {
+        Ok(now) => now.map(|now| now.name).filter(|name| !name.is_empty()),
+        Err(error) => return server_file_unreadable(strings, error, pocket_sync),
+    };
+    let mut others: Vec<Collection> = listed
+        .into_iter()
+        .filter(|collection| user.is_none() || collection.user_id == user)
+        .collect();
+    // The user's own, found as RomM finds a name already taken: whatever its capitals. Without the
+    // user, only a private one is surely theirs, since only its owner can see it; a public one
+    // stays in the list, for the user to pick if it's theirs.
+    let analogue_pocket = others
+        .iter()
+        .position(|collection| {
+            let named = collection
+                .name
+                .trim_end()
+                .eq_ignore_ascii_case(ANALOGUE_POCKET);
+            named && (user.is_some() || !collection.is_public)
+        })
+        .map(|at| others.remove(at));
+    others.sort_by_key(|collection| collection.name.to_lowercase());
+    let named: Vec<(u64, &str)> = others
+        .iter()
+        .map(|collection| (collection.id, collection.name.as_str()))
+        .collect();
+    let labels = ui::collection_labels(strings, &named);
+    let question = ui::collection(strings, now.as_deref(), &labels, 0);
+    run.collections = Some(OfferedCollections {
+        host: host.into(),
+        asked_from,
+        analogue_pocket,
+        others,
+        labels,
+        page: 0,
+        now,
+    });
+    question
+}
+
+/// Says why the user's collections couldn't be read, then goes back where the collection question
+/// was asked, `asked_from`, or to Connect, which pairs again, when RomM rejects the sign-in.
+fn collections_unread(
+    run: &Run,
+    host: &str,
+    error: ListError,
+    asked_from: AskedFrom,
+    pocket_sync: &mut impl PocketSync,
+) -> PluginMessage {
+    let strings = &run.strings;
+    match error {
+        ListError::Rejected => return list_failed(strings, host, error, pocket_sync),
+        ListError::NotAllowed => {
+            let needs = names(GAMES_PERMISSIONS);
+            pocket_sync.log(&strings.fill(Key::GamesOff, &[("permissions", &needs)]));
+        }
+        ListError::Request(error) => pocket_sync.log(&request_error(strings, host, error)),
+    }
+    asked_from.back(run, host, pocket_sync)
+}
+
+/// The collections the collection question offers, held in `Run::collections`.
+fn offered_collections(run: &Run) -> &OfferedCollections {
+    run.collections
+        .as_ref()
+        .expect("held while the collection question waits")
+}
+
+/// The collection question again, on the next page, or the one before.
+fn turn_page(run: &mut Run, forward: bool) -> PluginMessage {
+    let offered = run
+        .collections
+        .as_mut()
+        .expect("held while the collection question waits");
+    offered.page = match forward {
+        true => offered.page + 1,
+        false => offered.page.saturating_sub(1),
+    };
+    ui::collection(
+        &run.strings,
+        offered.now.as_deref(),
+        &offered.labels,
+        offered.page,
+    )
+}
+
+/// Uses the user's collection named "Analogue Pocket", making it in RomM first when there's none.
+/// When RomM says the user has one after all, as when it's public and the plugin can't tell whose
+/// it is, reads the collections again. When it can't be made, says why and asks again.
+fn use_analogue_pocket(run: &mut Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
+    let strings = &run.strings;
+    if let Some(existing) = &offered_collections(run).analogue_pocket {
+        return choose_collection(run, existing.clone(), pocket_sync);
+    }
+    let (host, sign_in) = match saved_server(run, pocket_sync) {
+        Ok(Some(saved)) => saved,
+        Ok(None) => {
+            pocket_sync.log(strings.get(Key::NotPaired));
+            return server_question(run, pocket_sync);
+        }
+        Err(end) => return end,
+    };
+    let Some(base) = romm::base_url(&host) else {
+        pocket_sync.log(&strings.fill(Key::BadSavedHost, &[("host", &host)]));
+        return ui::connect(strings, &host);
+    };
+    let values = [("collection", ANALOGUE_POCKET), ("host", host.as_str())];
+    pocket_sync.log(&strings.fill(Key::CreatingCollection, &values));
+    match romm::create_collection(pocket_sync, &base, &sign_in, ANALOGUE_POCKET) {
+        Ok(created) => choose_collection(run, created, pocket_sync),
+        Err(CreateError::NameTaken) => {
+            pocket_sync.log(&strings.fill(Key::CollectionExists, &values));
+            let asked_from = offered_collections(run).asked_from;
+            ask_for_collection(run, &host, &sign_in, asked_from, pocket_sync)
+        }
+        Err(CreateError::Refused(ListError::NotAllowed)) => {
+            let needs = ("permissions", Permission::CollectionsWrite.name());
+            pocket_sync.log(&strings.fill(Key::CollectionOff, &[needs]));
+            run.asked.clone()
+        }
+        Err(CreateError::Refused(ListError::Rejected)) => {
+            list_failed(strings, &host, ListError::Rejected, pocket_sync)
+        }
+        Err(CreateError::Refused(ListError::Request(error))) => {
+            pocket_sync.log(&request_error(strings, &host, error));
+            run.asked.clone()
+        }
+    }
+}
+
+/// Saves `chosen` as the Pocket collection, says so, and goes on from where the collection
+/// question was asked. Ends the run when `server.json` can't be written.
+fn choose_collection(
+    run: &Run,
+    chosen: Collection,
+    pocket_sync: &mut impl PocketSync,
+) -> PluginMessage {
+    let strings = &run.strings;
+    let pocket_collection = PocketCollection {
+        id: chosen.id,
+        name: chosen.name,
+    };
+    if let Err(error) = run.card.save_pocket_collection(&pocket_collection) {
+        return end_run(strings, Key::CollectionNotSaved, &error, pocket_sync);
+    }
+    let collection = ("collection", pocket_collection.name.as_str());
+    pocket_sync.log(&strings.fill(Key::CollectionChosen, &[collection]));
+    offered_collections(run).asked_from.chosen(run, pocket_sync)
+}
+
+/// The menu, or first the collection question when the Pocket has no collection yet (Architecture
+/// §5.1, step 7), on the server at `host` with `sign_in`.
+fn menu_or_collection(
+    run: &mut Run,
+    host: &str,
+    sign_in: &SignIn,
+    pocket_sync: &mut impl PocketSync,
+) -> PluginMessage {
+    match run.card.pocket_collection() {
+        Ok(Some(_)) => ui::menu(&run.strings),
+        Ok(None) => ask_for_collection(run, host, sign_in, AskedFrom::Connect, pocket_sync),
+        Err(error) => server_file_unreadable(&run.strings, error, pocket_sync),
+    }
 }
 
 /// Saves `setting` as `on` in `server.json`, keeping the rest of the file, says so, and shows
@@ -491,7 +777,7 @@ fn sign_in(
         match romm::check_sign_in(pocket_sync, base, &saved) {
             Ok(SignInCheck::Accepted) => {
                 pocket_sync.log(strings.get(Key::SignedIn));
-                return ui::menu(strings);
+                return menu_or_collection(run, host, &saved, pocket_sync);
             }
             Ok(SignInCheck::Rejected) => pocket_sync.log(strings.get(Key::SignInRejected)),
             Err(error) => return request_failed(strings, host, error, pocket_sync),
@@ -568,7 +854,7 @@ fn pair(
         });
         return ui::new_device(strings, host);
     }
-    save_pairing(run, &paired, pocket_sync)
+    save_pairing(run, host, &paired, false, pocket_sync)
 }
 
 /// The pairing the new-device questions are about, held in `Run::new_device`.
@@ -578,16 +864,36 @@ fn held_pairing(run: &Run) -> &NewDevice {
         .expect("held while the new-device questions wait")
 }
 
-/// Saves the sign-in pairing gave, says which features the permissions granted leave off, and
-/// shows the menu.
-fn save_pairing(run: &Run, paired: &Paired, pocket_sync: &mut impl PocketSync) -> PluginMessage {
+/// Saves the sign-in pairing with the server at `host` gave, says which features the permissions
+/// granted leave off, and shows the menu, asking for a collection first when there's none. A
+/// `new_device` starts fresh: the collection, which may be another server's, is forgotten first
+/// (Architecture §13, rule 8), so a cut-off run never syncs it with the new sign-in.
+fn save_pairing(
+    run: &mut Run,
+    host: &str,
+    paired: &Paired,
+    new_device: bool,
+    pocket_sync: &mut impl PocketSync,
+) -> PluginMessage {
     let strings = &run.strings;
+    // Not built yet (Architecture §13, rule 8, M2): a new device should clear the manifest's game
+    // and BIOS file records here too, since their RomM IDs may be another server's. Until it does,
+    // the manifest keeps the old device's ID, and Sync now stops at it (`open_manifest`) until the
+    // user deletes manifest.json and manifest.json.bak. To build it: load the manifest as
+    // `open_manifest` does, clear `games` and `bios_files`, set `romm_device_id` to the new
+    // device's, and save it with `manifest::save`, here, before the sign-in is saved, so a run cut
+    // off in between never syncs the old records with the new sign-in. The files on the card are
+    // left alone: no longer recorded, they're never replaced or deleted, and M3's Adopt records the
+    // ones that match RomM's again.
+    if new_device && let Err(error) = run.card.forget_pocket_collection() {
+        return end_run(strings, Key::SignInNotSaved, &error, pocket_sync);
+    }
     if let Err(error) = run.card.save_sign_in(&paired.sign_in) {
         return end_run(strings, Key::SignInNotSaved, &error, pocket_sync);
     }
     pocket_sync.log(strings.get(Key::Paired));
     log_missing_permissions(strings, &paired.permissions, pocket_sync);
-    ui::menu(strings)
+    menu_or_collection(run, host, &paired.sign_in, pocket_sync)
 }
 
 /// Unpairs the Pocket with the address and sign-in in `server.json`, read again since the file may
@@ -645,7 +951,7 @@ fn unpair_with(
 /// Pocket` collection that isn't on the Pocket yet, saying why for each one it skips. Shows the
 /// menu again, or goes back to Connect when the Pocket isn't paired, the server can't be used or
 /// RomM rejects the sign-in.
-fn sync_now(run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
+fn sync_now(run: &mut Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
     let strings = &run.strings;
     let (host, sign_in) = match saved_server(run, pocket_sync) {
         Ok(Some(saved)) => saved,
@@ -675,6 +981,10 @@ fn sync_now(run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
         Ok(copy_bios) => copy_bios,
         Err(error) => return server_file_unreadable(strings, error, pocket_sync),
     };
+    let saved_collection = match run.card.pocket_collection() {
+        Ok(saved_collection) => saved_collection,
+        Err(error) => return server_file_unreadable(strings, error, pocket_sync),
+    };
     if !copy_bios {
         let key = Key::NotCopyingBios;
         pocket_sync.log(&ui::setting_line(strings, key, Setting::BiosFiles, false));
@@ -682,20 +992,30 @@ fn sync_now(run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
     let Some(base) = check_server(strings, &host, pocket_sync) else {
         return ui::connect(strings, &host);
     };
-    let collection = ("collection", POCKET_COLLECTION_NAME);
+    let Some(saved_collection) = saved_collection else {
+        return ask_for_collection(run, &host, &sign_in, AskedFrom::SyncNow, pocket_sync);
+    };
+    let saved_name = ("collection", saved_collection.name.as_str());
     // Logged first: when the server can't be reached, Extism ends the call before anything else is.
-    pocket_sync.log(&strings.fill(Key::ReadingCollection, &[collection, ("host", &host)]));
-    let collections = match romm::collections(pocket_sync, &base, &sign_in) {
-        Ok(collections) => collections,
+    pocket_sync.log(&strings.fill(Key::ReadingCollection, &[saved_name, ("host", &host)]));
+    let read = romm::collection(pocket_sync, &base, &sign_in, saved_collection.id);
+    let pocket_collection = match read {
+        Ok(Some(pocket_collection)) => pocket_collection,
+        Ok(None) => {
+            pocket_sync.log(&strings.fill(Key::CollectionGone, &[saved_name, ("host", &host)]));
+            return ask_for_collection(run, &host, &sign_in, AskedFrom::SyncNow, pocket_sync);
+        }
         Err(error) => return list_failed(strings, &host, error, pocket_sync),
     };
-    let pocket_collection = collections
-        .iter()
-        .find(|c| c.name == POCKET_COLLECTION_NAME);
-    let Some(pocket_collection) = pocket_collection else {
-        pocket_sync.log(&strings.fill(Key::NoCollection, &[collection, ("host", &host)]));
-        return ui::menu(strings);
-    };
+    if pocket_collection.name != saved_collection.name {
+        // Renamed in RomM. Saving the new name is only for the log, so it's no loss if it fails.
+        let renamed = PocketCollection {
+            id: pocket_collection.id,
+            name: pocket_collection.name.clone(),
+        };
+        let _ = run.card.save_pocket_collection(&renamed);
+    }
+    let collection = ("collection", pocket_collection.name.as_str());
     let listed = romm::collection_games(pocket_sync, &base, &sign_in, pocket_collection.id);
     let games = match listed {
         Ok(games) => games,
@@ -713,6 +1033,9 @@ fn sync_now(run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
     let mut to_copy = Vec::new();
     let mut on_pocket = 0;
     // The platforms of the games on the Pocket once this sync is done, whose BIOS files it needs.
+    // Only games in the collection count for now: games of a collection the Pocket no longer
+    // mirrors stay on the card until M3 removes them, and don't get their BIOS files (Architecture
+    // §9.5, step 1).
     let mut games_platforms = BTreeSet::new();
     for (game, chosen) in games.iter().zip(chosen) {
         let choice = match chosen {
@@ -1417,10 +1740,17 @@ mod tests {
         format!(r#"{{"SYSTEM": {{"VERSION": "{version}"}}}}"#)
     }
 
-    /// A Pocket card whose `server.json` holds `HOST`.
+    /// A Pocket card whose `server.json` holds `HOST`, and collection 7, Analogue Pocket, as the
+    /// Pocket collection.
     fn card_with_server() -> TempDir {
         let root = card::test_card();
-        Card::new(root.path()).save_server_host(HOST).unwrap();
+        let card = Card::new(root.path());
+        card.save_server_host(HOST).unwrap();
+        let pocket_collection = PocketCollection {
+            id: 7,
+            name: "Analogue Pocket".into(),
+        };
+        card.save_pocket_collection(&pocket_collection).unwrap();
         root
     }
 
@@ -1450,7 +1780,7 @@ mod tests {
     fn romm_at(host: &str) -> FakePocketSync {
         let mut pocket_sync = romm(host);
         let device = format!("{host}/api/devices/c1a2");
-        pocket_sync.respond("GET", &device, 200, r#"{"id": "c1a2"}"#);
+        pocket_sync.respond("GET", &device, 200, r#"{"id": "c1a2", "user_id": 1}"#);
         pocket_sync
     }
 
@@ -1635,8 +1965,11 @@ mod tests {
         let root = card::test_card();
         let mut pocket_sync = romm_to_pair();
         approve(&mut pocket_sync, &Permission::ALL);
+        pocket_sync.respond("GET", DEVICE, 200, r#"{"id": "c1a2", "user_id": 1}"#);
+        pocket_sync.respond("GET", COLLECTIONS, 200, MY_COLLECTIONS);
         let question = play(&root, &mut pocket_sync, &[" https://romm.example.com "]);
-        assert_eq!(question, ui::menu(&english()));
+        // A new Pocket is asked for its collection once it's paired.
+        assert_eq!(question, collection_question(None, &["Favourites"]));
         assert_eq!(Card::new(root.path()).server_host(), Ok(Some(HOST.into())));
         assert_eq!(
             pocket_sync.lines[..2],
@@ -1809,14 +2142,19 @@ mod tests {
             handle(connect, &mut run, &mut pocket_sync),
             ui::new_device(&english(), HOST)
         );
+        // The new device's collections may be another server's, so the Pocket's is asked again.
+        pocket_sync.respond("GET", DEVICE, 200, r#"{"id": "c1a2", "user_id": 1}"#);
+        pocket_sync.respond("GET", COLLECTIONS, 200, MY_COLLECTIONS);
         let pair = answer_to(ui::NEW_DEVICE, "Pair as new device");
+        let labels = vec!["Favourites".to_string()];
         assert_eq!(
             handle(pair, &mut run, &mut pocket_sync),
-            ui::menu(&english())
+            ui::collection(&english(), None, &labels, 0)
         );
-        assert_eq!(Card::new(root.path()).sign_in(), Ok(Some(paired_sign_in())));
-        let paired = english().get(Key::Paired).to_string();
-        assert_eq!(pocket_sync.lines.last(), Some(&paired));
+        let card = Card::new(root.path());
+        assert_eq!(card.sign_in(), Ok(Some(paired_sign_in())));
+        assert_eq!(card.pocket_collection(), Ok(None));
+        assert_logged(&pocket_sync.lines, english().get(Key::Paired));
     }
 
     #[test]
@@ -2167,13 +2505,23 @@ mod tests {
             card: Card::new("unused"),
             pocket_id: PocketId::parse("6f1c5d0e-2b7a-4c1e-9a3d-0e5f8b2c4d71").unwrap(),
             new_device: None,
+            collections: None,
         };
         let mut pocket_sync = FakePocketSync::default();
         let question = handle(answer_to(name, value), &mut run, &mut pocket_sync);
         (question, pocket_sync.lines)
     }
 
+    const COLLECTION_URL: &str = "https://romm.example.com/api/collections/7";
     const COLLECTIONS: &str = "https://romm.example.com/api/collections";
+    const CREATE_COLLECTION: &str =
+        "https://romm.example.com/api/collections?is_public=false&is_favorite=false";
+    /// The user's collections, user 1's, and another user's public one.
+    const MY_COLLECTIONS: &str = r#"[
+        {"id": 7, "name": "Analogue Pocket", "user_id": 1},
+        {"id": 3, "name": "Favourites", "user_id": 1},
+        {"id": 9, "name": "Their RPGs", "user_id": 2}
+    ]"#;
     const CONFIG: &str = "https://romm.example.com/api/config";
     const REGION_CONFIG: &str = r#"{"SCAN_REGION_PRIORITY": ["us", "wor", "ss", "eu", "jp"]}"#;
     const TETRIS_FILE: &str =
@@ -2185,11 +2533,11 @@ mod tests {
         &with_provider_metadata=false&with_char_index=false&with_filter_values=false\
         &with_rom_id_index=false&order_by=id&order_dir=asc&limit=200&offset=0";
 
-    /// RomM at `HOST`, accepting the saved sign-in and listing `collections`, with Tetris and its
-    /// manual in collection 7. The test adds RomM's config.
-    fn romm_listing(collections: &str) -> FakePocketSync {
+    /// RomM at `HOST`, accepting the saved sign-in, with Tetris and its manual in collection 7,
+    /// Analogue Pocket. The test adds RomM's config.
+    fn romm_listing() -> FakePocketSync {
         let mut pocket_sync = romm_at(HOST);
-        pocket_sync.respond("GET", COLLECTIONS, 200, collections);
+        pocket_sync.respond("GET", COLLECTION_URL, 200, POCKET_COLLECTION);
         let games = r#"{"items": [{"id": 12, "name": "Tetris", "platform_slug": "gb",
             "is_physical": false, "missing_from_fs": false, "files": [
             {"id": 31, "file_name": "Tetris (World).gb", "file_size_bytes": 15,
@@ -2202,8 +2550,8 @@ mod tests {
     }
 
     /// `romm_listing`, with RomM's config giving its usual region order, and Tetris's file.
-    fn romm_with_collections(collections: &str) -> FakePocketSync {
-        let mut pocket_sync = romm_listing(collections);
+    fn romm_with_collection() -> FakePocketSync {
+        let mut pocket_sync = romm_listing();
         pocket_sync.respond("GET", CONFIG, 200, REGION_CONFIG);
         pocket_sync.respond("GET", TETRIS_FILE, 200, TETRIS_BYTES);
         pocket_sync
@@ -2216,10 +2564,8 @@ mod tests {
     }
 
     #[test]
-    fn sync_now_logs_the_games_in_the_analogue_pocket_collection() {
-        let collections =
-            r#"[{"id": 3, "name": "Favourites"}, {"id": 7, "name": "Analogue Pocket"}]"#;
-        let mut pocket_sync = romm_with_collections(collections);
+    fn sync_now_logs_the_games_in_the_pocket_collection() {
+        let mut pocket_sync = romm_with_collection();
         let question = play(
             &signed_in_card(),
             &mut pocket_sync,
@@ -2237,19 +2583,24 @@ mod tests {
     }
 
     #[test]
-    fn sync_now_without_the_analogue_pocket_collection_says_so() {
-        let mut pocket_sync = romm_with_collections(r#"[{"id": 3, "name": "Favourites"}]"#);
-        let question = play(
-            &signed_in_card(),
-            &mut pocket_sync,
-            &["Connect", "Sync now"],
-        );
-        assert_eq!(question, ui::menu(&english()));
-        let none = english().fill(
-            Key::NoCollection,
+    fn sync_now_asks_for_another_collection_when_the_pocket_collection_is_gone() {
+        let mut pocket_sync = romm_at(HOST);
+        pocket_sync.respond("GET", COLLECTION_URL, 404, test_error_response("Not found"));
+        pocket_sync.respond("GET", COLLECTIONS, 200, MY_COLLECTIONS);
+        let root = signed_in_card();
+        let question = play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
+        let labels = vec!["Favourites".to_string()];
+        let now = Some("Analogue Pocket");
+        assert_eq!(question, ui::collection(&english(), now, &labels, 0));
+        let gone = english().fill(
+            Key::CollectionGone,
             &[("collection", "Analogue Pocket"), ("host", HOST)],
         );
-        assert_eq!(pocket_sync.lines.last(), Some(&none));
+        assert_logged(&pocket_sync.lines, &gone);
+        // Back goes to the menu, and the saved collection is left for the next sync to report.
+        let answers = ["Connect", "Sync now", "Back"];
+        let question = play(&root, &mut pocket_sync, &answers);
+        assert_eq!(question, ui::menu(&english()));
     }
 
     #[test]
@@ -2265,14 +2616,19 @@ mod tests {
         assert_eq!(question, ui::connect(&english(), HOST));
         let not_romm = english().fill(Key::NotRomm, &[("host", HOST), ("status", "404")]);
         assert_eq!(pocket_sync.lines.last(), Some(&not_romm));
-        assert!(pocket_sync.sent.iter().all(|sent| sent.url != COLLECTIONS));
+        assert!(
+            pocket_sync
+                .sent
+                .iter()
+                .all(|sent| sent.url != COLLECTION_URL)
+        );
     }
 
     #[test]
     fn sync_now_with_a_rejected_sign_in_offers_connect_to_pair_again() {
         let mut pocket_sync = romm_at(HOST);
         let rejected = test_error_response("Not authenticated");
-        pocket_sync.respond("GET", COLLECTIONS, 401, &rejected);
+        pocket_sync.respond("GET", COLLECTION_URL, 401, &rejected);
         let question = play(
             &signed_in_card(),
             &mut pocket_sync,
@@ -2286,7 +2642,7 @@ mod tests {
     #[test]
     fn sync_now_without_permission_to_read_games_says_syncing_games_is_off() {
         let mut pocket_sync = romm_at(HOST);
-        pocket_sync.respond("GET", COLLECTIONS, 403, test_error_response("Forbidden"));
+        pocket_sync.respond("GET", COLLECTION_URL, 403, test_error_response("Forbidden"));
         let question = play(
             &signed_in_card(),
             &mut pocket_sync,
@@ -2309,7 +2665,7 @@ mod tests {
         ui::file_error(&english(), &error)
     }
 
-    const POCKET_COLLECTION: &str = r#"[{"id": 7, "name": "Analogue Pocket"}]"#;
+    const POCKET_COLLECTION: &str = r#"{"id": 7, "name": "Analogue Pocket", "user_id": 1}"#;
 
     /// The manifest, or its backup (`.bak`), on the card at `root`.
     fn manifest_file(root: &TempDir, suffix: &str) -> PathBuf {
@@ -2319,7 +2675,7 @@ mod tests {
     /// Answers Connect, then Sync now, on the card at `root`, with Tetris in the Pocket collection.
     /// Returns the last question and what Pocket Sync saw.
     fn sync_now_on(root: &TempDir) -> (PluginMessage, FakePocketSync) {
-        let mut pocket_sync = romm_with_collections(POCKET_COLLECTION);
+        let mut pocket_sync = romm_with_collection();
         let question = play(root, &mut pocket_sync, &["Connect", "Sync now"]);
         (question, pocket_sync)
     }
@@ -2385,7 +2741,12 @@ mod tests {
         let unreadable = english().get(Key::ManifestUnreadable).to_string();
         let reason = ends_early();
         assert_eq!(lines[lines.len() - 2..], [unreadable, reason]);
-        assert!(pocket_sync.sent.iter().all(|sent| sent.url != COLLECTIONS));
+        assert!(
+            pocket_sync
+                .sent
+                .iter()
+                .all(|sent| sent.url != COLLECTION_URL)
+        );
         assert_eq!(fs::read_to_string(manifest_file(&root, "")).unwrap(), "{");
         assert!(!manifest_file(&root, ".bak").exists());
     }
@@ -2516,7 +2877,7 @@ mod tests {
     fn sync_now_uses_romms_usual_region_order_when_it_cant_read_romms() {
         let root = signed_in_card();
         install_core(&root, "gb", &["gb"]);
-        let mut pocket_sync = romm_listing(POCKET_COLLECTION);
+        let mut pocket_sync = romm_listing();
         pocket_sync.respond("GET", CONFIG, 500, "oops");
         pocket_sync.respond("GET", TETRIS_FILE, 200, TETRIS_BYTES);
         play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
@@ -2607,7 +2968,7 @@ mod tests {
 
     /// RomM at `HOST` listing Tetris, whose file it answers with `status`.
     fn romm_answering_tetris_with(status: u16) -> FakePocketSync {
-        let mut pocket_sync = romm_listing(POCKET_COLLECTION);
+        let mut pocket_sync = romm_listing();
         pocket_sync.respond("GET", CONFIG, 200, REGION_CONFIG);
         pocket_sync.respond("GET", TETRIS_FILE, status, test_error_response("x"));
         pocket_sync
@@ -2665,7 +3026,7 @@ mod tests {
             "missing_from_fs": false, "files": [tetris_zip]
         });
         let mut pocket_sync = romm_at(HOST);
-        pocket_sync.respond("GET", COLLECTIONS, 200, POCKET_COLLECTION);
+        pocket_sync.respond("GET", COLLECTION_URL, 200, POCKET_COLLECTION);
         pocket_sync.respond("GET", GAMES, 200, json!({"items": [tetris]}).to_string());
         pocket_sync.respond("GET", CONFIG, 200, REGION_CONFIG);
         let url = "https://romm.example.com/api/roms/12/content/Tetris%20(World).zip?file_ids=33";
@@ -2710,7 +3071,7 @@ mod tests {
 
     /// `romm_with_firmware`, answering the boot ROM's download with `bytes`.
     fn romm_downloading_firmware_as(bytes: &[u8]) -> FakePocketSync {
-        let mut pocket_sync = romm_with_collections(POCKET_COLLECTION);
+        let mut pocket_sync = romm_with_collection();
         let sha1 = "4ed31ec6b0b175bb109c0eb5fd3d193da823339f";
         let firmware = json!([firmware_file(6, "gb_bios.bin", DMG_BOOT, sha1)]);
         pocket_sync.respond("GET", FIRMWARE, 200, firmware.to_string());
@@ -2810,7 +3171,7 @@ mod tests {
     fn sync_now_says_which_bios_files_romm_has_no_copy_of_and_copies_the_games() {
         let root = signed_in_card();
         install_core_needing(&root, "gb", &["gb"], &["dmg_bios.bin"]);
-        let mut pocket_sync = romm_with_collections(POCKET_COLLECTION);
+        let mut pocket_sync = romm_with_collection();
         pocket_sync.respond("GET", FIRMWARE, 200, "[]");
         play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
         let lines = &pocket_sync.lines;
@@ -2846,7 +3207,7 @@ mod tests {
             }]
         });
         let mut pocket_sync = romm_at(HOST);
-        pocket_sync.respond("GET", COLLECTIONS, 200, POCKET_COLLECTION);
+        pocket_sync.respond("GET", COLLECTION_URL, 200, POCKET_COLLECTION);
         pocket_sync.respond(
             "GET",
             GAMES,
@@ -2893,7 +3254,7 @@ mod tests {
     fn sync_now_still_says_what_romm_lacks_and_what_was_copied_when_it_refuses_a_bios_file() {
         let root = signed_in_card();
         install_core_needing(&root, "gb", &["gb"], &["dmg_bios.bin", "lost.bin"]);
-        let mut pocket_sync = romm_with_collections(POCKET_COLLECTION);
+        let mut pocket_sync = romm_with_collection();
         let sha1 = "4ed31ec6b0b175bb109c0eb5fd3d193da823339f";
         let listed = json!([firmware_file(6, "gb_bios.bin", DMG_BOOT, sha1)]);
         pocket_sync.respond("GET", FIRMWARE, 200, listed.to_string());
@@ -2913,7 +3274,7 @@ mod tests {
     fn sync_now_never_copies_another_dump_with_a_known_bios_files_name() {
         let root = signed_in_card();
         install_core_needing(&root, "gb", &["gb"], &["dmg_bios.bin"]);
-        let mut pocket_sync = romm_with_collections(POCKET_COLLECTION);
+        let mut pocket_sync = romm_with_collection();
         let other = firmware_file(6, "dmg_bios.bin", b"a bad dump", "0123");
         pocket_sync.respond("GET", FIRMWARE, 200, json!([other]).to_string());
         play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
@@ -2927,7 +3288,7 @@ mod tests {
     fn sync_now_finds_a_bios_file_it_doesnt_know_by_name_on_a_system_for_its_platform() {
         let root = signed_in_card();
         install_core_needing(&root, "gb", &["gb"], &["gb_extra.bin"]);
-        let mut pocket_sync = romm_with_collections(POCKET_COLLECTION);
+        let mut pocket_sync = romm_with_collection();
         let extra = firmware_file(8, "GB_EXTRA.BIN", DMG_BOOT, "0123");
         pocket_sync.respond("GET", FIRMWARE, 200, json!([extra]).to_string());
         pocket_sync.respond("GET", SYSTEMS, 200, r#"[{"id": 3, "slug": "gb"}]"#);
@@ -2942,7 +3303,7 @@ mod tests {
     fn sync_now_copies_the_games_when_romm_wont_list_its_firmware() {
         let root = signed_in_card();
         install_core_needing(&root, "gb", &["gb"], &["dmg_bios.bin"]);
-        let mut pocket_sync = romm_with_collections(POCKET_COLLECTION);
+        let mut pocket_sync = romm_with_collection();
         pocket_sync.respond("GET", FIRMWARE, 403, test_error_response("Forbidden"));
         play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
         let needs = ("permissions", "firmware.read, platforms.read");
@@ -2982,7 +3343,261 @@ mod tests {
 
     /// Settings, with `on` saying which settings are on.
     fn settings_with(on: impl Fn(Setting) -> bool) -> PluginMessage {
-        ui::settings(&english(), on)
+        ui::settings(&english(), Some("Analogue Pocket"), on)
+    }
+
+    /// A signed-in Pocket card with no Pocket collection yet.
+    fn card_without_a_collection() -> TempDir {
+        let root = signed_in_card();
+        Card::new(root.path()).forget_pocket_collection().unwrap();
+        root
+    }
+
+    /// RomM at `HOST`, accepting the saved sign-in, whose user, 1, has `collections`.
+    fn romm_with_my(collections: &str) -> FakePocketSync {
+        let mut pocket_sync = romm_at(HOST);
+        pocket_sync.respond("GET", COLLECTIONS, 200, collections);
+        pocket_sync
+    }
+
+    /// The collection question on its first page, offering `labels`, the Pocket mirroring `now`.
+    fn collection_question(now: Option<&str>, labels: &[&str]) -> PluginMessage {
+        let labels: Vec<String> = labels.iter().map(|label| label.to_string()).collect();
+        ui::collection(&english(), now, &labels, 0)
+    }
+
+    const USE_ANALOGUE_POCKET: &str = "Use \"Analogue Pocket\"";
+
+    #[test]
+    fn connect_asks_for_one_of_the_users_own_collections_when_the_pocket_has_none() {
+        let mut pocket_sync = romm_with_my(MY_COLLECTIONS);
+        let question = play(&card_without_a_collection(), &mut pocket_sync, &["Connect"]);
+        assert_eq!(question, collection_question(None, &["Favourites"]));
+        let reading = english().fill(Key::ReadingCollections, &[("host", HOST)]);
+        assert_logged(&pocket_sync.lines, &reading);
+    }
+
+    #[test]
+    fn a_chosen_collection_is_saved_and_the_menu_shown() {
+        let root = card_without_a_collection();
+        let mut pocket_sync = romm_with_my(MY_COLLECTIONS);
+        let question = play(&root, &mut pocket_sync, &["Connect", "Favourites"]);
+        assert_eq!(question, ui::menu(&english()));
+        let favourites = PocketCollection {
+            id: 3,
+            name: "Favourites".into(),
+        };
+        let card = Card::new(root.path());
+        assert_eq!(card.pocket_collection(), Ok(Some(favourites)));
+        assert_eq!(card.sign_in(), Ok(Some(card_sign_in())));
+        let chosen = english().fill(Key::CollectionChosen, &[("collection", "Favourites")]);
+        assert_eq!(pocket_sync.lines.last(), Some(&chosen));
+    }
+
+    #[test]
+    fn use_analogue_pocket_takes_the_users_own_without_making_another() {
+        let root = card_without_a_collection();
+        let mut pocket_sync = romm_with_my(MY_COLLECTIONS);
+        play(&root, &mut pocket_sync, &["Connect", USE_ANALOGUE_POCKET]);
+        let saved = Card::new(root.path()).pocket_collection().unwrap().unwrap();
+        assert_eq!(saved.id, 7);
+        assert!(pocket_sync.sent.iter().all(|sent| sent.method != "POST"));
+    }
+
+    #[test]
+    fn use_analogue_pocket_makes_it_in_romm_when_the_user_has_none() {
+        let root = card_without_a_collection();
+        // Another user's "Analogue Pocket" isn't the user's.
+        let theirs = r#"[{"id": 9, "name": "Analogue Pocket", "user_id": 2}]"#;
+        let mut pocket_sync = romm_with_my(theirs);
+        let created = r#"{"id": 11, "name": "Analogue Pocket", "user_id": 1}"#;
+        pocket_sync.respond("POST", CREATE_COLLECTION, 200, created);
+        let question = play(&root, &mut pocket_sync, &["Connect", USE_ANALOGUE_POCKET]);
+        assert_eq!(question, ui::menu(&english()));
+        let saved = Card::new(root.path()).pocket_collection().unwrap().unwrap();
+        assert_eq!(saved.id, 11);
+        let values = [("collection", "Analogue Pocket"), ("host", HOST)];
+        let creating = english().fill(Key::CreatingCollection, &values);
+        assert_logged(&pocket_sync.lines, &creating);
+    }
+
+    #[test]
+    fn use_analogue_pocket_takes_the_users_own_whatever_its_capitals() {
+        let root = card_without_a_collection();
+        let mut pocket_sync =
+            romm_with_my(r#"[{"id": 8, "name": "analogue pocket", "user_id": 1}]"#);
+        play(&root, &mut pocket_sync, &["Connect", USE_ANALOGUE_POCKET]);
+        let saved = Card::new(root.path()).pocket_collection().unwrap().unwrap();
+        assert_eq!(saved.id, 8);
+        assert!(pocket_sync.sent.iter().all(|sent| sent.method != "POST"));
+    }
+
+    #[test]
+    fn without_devices_read_a_public_analogue_pocket_isnt_taken_for_the_users_own() {
+        let root = card_without_a_collection();
+        let mut pocket_sync = romm(HOST);
+        pocket_sync.respond("GET", DEVICE, 403, test_error_response("Forbidden"));
+        let visible = r#"[
+            {"id": 9, "name": "Analogue Pocket", "user_id": 2, "is_public": true},
+            {"id": 3, "name": "Favourites", "user_id": 1, "is_public": false}
+        ]"#;
+        pocket_sync.respond("GET", COLLECTIONS, 200, visible);
+        let created = r#"{"id": 11, "name": "Analogue Pocket", "user_id": 1}"#;
+        pocket_sync.respond("POST", CREATE_COLLECTION, 200, created);
+        // Only its owner can see a private one, but a public one may be anyone's, so it's listed.
+        let question = play(&root, &mut pocket_sync, &["Connect"]);
+        let listed = collection_question(None, &["Analogue Pocket", "Favourites"]);
+        assert_eq!(question, listed);
+        play(&root, &mut pocket_sync, &["Connect", USE_ANALOGUE_POCKET]);
+        let saved = Card::new(root.path()).pocket_collection().unwrap().unwrap();
+        assert_eq!(saved.id, 11);
+    }
+
+    #[test]
+    fn when_romm_says_the_user_has_analogue_pocket_already_the_collections_are_read_again() {
+        let root = card_without_a_collection();
+        let mut pocket_sync = romm_with_my("[]");
+        // Made since the list was read.
+        let mine = r#"[{"id": 8, "name": "ANALOGUE POCKET", "user_id": 1}]"#;
+        pocket_sync.respond("GET", COLLECTIONS, 200, mine);
+        pocket_sync.respond(
+            "POST",
+            CREATE_COLLECTION,
+            409,
+            test_error_response("Exists"),
+        );
+        let question = play(&root, &mut pocket_sync, &["Connect", USE_ANALOGUE_POCKET]);
+        assert_eq!(question, collection_question(None, &[]));
+        let values = [("host", HOST), ("collection", "Analogue Pocket")];
+        let exists = english().fill(Key::CollectionExists, &values);
+        assert_logged(&pocket_sync.lines, &exists);
+        let answers = ["Connect", USE_ANALOGUE_POCKET, USE_ANALOGUE_POCKET];
+        let question = play(&root, &mut pocket_sync, &answers);
+        assert_eq!(question, ui::menu(&english()));
+        let saved = Card::new(root.path()).pocket_collection().unwrap().unwrap();
+        assert_eq!(saved.id, 8);
+    }
+
+    #[test]
+    fn collections_romm_wont_list_are_said_and_left_for_where_the_question_was_asked() {
+        let unexpected =
+            english().fill(Key::UnexpectedAnswer, &[("host", HOST), ("status", "500")]);
+        let mut pocket_sync = romm_at(HOST);
+        pocket_sync.respond("GET", COLLECTIONS, 500, "oops");
+        let root = signed_in_card();
+        let answers = ["Connect", "Settings", "Change collection"];
+        let question = play(&root, &mut pocket_sync, &answers);
+        assert_eq!(question, settings_with(Setting::usual));
+        assert_eq!(pocket_sync.lines.last(), Some(&unexpected));
+
+        let mut pocket_sync = romm_at(HOST);
+        pocket_sync.respond("GET", COLLECTIONS, 500, "oops");
+        let question = play(&card_without_a_collection(), &mut pocket_sync, &["Connect"]);
+        assert_eq!(question, ui::connect(&english(), HOST));
+        assert_eq!(pocket_sync.lines.last(), Some(&unexpected));
+    }
+
+    #[test]
+    fn an_analogue_pocket_collection_romm_wont_make_is_said_and_asked_again() {
+        let root = card_without_a_collection();
+        let mut pocket_sync = romm_with_my("[]");
+        pocket_sync.respond(
+            "POST",
+            CREATE_COLLECTION,
+            403,
+            test_error_response("Forbidden"),
+        );
+        let question = play(&root, &mut pocket_sync, &["Connect", USE_ANALOGUE_POCKET]);
+        assert_eq!(question, collection_question(None, &[]));
+        let needs = ("permissions", "collections.write");
+        let off = english().fill(Key::CollectionOff, &[needs]);
+        assert_eq!(pocket_sync.lines.last(), Some(&off));
+        assert_eq!(Card::new(root.path()).pocket_collection(), Ok(None));
+    }
+
+    #[test]
+    fn many_collections_are_offered_eight_a_page() {
+        let root = card_without_a_collection();
+        let mine: Vec<_> = (0..10)
+            .map(|index| json!({"id": 20 + index, "name": format!("Shelf {index}"), "user_id": 1}))
+            .collect();
+        let mut pocket_sync = romm_with_my(&json!(mine).to_string());
+        let labels: Vec<String> = (0..10).map(|index| format!("Shelf {index}")).collect();
+        let question = play(&root, &mut pocket_sync, &["Connect", "More…"]);
+        assert_eq!(question, ui::collection(&english(), None, &labels, 1));
+        let question = play(&root, &mut pocket_sync, &["Connect", "More…", "Previous"]);
+        assert_eq!(question, ui::collection(&english(), None, &labels, 0));
+        play(&root, &mut pocket_sync, &["Connect", "More…", "Shelf 9"]);
+        let saved = Card::new(root.path()).pocket_collection().unwrap().unwrap();
+        assert_eq!(saved.id, 29);
+    }
+
+    #[test]
+    fn back_on_the_first_collection_question_saves_nothing() {
+        let root = card_without_a_collection();
+        let mut pocket_sync = romm_with_my(MY_COLLECTIONS);
+        let question = play(&root, &mut pocket_sync, &["Connect", "Back"]);
+        assert_eq!(question, ui::connect(&english(), HOST));
+        assert_eq!(Card::new(root.path()).pocket_collection(), Ok(None));
+    }
+
+    #[test]
+    fn without_devices_read_every_collection_the_user_can_see_is_offered() {
+        let root = card_without_a_collection();
+        let mut pocket_sync = romm(HOST);
+        pocket_sync.respond("GET", DEVICE, 403, test_error_response("Forbidden"));
+        pocket_sync.respond("GET", COLLECTIONS, 200, MY_COLLECTIONS);
+        let question = play(&root, &mut pocket_sync, &["Connect"]);
+        assert_eq!(
+            question,
+            collection_question(None, &["Favourites", "Their RPGs"])
+        );
+        let needs = ("permissions", "devices.read");
+        let all = english().fill(Key::AllCollectionsListed, &[needs]);
+        assert_logged(&pocket_sync.lines, &all);
+    }
+
+    #[test]
+    fn change_collection_in_settings_says_the_one_mirrored_and_comes_back_to_settings() {
+        let root = signed_in_card();
+        let mut pocket_sync = romm_with_my(MY_COLLECTIONS);
+        let answers = ["Connect", "Settings", "Change collection"];
+        let question = play(&root, &mut pocket_sync, &answers);
+        assert_eq!(
+            question,
+            collection_question(Some("Analogue Pocket"), &["Favourites"])
+        );
+        let question = play(&root, &mut pocket_sync, &[&answers[..], &["Back"]].concat());
+        assert_eq!(question, settings_with(Setting::usual));
+        let question = play(
+            &root,
+            &mut pocket_sync,
+            &[&answers[..], &["Favourites"]].concat(),
+        );
+        assert_eq!(
+            question,
+            ui::settings(&english(), Some("Favourites"), Setting::usual)
+        );
+        let saved = Card::new(root.path()).pocket_collection().unwrap().unwrap();
+        assert_eq!(saved.id, 3);
+    }
+
+    #[test]
+    fn sync_now_keeps_the_name_a_collection_was_renamed_to_in_romm() {
+        let root = signed_in_card();
+        let mut pocket_sync = romm_with_collection();
+        let renamed = r#"{"id": 7, "name": "Pocket games", "user_id": 1}"#;
+        pocket_sync.respond("GET", COLLECTION_URL, 200, renamed);
+        // The first answer was queued by `romm_with_collection`; the renamed one comes next.
+        play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
+        play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
+        let saved = Card::new(root.path()).pocket_collection().unwrap().unwrap();
+        assert_eq!((saved.id, saved.name.as_str()), (7, "Pocket games"));
+        let count = english().fill(
+            Key::CollectionGames,
+            &[("collection", "Pocket games"), ("count", "1")],
+        );
+        assert_logged(&pocket_sync.lines, &count);
     }
 
     #[test]
@@ -3135,7 +3750,7 @@ mod tests {
         // The sign-in is gone from server.json while the question waits.
         test_json::write(
             &test_json::file(&root, "server.json"),
-            &json!({"host": HOST}),
+            &json!({"host": HOST, "collection": {"id": 7, "name": "Analogue Pocket"}}),
         );
         let question = handle(
             answer_to(ui::UNPAIR_FROM_SETTINGS, "Unpair"),

@@ -61,6 +61,7 @@ pub const UNPAIR_FROM_SETTINGS: &str = "unpair-from-settings";
 pub const GAMES_WITHOUT_CORE: &str = "games-without-core";
 pub const UNLISTED_ZIPS: &str = "unlisted-zips";
 pub const BIOS_FILES: &str = "bios-files";
+pub const COLLECTION: &str = "collection";
 
 /// The buttons of a `Choice` question.
 pub trait Choices: Copy + 'static {
@@ -302,9 +303,127 @@ pub fn menu(strings: &Strings) -> PluginMessage {
     choice::<MenuChoice>(strings, MENU, strings.get(Key::MenuQuery).into())
 }
 
+/// How many collections the collection question offers at once.
+pub const COLLECTIONS_PER_PAGE: usize = 8;
+
+/// A button on the collection question.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CollectionChoice {
+    /// Uses the user's collection named "Analogue Pocket", made when there's none.
+    UseAnaloguePocket,
+    /// Uses the collection at this place in the list offered, counted from the first page.
+    Collection(usize),
+    Previous,
+    More,
+    Back,
+}
+
+/// The buttons of the collection question on page `page`, counted from 0, of the collections
+/// labelled `labels`, each with its label: Use "Analogue Pocket", the page's collections, Previous
+/// and More… when there are pages before and after it, and Back.
+fn collection_buttons(
+    strings: &Strings,
+    labels: &[String],
+    page: usize,
+) -> Vec<(CollectionChoice, String)> {
+    let label = |key| strings.get(key).to_string();
+    let start = page * COLLECTIONS_PER_PAGE;
+    let end = (start + COLLECTIONS_PER_PAGE).min(labels.len());
+    let mut buttons = vec![(
+        CollectionChoice::UseAnaloguePocket,
+        label(Key::UseAnaloguePocket),
+    )];
+    let shown =
+        (start..end).map(|index| (CollectionChoice::Collection(index), labels[index].clone()));
+    buttons.extend(shown);
+    if page > 0 {
+        buttons.push((CollectionChoice::Previous, label(Key::PreviousCollections)));
+    }
+    if end < labels.len() {
+        buttons.push((CollectionChoice::More, label(Key::MoreCollections)));
+    }
+    buttons.push((CollectionChoice::Back, label(Key::Back)));
+    buttons
+}
+
+/// How many pages the collection question has for `count` collections: at least one.
+pub fn collection_pages(count: usize) -> usize {
+    count.div_ceil(COLLECTIONS_PER_PAGE).max(1)
+}
+
+/// Asks which collection the Pocket mirrors, offering page `page`, counted from 0, of the
+/// collections labelled `labels`. `now` is the one it mirrors now, when there is one.
+pub fn collection(
+    strings: &Strings,
+    now: Option<&str>,
+    labels: &[String],
+    page: usize,
+) -> PluginMessage {
+    let mut sentences = vec![strings.get(Key::CollectionQuery).to_string()];
+    if let Some(now) = now {
+        sentences.push(strings.fill(Key::CollectionNow, &[("collection", now)]));
+    }
+    let pages = collection_pages(labels.len());
+    if pages > 1 {
+        let (page, pages) = ((page + 1).to_string(), pages.to_string());
+        sentences.push(strings.fill(Key::CollectionPage, &[("page", &page), ("pages", &pages)]));
+    }
+    PluginMessage::Choice {
+        name: COLLECTION.into(),
+        query: sentences.join(strings.get(Key::SentenceSeparator)),
+        choices: collection_buttons(strings, labels, page)
+            .into_iter()
+            .map(|(_, label)| label)
+            .collect(),
+    }
+}
+
+/// The button labelled `value` on page `page` of the collection question offering the collections
+/// labelled `labels`.
+pub fn chosen_collection(
+    strings: &Strings,
+    labels: &[String],
+    page: usize,
+    value: &str,
+) -> Option<CollectionChoice> {
+    collection_buttons(strings, labels, page)
+        .into_iter()
+        .find(|(_, label)| label == value)
+        .map(|(choice, _)| choice)
+}
+
+/// The buttons' labels for `collections`, each an ID and a name, on the collection question: its
+/// name, or, when that's empty, another's too, or one of the question's own labels, its name and ID
+/// (`Favourites (#3)`), since Pocket Sync sends back only the label.
+pub fn collection_labels(strings: &Strings, collections: &[(u64, &str)]) -> Vec<String> {
+    let own = [
+        Key::UseAnaloguePocket,
+        Key::PreviousCollections,
+        Key::MoreCollections,
+        Key::Back,
+    ]
+    .map(|key| strings.get(key));
+    collections
+        .iter()
+        .map(|&(id, name)| {
+            let shared = collections
+                .iter()
+                .filter(|(_, other)| *other == name)
+                .count()
+                > 1;
+            match name.is_empty() || shared || own.contains(&name) {
+                true => format!("{name} (#{id})").trim_start().to_string(),
+                false => name.to_string(),
+            }
+        })
+        .collect()
+}
+
 /// A button in Settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SettingsChoice {
+    /// Asks which collection the Pocket mirrors.
+    ChangeCollection,
     /// Asks for this setting's value.
     Change(Setting),
     Unpair,
@@ -312,21 +431,23 @@ pub enum SettingsChoice {
 }
 
 impl Choices for SettingsChoice {
-    // A button for each setting, in `Setting::ALL`'s order, then Unpair and Back.
+    // Change collection, a button for each setting in `Setting::ALL`'s order, then Unpair and Back.
     const ALL: &'static [Self] = &{
         let settings = Setting::ALL;
-        let mut all = [SettingsChoice::Back; Setting::ALL.len() + 2];
+        let mut all = [SettingsChoice::Back; Setting::ALL.len() + 3];
+        all[0] = SettingsChoice::ChangeCollection;
         let mut index = 0;
         while index < settings.len() {
-            all[index] = SettingsChoice::Change(settings[index]);
+            all[index + 1] = SettingsChoice::Change(settings[index]);
             index += 1;
         }
-        all[settings.len()] = SettingsChoice::Unpair;
+        all[settings.len() + 1] = SettingsChoice::Unpair;
         all
     };
 
     fn label(self) -> Key {
         match self {
+            SettingsChoice::ChangeCollection => Key::ChangeCollection,
             SettingsChoice::Change(setting) => setting_name(setting),
             SettingsChoice::Unpair => Key::Unpair,
             SettingsChoice::Back => Key::Back,
@@ -414,13 +535,21 @@ pub fn setting_line(strings: &Strings, key: Key, setting: Setting, on: bool) -> 
     strings.fill(key, &[("setting", name), ("state", state)])
 }
 
-/// Settings, saying each setting's value: `on` says whether a setting is on.
-pub fn settings(strings: &Strings, on: impl Fn(Setting) -> bool) -> PluginMessage {
-    let values: Vec<String> = Setting::ALL
-        .iter()
-        .map(|&setting| setting_line(strings, Key::SettingValue, setting, on(setting)))
-        .collect();
-    let values = values.join(strings.get(Key::SettingsSeparator));
+/// Settings, saying the collection the Pocket mirrors, `collection`, when there is one, and each
+/// setting's value: `on` says whether a setting is on.
+pub fn settings(
+    strings: &Strings,
+    collection: Option<&str>,
+    on: impl Fn(Setting) -> bool,
+) -> PluginMessage {
+    let collection = collection.unwrap_or(strings.get(Key::NoCollectionChosen));
+    let mut values = vec![strings.fill(Key::CollectionValue, &[("collection", collection)])];
+    values.extend(
+        Setting::ALL
+            .iter()
+            .map(|&setting| setting_line(strings, Key::SettingValue, setting, on(setting))),
+    );
+    let values = values.join(strings.get(Key::SentenceSeparator));
     let query = strings.fill(Key::SettingsQuery, &[("values", &values)]);
     choice::<SettingsChoice>(strings, SETTINGS, query)
 }
@@ -556,14 +685,16 @@ mod tests {
     fn settings_say_each_settings_value_and_its_question_puts_the_usual_one_first() {
         let english = Strings::new("en-US");
         let PluginMessage::Choice { query, .. } =
-            settings(&english, |setting| setting == Setting::UnlistedZips)
+            settings(&english, Some("Favourites"), |setting| {
+                setting == Setting::UnlistedZips
+            })
         else {
             panic!("Settings is a choice");
         };
         assert_eq!(
             query,
-            "What would you like to change? Games without a core: skipped. \
-             Zips RomM didn't list: downloaded and looked inside. BIOS files: skipped."
+            "What would you like to change? Collection: Favourites. Games without a core: \
+             skipped. Zips RomM didn't list: downloaded and looked inside. BIOS files: skipped."
         );
         let choices = |setting| match super::setting(&english, setting, false) {
             PluginMessage::Choice { choices, .. } => choices,
@@ -577,6 +708,106 @@ mod tests {
             choices(Setting::BiosFiles),
             ["Copy them", "Skip them", "Back"]
         );
+    }
+
+    /// The labels of `count` collections, `Collection 0`…, with IDs from 100.
+    fn numbered(count: usize) -> Vec<String> {
+        let names: Vec<String> = (0..count)
+            .map(|index| format!("Collection {index}"))
+            .collect();
+        let collections: Vec<(u64, &str)> = (0..count)
+            .map(|index| (100 + index as u64, names[index].as_str()))
+            .collect();
+        collection_labels(&Strings::new("en-US"), &collections)
+    }
+
+    fn collection_choices(question: PluginMessage) -> Vec<String> {
+        match question {
+            PluginMessage::Choice { choices, .. } => choices,
+            question => panic!("{question:?}"),
+        }
+    }
+
+    #[test]
+    fn the_collection_question_offers_eight_collections_a_page() {
+        let english = Strings::new("en-US");
+        let labels = numbered(10);
+        let first = collection_choices(collection(&english, None, &labels, 0));
+        assert_eq!(first[0], "Use \"Analogue Pocket\"");
+        assert_eq!(first[1..9], labels[..8]);
+        assert_eq!(first[9..], ["More…", "Back"]);
+        let second = collection(&english, Some("Favourites"), &labels, 1);
+        let PluginMessage::Choice { query, .. } = &second else {
+            panic!("{second:?}");
+        };
+        assert!(
+            query.ends_with("It mirrors Favourites now. Page 2 of 2."),
+            "{query}"
+        );
+        let second = collection_choices(second);
+        assert_eq!(second[1..3], labels[8..]);
+        assert_eq!(second[3..], ["Previous", "Back"]);
+        let one_page = collection(&english, None, &numbered(8), 0);
+        let PluginMessage::Choice { query, choices, .. } = one_page else {
+            panic!("{one_page:?}");
+        };
+        assert!(!query.contains("Page"), "{query}");
+        assert_eq!(choices.last().map(String::as_str), Some("Back"));
+        assert_eq!(choices.len(), 10);
+    }
+
+    #[test]
+    fn collection_answers_are_matched_on_the_page_shown() {
+        let english = Strings::new("en-US");
+        let labels = numbered(10);
+        let chosen = |page, value| chosen_collection(&english, &labels, page, value);
+        assert_eq!(
+            chosen(0, "Collection 2"),
+            Some(CollectionChoice::Collection(2))
+        );
+        assert_eq!(
+            chosen(1, "Collection 9"),
+            Some(CollectionChoice::Collection(9))
+        );
+        // A collection from another page isn't on this one.
+        assert_eq!(chosen(0, "Collection 9"), None);
+        assert_eq!(chosen(0, "More…"), Some(CollectionChoice::More));
+        assert_eq!(chosen(1, "Previous"), Some(CollectionChoice::Previous));
+        assert_eq!(chosen(1, "More…"), None);
+        let use_pocket = "Use \"Analogue Pocket\"";
+        assert_eq!(
+            chosen(1, use_pocket),
+            Some(CollectionChoice::UseAnaloguePocket)
+        );
+        assert_eq!(chosen(0, "Back"), Some(CollectionChoice::Back));
+    }
+
+    #[test]
+    fn a_collection_named_like_another_button_or_collection_is_labelled_with_its_id() {
+        let english = Strings::new("en-US");
+        let collections = [
+            (3, "Favourites"),
+            (4, "Back"),
+            (5, "RPGs"),
+            (6, "RPGs"),
+            (7, ""),
+            (8, "More…"),
+        ];
+        assert_eq!(
+            collection_labels(&english, &collections),
+            [
+                "Favourites",
+                "Back (#4)",
+                "RPGs (#5)",
+                "RPGs (#6)",
+                "(#7)",
+                "More… (#8)"
+            ]
+        );
+        let labels = collection_labels(&english, &collections);
+        let choices = collection_choices(collection(&english, None, &labels, 0));
+        let distinct: BTreeSet<_> = choices.iter().collect();
+        assert_eq!(distinct.len(), choices.len(), "{choices:?}");
     }
 
     fn labels<C: Choices>() -> Vec<Key> {
