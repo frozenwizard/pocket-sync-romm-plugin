@@ -1,10 +1,12 @@
 //! The state machine: what each answer leads to, and which question comes next.
 //! See Architecture.md, section 12.
 
+use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
+use crate::bios::{self, NotFound};
 use crate::card::{
-    Card, FileError, PocketId, PocketIdError, Recovered, Unreadable, UnreadableCore,
+    BiosFile, Card, FileError, PocketId, PocketIdError, Recovered, Unreadable, UnreadableCore,
 };
 use crate::choose::{self, Choice, ROMM_REGION_ORDER, Skip, Unpack};
 use crate::clock;
@@ -30,10 +32,15 @@ const GAMES_PERMISSIONS: &[Permission] = &[
     Permission::CollectionsRead,
 ];
 
+/// The permissions copying BIOS files needs: reading RomM's firmware, and its systems to match a
+/// BIOS file by name (Architecture §9.5).
+const BIOS_PERMISSIONS: &[Permission] = &[Permission::FirmwareRead, Permission::PlatformsRead];
+
 /// What the plugin can't do without some permissions: the log line saying it's off, and the
 /// permissions it needs (Architecture §8).
-const FEATURES: [(Key, &[Permission]); 3] = [
+const FEATURES: [(Key, &[Permission]); 4] = [
     (Key::GamesOff, GAMES_PERMISSIONS),
+    (Key::BiosOff, BIOS_PERMISSIONS),
     (Key::CollectionOff, &[Permission::CollectionsWrite]),
     (
         Key::SavesOff,
@@ -551,8 +558,8 @@ fn sync_now(run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
     let Some(mut manifest) = open_manifest(run, &sign_in, pocket_sync) else {
         return ui::menu(strings);
     };
-    let platforms = match installed_platforms(run, pocket_sync) {
-        Ok(platforms) => platforms,
+    let (platforms, bios_files) = match installed_platforms(run, pocket_sync) {
+        Ok(installed) => installed,
         Err(end) => return end,
     };
     let unzip_unlisted = match run.card.unzip_unlisted_zips() {
@@ -561,6 +568,13 @@ fn sync_now(run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
     };
     if unzip_unlisted {
         pocket_sync.log(strings.get(Key::UnzippingUnlistedZips));
+    }
+    let copy_bios = match run.card.copy_bios_files() {
+        Ok(copy_bios) => copy_bios,
+        Err(error) => return server_file_unreadable(strings, error, pocket_sync),
+    };
+    if !copy_bios {
+        pocket_sync.log(strings.get(Key::NotCopyingBios));
     }
     let Some(base) = check_server(strings, &host, pocket_sync) else {
         return ui::connect(strings, &host);
@@ -595,6 +609,8 @@ fn sync_now(run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
     let chosen = choose::choose(&games, &platforms, &region_order, unzip_unlisted);
     let mut to_copy = Vec::new();
     let mut on_pocket = 0;
+    // The platforms of the games on the Pocket once this sync is done, whose BIOS files it needs.
+    let mut games_platforms = BTreeSet::new();
     for (game, chosen) in games.iter().zip(chosen) {
         let choice = match chosen {
             Ok(choice) => choice,
@@ -605,7 +621,14 @@ fn sync_now(run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
         };
         let name = game.log_name();
         match plan::plan(game.id, &choice, &manifest, |path| run.card.has(path)) {
-            Plan::OnPocket => on_pocket += 1,
+            Plan::OnPocket => {
+                on_pocket += 1;
+                // Where its file is, which isn't where it would go now if another core came first.
+                let recorded = manifest
+                    .game(game.id)
+                    .map(|record| record.platform.as_str());
+                games_platforms.insert(recorded.unwrap_or(choice.platform).to_string());
+            }
             Plan::InTheWay => {
                 let values = [("game", name.as_str()), ("path", choice.path.as_str())];
                 pocket_sync.log(&strings.fill(Key::InTheWay, &values));
@@ -614,7 +637,10 @@ fn sync_now(run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
                 let size = size_text(strings, choice.file.size);
                 pocket_sync.log(&strings.fill(Key::TooBig, &[("game", &name), ("size", &size)]));
             }
-            plan => to_copy.push(ToCopy { game, choice, plan }),
+            plan => {
+                games_platforms.insert(choice.platform.to_string());
+                to_copy.push(ToCopy { game, choice, plan });
+            }
         }
     }
     if on_pocket > 0 {
@@ -626,6 +652,13 @@ fn sync_now(run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
         base: &base,
         sign_in: &sign_in,
     };
+    // Before any game, so a core has its BIOS file however far the games get (Architecture §9.5).
+    if copy_bios {
+        let needed = bios::needed(&bios_files, &games_platforms);
+        if let Some(end) = copy_bios_files(run, &copying, &mut manifest, &needed, pocket_sync) {
+            return end;
+        }
+    }
     copy_games(run, &copying, &mut manifest, &to_copy, pocket_sync)
 }
 
@@ -641,6 +674,204 @@ struct Copying<'a> {
     host: &'a str,
     base: &'a BaseUrl,
     sign_in: &'a SignIn,
+}
+
+/// Copies each BIOS file of `needed` that isn't on the Pocket from RomM's firmware, and records it
+/// in `manifest`, saving the manifest after each one: until adopting comes (M3), a file copied but
+/// not recorded would be skipped by every later sync. RomM's firmware is read only when one is
+/// missing, and its systems only when one of those has to be matched by name. Every missing BIOS
+/// file is matched to RomM's file first, so the log says what's copied, how big, and what RomM
+/// doesn't have, before anything is downloaded. `None` to go on to the games, as when RomM's
+/// firmware can't be read or a BIOS file can't be copied; otherwise the question Sync now ends
+/// with, when the manifest can't be saved, RomM stops accepting the sign-in, or the card can't be
+/// written.
+fn copy_bios_files(
+    run: &Run,
+    copying: &Copying,
+    manifest: &mut Manifest,
+    needed: &[&BiosFile],
+    pocket_sync: &mut impl PocketSync,
+) -> Option<PluginMessage> {
+    let strings = &run.strings;
+    let mut on_pocket = 0;
+    let mut missing = Vec::new();
+    for bios in needed {
+        match bios::plan(&bios.path, manifest, |path| run.card.has(path)) {
+            bios::Plan::OnPocket => on_pocket += 1,
+            copy => missing.push((*bios, copy)),
+        }
+    }
+    if on_pocket > 0 {
+        let count = on_pocket.to_string();
+        pocket_sync.log(&strings.fill(Key::BiosOnPocket, &[("count", &count)]));
+    }
+    if missing.is_empty() {
+        return None;
+    }
+    let count = missing.len().to_string();
+    pocket_sync.log(&strings.fill(Key::BiosMissing, &[("count", &count)]));
+    let (host, base, sign_in) = (copying.host, copying.base, copying.sign_in);
+    let firmware = match romm::firmware(pocket_sync, base, sign_in) {
+        Ok(firmware) => firmware,
+        Err(error) => return firmware_unread(strings, host, error, pocket_sync),
+    };
+    // RomM's systems, read only for the BIOS files found by name. `None` when they can't be read:
+    // those BIOS files are skipped, and the ones found by SHA-1 are still copied.
+    let by_name: Vec<&str> = missing
+        .iter()
+        .filter(|(bios, _)| !bios::is_known(bios))
+        .map(|(bios, _)| bios.path.as_str())
+        .collect();
+    let systems = match by_name.is_empty() {
+        true => Some(HashMap::new()),
+        false => match romm::systems(pocket_sync, base, sign_in) {
+            Ok(systems) => Some(systems.into_iter().map(|s| (s.id, s.slug)).collect()),
+            Err(error) => {
+                let reason = match error {
+                    ListError::Rejected => {
+                        return Some(list_failed(strings, host, error, pocket_sync));
+                    }
+                    ListError::NotAllowed => {
+                        let needs = ("permissions", Permission::PlatformsRead.name());
+                        strings.fill(Key::PermissionNeeded, &[needs])
+                    }
+                    ListError::Request(error) => request_error(strings, host, error),
+                };
+                let paths = by_name.join(", ");
+                pocket_sync.log(&strings.fill(Key::SystemsUnread, &[("paths", &paths)]));
+                pocket_sync.log(&reason);
+                None
+            }
+        },
+    };
+    let no_systems = HashMap::new();
+    let mut not_in_romm = Vec::new();
+    let mut to_copy = Vec::new();
+    for (bios, copy) in &missing {
+        let path = bios.path.as_str();
+        // Without RomM's systems, it's been said why a BIOS file found by name is skipped.
+        if systems.is_none() && !bios::is_known(bios) {
+            continue;
+        }
+        let systems = systems.as_ref().unwrap_or(&no_systems);
+        let file = match bios::find(bios, &firmware, systems) {
+            Ok(file) => file,
+            Err(NotFound::NotInRomm) => {
+                not_in_romm.push(path);
+                continue;
+            }
+            Err(NotFound::NotKnown(names)) => {
+                let values = [("path", path), ("files", &names.join(", "))];
+                pocket_sync.log(&strings.fill(Key::BiosNotKnown, &values));
+                continue;
+            }
+            Err(NotFound::Several(names)) => {
+                let values = [("path", path), ("files", &names.join(", "))];
+                pocket_sync.log(&strings.fill(Key::SeveralBios, &values));
+                continue;
+            }
+        };
+        if file.file_size_bytes > plan::MAX_DOWNLOAD {
+            let size = size_text(strings, file.file_size_bytes);
+            let values = [("path", path), ("file", &file.file_name), ("size", &size)];
+            pocket_sync.log(&strings.fill(Key::BiosTooBig, &values));
+            continue;
+        }
+        to_copy.push((*bios, copy, file));
+    }
+    if !not_in_romm.is_empty() {
+        let paths = not_in_romm.join(", ");
+        pocket_sync.log(&strings.fill(Key::BiosNotInRomm, &[("paths", &paths)]));
+    }
+    if to_copy.is_empty() {
+        return None;
+    }
+    let count = to_copy.len().to_string();
+    let size: u64 = to_copy
+        .iter()
+        .map(|(_, _, file)| file.file_size_bytes)
+        .sum();
+    let size = size_text(strings, size);
+    pocket_sync.log(&strings.fill(Key::BiosToCopy, &[("count", &count), ("size", &size)]));
+    let mut copied = 0;
+    // The question Sync now ends with, once the summary is logged.
+    let mut end = None;
+    for (bios, copy, file) in &to_copy {
+        let path = bios.path.as_str();
+        if **copy == bios::Plan::ReAdd {
+            pocket_sync.log(&strings.fill(Key::BiosReAdding, &[("path", path)]));
+        }
+        let values = [("path", path), ("file", &file.file_name)];
+        pocket_sync.log(&strings.fill(Key::CopyingBios, &values));
+        match transfer::copy_bios_file(pocket_sync, base, sign_in, &run.card, bios, file) {
+            Ok(record) => {
+                manifest.record_bios_file(path, record);
+                let key = Key::ManifestNotSavedWhileCopying;
+                if !save_manifest(run, manifest, key, pocket_sync) {
+                    end = Some(ui::menu(strings));
+                    break;
+                }
+                copied += 1;
+            }
+            Err(CopyError::Game(error)) => {
+                pocket_sync.log(&strings.fill(Key::BiosNotCopied, &[("path", path)]));
+                pocket_sync.log(&copy_error_reason(strings, host, "", error));
+            }
+            Err(CopyError::Stop(Stop::Refused(ListError::NotAllowed))) => {
+                log_bios_off(strings, pocket_sync);
+                break;
+            }
+            Err(CopyError::Stop(Stop::Refused(refused))) => {
+                end = Some(list_failed(strings, host, refused, pocket_sync));
+                break;
+            }
+            Err(CopyError::Stop(Stop::Card(error))) => {
+                let headline = strings.get(Key::BiosCardStopped);
+                log_file_error(strings, headline, &error, pocket_sync);
+                end = Some(ui::menu(strings));
+                break;
+            }
+        }
+    }
+    log_copied(strings, Key::BiosCopied, copied, to_copy.len(), pocket_sync);
+    end
+}
+
+/// Logs `key`'s line saying `copied` of `total` files were copied.
+fn log_copied(
+    strings: &Strings,
+    key: Key,
+    copied: usize,
+    total: usize,
+    pocket_sync: &mut impl PocketSync,
+) {
+    let (copied, total) = (copied.to_string(), total.to_string());
+    pocket_sync.log(&strings.fill(key, &[("copied", &copied), ("total", &total)]));
+}
+
+/// Says why RomM's firmware couldn't be read for the BIOS files. Goes back to Connect, which pairs
+/// again, when RomM rejects the sign-in; otherwise `None`, and Sync now goes on to the games.
+fn firmware_unread(
+    strings: &Strings,
+    host: &str,
+    error: ListError,
+    pocket_sync: &mut impl PocketSync,
+) -> Option<PluginMessage> {
+    match error {
+        ListError::Rejected => return Some(list_failed(strings, host, error, pocket_sync)),
+        ListError::NotAllowed => log_bios_off(strings, pocket_sync),
+        ListError::Request(error) => {
+            pocket_sync.log(strings.get(Key::FirmwareUnread));
+            pocket_sync.log(&request_error(strings, host, error));
+        }
+    }
+    None
+}
+
+/// Says copying BIOS files is off, and the permissions it needs.
+fn log_bios_off(strings: &Strings, pocket_sync: &mut impl PocketSync) {
+    let needs = names(BIOS_PERMISSIONS);
+    pocket_sync.log(&strings.fill(Key::BiosOff, &[("permissions", &needs)]));
 }
 
 /// Copies each game of `to_copy` onto the Pocket and records it in `manifest`, saving the manifest
@@ -718,14 +949,13 @@ fn copy_games(
             }
         }
     }
-    let values = [
-        ("copied", copied.to_string()),
-        ("total", to_copy.len().to_string()),
-    ];
-    let values = values
-        .each_ref()
-        .map(|(name, value)| (*name, value.as_str()));
-    pocket_sync.log(&strings.fill(Key::GamesCopied, &values));
+    log_copied(
+        strings,
+        Key::GamesCopied,
+        copied,
+        to_copy.len(),
+        pocket_sync,
+    );
     ui::menu(strings)
 }
 
@@ -761,7 +991,15 @@ fn log_copy_error(
         Unpack::Listed(member) => member.name.as_str(),
         _ => "",
     };
-    let reason = match error {
+    let reason = copy_error_reason(strings, host, member, error);
+    pocket_sync.log(&strings.fill(Key::GameNotCopied, &[("game", name)]));
+    pocket_sync.log(&reason);
+}
+
+/// Why a game or BIOS file wasn't copied, for the log. `member` names the file taken from a game's
+/// zip, if any.
+fn copy_error_reason(strings: &Strings, host: &str, member: &str, error: GameError) -> String {
+    match error {
         GameError::Download(error) => request_error(strings, host, error),
         GameError::FileGone => strings.get(Key::FileGoneFromRomm).into(),
         GameError::WrongSize { expected, got } => {
@@ -786,9 +1024,7 @@ fn log_copy_error(
         }
         GameError::InTheWay(path) => strings.fill(Key::FileInTheWay, &[("path", &path)]),
         GameError::NotWritten(error) => ui::file_error(strings, &error),
-    };
-    pocket_sync.log(&strings.fill(Key::GameNotCopied, &[("game", name)]));
-    pocket_sync.log(&reason);
+    }
 }
 
 /// The log line saying game `name` is being copied as `choice`, logged before its download.
@@ -836,13 +1072,13 @@ fn skip_line(strings: &Strings, game: &Game, skip: &Skip) -> String {
     }
 }
 
-/// The Pocket platforms the Pocket's cores play, logged: each core that can't be read, which is
-/// skipped, then the platforms they play that games are synced to. The error is `Exit`, once the
-/// log says why, when `server.json` can't be read.
+/// The Pocket platforms the Pocket's cores play, logged, and the BIOS files the cores name: each
+/// core that can't be read is logged and skipped, then the platforms they play that games are
+/// synced to. The error is `Exit`, once the log says why, when `server.json` can't be read.
 fn installed_platforms(
     run: &Run,
     pocket_sync: &mut impl PocketSync,
-) -> Result<Platforms, PluginMessage> {
+) -> Result<(Platforms, Vec<BiosFile>), PluginMessage> {
     let strings = &run.strings;
     let copy_without_core = run
         .card
@@ -875,7 +1111,8 @@ fn installed_platforms(
     if copy_without_core {
         pocket_sync.log(strings.get(Key::CopyingWithoutCore));
     }
-    Ok(platforms)
+    let bios_files = cores.into_iter().flat_map(|core| core.bios_files).collect();
+    Ok((platforms, bios_files))
 }
 
 /// Says why a core is skipped.
@@ -1977,7 +2214,9 @@ mod tests {
         assert_eq!(question, ui::menu(&english()));
         assert_eq!(
             test_json::read(&manifest_file(&root, "")),
-            json!({"schema": 1, "revision": 1, "romm_device_id": "c1a2", "games": {}})
+            json!({
+                "schema": 1, "revision": 1, "romm_device_id": "c1a2", "games": {}, "bios_files": {}
+            })
         );
     }
 
@@ -1989,7 +2228,9 @@ mod tests {
         sync_now_on(&root);
         assert_eq!(
             test_json::read(&manifest_file(&root, "")),
-            json!({"schema": 1, "revision": 5, "romm_device_id": "c1a2", "games": {}})
+            json!({
+                "schema": 1, "revision": 5, "romm_device_id": "c1a2", "games": {}, "bios_files": {}
+            })
         );
     }
 
@@ -2061,11 +2302,26 @@ mod tests {
 
     /// Installs a core for `platform` on the card at `root`, its game slot taking `extensions`.
     fn install_core(root: &TempDir, platform: &str, extensions: &[&str]) {
+        install_core_needing(root, platform, extensions, &[]);
+    }
+
+    /// Installs a core for `platform` on the card at `root`, its game slot taking `extensions`,
+    /// needing the BIOS files `bios_files` in `Assets/<platform>/common/`.
+    fn install_core_needing(
+        root: &TempDir,
+        platform: &str,
+        extensions: &[&str],
+        bios_files: &[&str],
+    ) {
         let folder = root.path().join(format!("Cores/Fixture.{platform}"));
         let core = json!({"core": {"metadata": {"platform_ids": [platform]}}});
         test_json::write(&folder.join("core.json"), &core);
-        let slot = json!({"name": "Cartridge", "parameters": 1, "extensions": extensions});
-        let data = json!({"data": {"data_slots": [slot]}});
+        let mut slots =
+            vec![json!({"name": "Cartridge", "parameters": 1, "extensions": extensions})];
+        for name in bios_files {
+            slots.push(json!({"name": "BIOS", "filename": name, "parameters": 137}));
+        }
+        let data = json!({"data": {"data_slots": slots}});
         test_json::write(&folder.join("data.json"), &data);
     }
 
@@ -2305,6 +2561,288 @@ mod tests {
             &[("game", "Tetris"), ("path", TETRIS_PATH)],
         );
         assert_logged(&pocket_sync.lines, &went);
+    }
+
+    const FIRMWARE: &str = "https://romm.example.com/api/firmware";
+    const SYSTEMS: &str = "https://romm.example.com/api/platforms";
+    /// RomM's copy of the Game Boy boot ROM, as small as its listing says.
+    const DMG_BOOT: &[u8] = b"a Game Boy boot ROM";
+    const DMG_BOOT_FILE: &str = "https://romm.example.com/api/firmware/6/content/gb_bios.bin";
+    const DMG_BIOS_PATH: &str = "Assets/gb/common/dmg_bios.bin";
+
+    /// RomM's firmware file `id` on RomM system 3, `gb`, named `name`, holding `bytes` that have
+    /// SHA-1 `sha1`.
+    fn firmware_file(id: u64, name: &str, bytes: &[u8], sha1: &str) -> extism_pdk::json::Value {
+        use md5::{Digest, Md5};
+        json!({
+            "id": id, "platform_id": 3, "file_name": name, "file_size_bytes": bytes.len(),
+            "md5_hash": format!("{:x}", Md5::digest(bytes)), "sha1_hash": sha1
+        })
+    }
+
+    /// RomM at `HOST` with Tetris in the Pocket collection, and the Game Boy boot ROM in its
+    /// firmware as `gb_bios.bin`.
+    fn romm_with_firmware() -> FakePocketSync {
+        romm_downloading_firmware_as(DMG_BOOT)
+    }
+
+    /// `romm_with_firmware`, answering the boot ROM's download with `bytes`.
+    fn romm_downloading_firmware_as(bytes: &[u8]) -> FakePocketSync {
+        let mut pocket_sync = romm_with_collections(POCKET_COLLECTION);
+        let sha1 = "4ed31ec6b0b175bb109c0eb5fd3d193da823339f";
+        let firmware = json!([firmware_file(6, "gb_bios.bin", DMG_BOOT, sha1)]);
+        pocket_sync.respond("GET", FIRMWARE, 200, firmware.to_string());
+        pocket_sync.respond("GET", DMG_BOOT_FILE, 200, bytes);
+        pocket_sync
+    }
+
+    /// The line saying `count` BIOS files of `total` were copied.
+    fn bios_copied(copied: &str, total: &str) -> String {
+        english().fill(Key::BiosCopied, &[("copied", copied), ("total", total)])
+    }
+
+    /// Where in `pocket_sync`'s requests the first to `url` is.
+    fn sent_at(pocket_sync: &FakePocketSync, url: &str) -> usize {
+        let at = pocket_sync.sent.iter().position(|sent| sent.url == url);
+        at.unwrap_or_else(|| panic!("{url} wasn't requested"))
+    }
+
+    #[test]
+    fn sync_now_copies_the_bios_files_the_games_need_before_the_games() {
+        let root = signed_in_card();
+        install_core_needing(&root, "gb", &["gb"], &["dmg_bios.bin"]);
+        // No game in the collection is for this core, so its BIOS file isn't needed.
+        install_core_needing(&root, "gba", &["gba"], &["gba_bios.bin"]);
+        let mut pocket_sync = romm_with_firmware();
+        let question = play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
+        assert_eq!(question, ui::menu(&english()));
+        assert_eq!(fs::read(root.path().join(DMG_BIOS_PATH)).unwrap(), DMG_BOOT);
+        assert!(!root.path().join("Assets/gba/common/gba_bios.bin").exists());
+        let recorded = &test_json::read(&manifest_file(&root, ""))["bios_files"][DMG_BIOS_PATH];
+        assert_eq!(recorded["romm_firmware_id"], 6);
+        assert_eq!(recorded["romm_file_name"], "gb_bios.bin");
+        let lines = &pocket_sync.lines;
+        let missing = english().fill(Key::BiosMissing, &[("count", "1")]);
+        assert_logged(lines, &missing);
+        let to_copy = english().fill(Key::BiosToCopy, &[("count", "1"), ("size", "1 KB")]);
+        assert_logged(lines, &to_copy);
+        let copying = [("path", DMG_BIOS_PATH), ("file", "gb_bios.bin")];
+        assert_logged(lines, &english().fill(Key::CopyingBios, &copying));
+        assert_logged(lines, &bios_copied("1", "1"));
+        assert!(sent_at(&pocket_sync, DMG_BOOT_FILE) < sent_at(&pocket_sync, TETRIS_FILE));
+        // The BIOS file is known, so RomM's systems aren't needed to find it.
+        assert!(pocket_sync.sent.iter().all(|sent| sent.url != SYSTEMS));
+        assert_no_secrets(lines);
+    }
+
+    #[test]
+    fn sync_now_copies_the_bios_file_of_a_game_already_on_the_pocket() {
+        let root = signed_in_card();
+        install_core_needing(&root, "gb", &["gb"], &["dmg_bios.bin"]);
+        let server = test_json::file(&root, "server.json");
+        let mut file = test_json::read(&server);
+        file["copy_bios_files"] = json!(false);
+        test_json::write(&server, &file);
+        let (_, pocket_sync) = sync_now_on(&root);
+        assert_logged(&pocket_sync.lines, english().get(Key::NotCopyingBios));
+        assert!(!root.path().join(DMG_BIOS_PATH).exists());
+        file["copy_bios_files"] = json!(true);
+        test_json::write(&server, &file);
+        let mut pocket_sync = romm_with_firmware();
+        play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
+        assert_eq!(fs::read(root.path().join(DMG_BIOS_PATH)).unwrap(), DMG_BOOT);
+        assert_logged(&pocket_sync.lines, english().get(Key::NothingToCopy));
+    }
+
+    #[test]
+    fn sync_now_copies_a_bios_file_deleted_from_the_pocket_again() {
+        let root = signed_in_card();
+        install_core_needing(&root, "gb", &["gb"], &["dmg_bios.bin"]);
+        play(&root, &mut romm_with_firmware(), &["Connect", "Sync now"]);
+        fs::remove_file(root.path().join(DMG_BIOS_PATH)).unwrap();
+        let mut pocket_sync = romm_with_firmware();
+        play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
+        let re_adding = english().fill(Key::BiosReAdding, &[("path", DMG_BIOS_PATH)]);
+        assert_logged(&pocket_sync.lines, &re_adding);
+        assert_eq!(fs::read(root.path().join(DMG_BIOS_PATH)).unwrap(), DMG_BOOT);
+    }
+
+    #[test]
+    fn sync_now_leaves_a_bios_file_on_the_pocket_alone_without_asking_romm() {
+        let root = signed_in_card();
+        install_core_needing(&root, "gb", &["gb"], &["dmg_bios.bin"]);
+        let theirs = root.path().join(DMG_BIOS_PATH);
+        fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+        fs::write(&theirs, "the user's own BIOS").unwrap();
+        // RomM has no firmware to give: asking for it would fail the test.
+        let (_, pocket_sync) = sync_now_on(&root);
+        let on_pocket = english().fill(Key::BiosOnPocket, &[("count", "1")]);
+        assert_logged(&pocket_sync.lines, &on_pocket);
+        assert_eq!(fs::read_to_string(&theirs).unwrap(), "the user's own BIOS");
+        assert_logged(&pocket_sync.lines, &copying_tetris());
+    }
+
+    #[test]
+    fn sync_now_says_which_bios_files_romm_has_no_copy_of_and_copies_the_games() {
+        let root = signed_in_card();
+        install_core_needing(&root, "gb", &["gb"], &["dmg_bios.bin"]);
+        let mut pocket_sync = romm_with_collections(POCKET_COLLECTION);
+        pocket_sync.respond("GET", FIRMWARE, 200, "[]");
+        play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
+        let lines = &pocket_sync.lines;
+        let none = english().fill(Key::BiosNotInRomm, &[("paths", DMG_BIOS_PATH)]);
+        assert_logged(lines, &none);
+        // Nothing to copy, so no count of what was.
+        assert!(!lines.contains(&bios_copied("0", "1")), "{lines:#?}");
+        assert_logged(lines, &copying_tetris());
+    }
+
+    #[test]
+    fn sync_now_copies_the_bios_files_of_the_platform_a_game_is_on_not_where_it_would_go_now() {
+        let root = signed_in_card();
+        // The Color game went to jotego's platform; janisc's core, installed since, comes first.
+        install_core_needing(&root, "jtngpc", &["ngc"], &["ngpc.rom"]);
+        install_core_needing(&root, "ngpc", &["ngc"], &["boot0.rom"]);
+        let game_path = "Assets/jtngpc/common/Puzzle Link (Japan).ngc";
+        test_json::write_text(&root.path().join(game_path), "a Neo Geo Pocket Color game");
+        let file = json!({
+            "path": game_path, "size": 27, "md5": "x", "romm_file_id": 41,
+            "romm_file_name": "Puzzle Link (Japan).ngc", "romm_file_size": 27,
+            "romm_file_md5": null, "source": "file"
+        });
+        let game =
+            json!({"name": "Puzzle Link", "platform": "jtngpc", "files": [file], "added_at": "x"});
+        let manifest = json!({"romm_device_id": "c1a2", "games": {"40": game}});
+        test_json::write(&manifest_file(&root, ""), &manifest);
+        let puzzle_link = json!({
+            "id": 40, "name": "Puzzle Link", "platform_slug": "neo-geo-pocket-color",
+            "is_physical": false, "missing_from_fs": false, "files": [{
+                "id": 41, "file_name": "Puzzle Link (Japan).ngc", "file_size_bytes": 27,
+                "md5_hash": null, "category": null, "archive_members": null
+            }]
+        });
+        let mut pocket_sync = romm_at(HOST);
+        pocket_sync.respond("GET", COLLECTIONS, 200, POCKET_COLLECTION);
+        pocket_sync.respond(
+            "GET",
+            GAMES,
+            200,
+            json!({"items": [puzzle_link]}).to_string(),
+        );
+        pocket_sync.respond("GET", CONFIG, 200, REGION_CONFIG);
+        let ngpc_bios: &[u8] = b"a Neo Geo Pocket Color BIOS";
+        let sha1 = "edc13192054a59be49c6d55f83b70e2510968e86";
+        let listed = json!([firmware_file(12, "ngpcbios.rom", ngpc_bios, sha1)]);
+        pocket_sync.respond("GET", FIRMWARE, 200, listed.to_string());
+        let url = "https://romm.example.com/api/firmware/12/content/ngpcbios.rom";
+        pocket_sync.respond("GET", url, 200, ngpc_bios);
+        play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
+        let copied = fs::read(root.path().join("Assets/jtngpc/common/ngpc.rom"));
+        assert_eq!(copied.unwrap(), ngpc_bios);
+        assert!(!root.path().join("Assets/ngpc/common/boot0.rom").exists());
+    }
+
+    #[test]
+    fn sync_now_copies_the_known_bios_files_when_it_cant_read_romms_systems() {
+        let root = signed_in_card();
+        install_core_needing(&root, "gb", &["gb"], &["dmg_bios.bin", "gb_extra.bin"]);
+        let mut pocket_sync = romm_with_firmware();
+        pocket_sync.respond("GET", SYSTEMS, 500, "oops");
+        play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
+        assert_eq!(fs::read(root.path().join(DMG_BIOS_PATH)).unwrap(), DMG_BOOT);
+        let lines = &pocket_sync.lines;
+        let paths = ("paths", "Assets/gb/common/gb_extra.bin");
+        let unread = english().fill(Key::SystemsUnread, &[paths]);
+        let at = lines.iter().position(|line| *line == unread);
+        let status = [("host", HOST), ("status", "500")];
+        let reason = english().fill(Key::UnexpectedAnswer, &status);
+        assert_eq!(lines[at.expect("the systems are logged") + 1], reason);
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line == english().get(Key::FirmwareUnread))
+        );
+        assert_logged(lines, &bios_copied("1", "1"));
+    }
+
+    #[test]
+    fn sync_now_still_says_what_romm_lacks_and_what_was_copied_when_it_refuses_a_bios_file() {
+        let root = signed_in_card();
+        install_core_needing(&root, "gb", &["gb"], &["dmg_bios.bin", "lost.bin"]);
+        let mut pocket_sync = romm_with_collections(POCKET_COLLECTION);
+        let sha1 = "4ed31ec6b0b175bb109c0eb5fd3d193da823339f";
+        let listed = json!([firmware_file(6, "gb_bios.bin", DMG_BOOT, sha1)]);
+        pocket_sync.respond("GET", FIRMWARE, 200, listed.to_string());
+        pocket_sync.respond("GET", SYSTEMS, 200, r#"[{"id": 3, "slug": "gb"}]"#);
+        pocket_sync.respond("GET", DMG_BOOT_FILE, 403, test_error_response("Forbidden"));
+        play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
+        let lines = &pocket_sync.lines;
+        let lost = ("paths", "Assets/gb/common/lost.bin");
+        assert_logged(lines, &english().fill(Key::BiosNotInRomm, &[lost]));
+        let needs = ("permissions", "firmware.read, platforms.read");
+        assert_logged(lines, &english().fill(Key::BiosOff, &[needs]));
+        assert_logged(lines, &bios_copied("0", "1"));
+        assert_logged(lines, &copying_tetris());
+    }
+
+    #[test]
+    fn sync_now_never_copies_another_dump_with_a_known_bios_files_name() {
+        let root = signed_in_card();
+        install_core_needing(&root, "gb", &["gb"], &["dmg_bios.bin"]);
+        let mut pocket_sync = romm_with_collections(POCKET_COLLECTION);
+        let other = firmware_file(6, "dmg_bios.bin", b"a bad dump", "0123");
+        pocket_sync.respond("GET", FIRMWARE, 200, json!([other]).to_string());
+        play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
+        let values = [("path", DMG_BIOS_PATH), ("files", "dmg_bios.bin")];
+        let not_known = english().fill(Key::BiosNotKnown, &values);
+        assert_logged(&pocket_sync.lines, &not_known);
+        assert!(!root.path().join(DMG_BIOS_PATH).exists());
+    }
+
+    #[test]
+    fn sync_now_finds_a_bios_file_it_doesnt_know_by_name_on_a_system_for_its_platform() {
+        let root = signed_in_card();
+        install_core_needing(&root, "gb", &["gb"], &["gb_extra.bin"]);
+        let mut pocket_sync = romm_with_collections(POCKET_COLLECTION);
+        let extra = firmware_file(8, "GB_EXTRA.BIN", DMG_BOOT, "0123");
+        pocket_sync.respond("GET", FIRMWARE, 200, json!([extra]).to_string());
+        pocket_sync.respond("GET", SYSTEMS, 200, r#"[{"id": 3, "slug": "gb"}]"#);
+        let url = "https://romm.example.com/api/firmware/8/content/GB_EXTRA.BIN";
+        pocket_sync.respond("GET", url, 200, DMG_BOOT);
+        play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
+        let path = root.path().join("Assets/gb/common/gb_extra.bin");
+        assert_eq!(fs::read(path).unwrap(), DMG_BOOT);
+    }
+
+    #[test]
+    fn sync_now_copies_the_games_when_romm_wont_list_its_firmware() {
+        let root = signed_in_card();
+        install_core_needing(&root, "gb", &["gb"], &["dmg_bios.bin"]);
+        let mut pocket_sync = romm_with_collections(POCKET_COLLECTION);
+        pocket_sync.respond("GET", FIRMWARE, 403, test_error_response("Forbidden"));
+        play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
+        let needs = ("permissions", "firmware.read, platforms.read");
+        assert_logged(&pocket_sync.lines, &english().fill(Key::BiosOff, &[needs]));
+        assert_eq!(
+            fs::read(root.path().join(TETRIS_PATH)).unwrap(),
+            TETRIS_BYTES
+        );
+    }
+
+    #[test]
+    fn sync_now_says_why_a_bios_file_wasnt_copied_and_copies_the_games() {
+        let root = signed_in_card();
+        install_core_needing(&root, "gb", &["gb"], &["dmg_bios.bin"]);
+        let mut pocket_sync = romm_downloading_firmware_as(b"a cut-off ROM");
+        play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
+        let lines = &pocket_sync.lines;
+        let not_copied = english().fill(Key::BiosNotCopied, &[("path", DMG_BIOS_PATH)]);
+        let at = lines.iter().position(|line| *line == not_copied);
+        let sizes = [("expected", "19"), ("got", "13")];
+        let reason = english().fill(Key::DownloadWrongSize, &sizes);
+        assert_eq!(lines[at.expect("the failure's logged") + 1], reason);
+        assert!(!root.path().join(DMG_BIOS_PATH).exists());
+        assert_logged(lines, &copying_tetris());
     }
 
     #[test]

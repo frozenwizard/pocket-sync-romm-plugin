@@ -130,14 +130,14 @@ impl From<RequestError> for DeleteDeviceError {
     }
 }
 
-/// Why RomM didn't give the collections, games or file asked for.
+/// Why RomM didn't give the collections, games, firmware, systems or file asked for.
 #[derive(Debug, PartialEq)]
 pub enum ListError {
     /// RomM doesn't accept the token (expired, revoked, its device deleted, or from another
     /// server).
     Rejected,
     /// The token works, but pairing didn't grant the permission asked for: `collections.read`,
-    /// `roms.read`.
+    /// `roms.read`, `firmware.read` or `platforms.read`.
     NotAllowed,
     Request(RequestError),
 }
@@ -216,6 +216,32 @@ pub struct ArchiveMember {
     pub md5_hash: Option<String>,
 }
 
+/// A firmware file in RomM, such as a BIOS file. Keeps only what the plugin reads.
+#[derive(Debug, Deserialize, PartialEq)]
+pub struct Firmware {
+    pub id: u64,
+    /// RomM's ID for its system, which `systems` gives the name of.
+    pub platform_id: u64,
+    /// Its name as it was uploaded to RomM, which may not be the name a core gives it.
+    pub file_name: String,
+    pub file_size_bytes: u64,
+    /// `None` when RomM has no hash for it, though RomM hashes every firmware file it scans.
+    #[serde(default, deserialize_with = "non_empty")]
+    pub md5_hash: Option<String>,
+    #[serde(default, deserialize_with = "non_empty")]
+    pub sha1_hash: Option<String>,
+    /// RomM's last scan couldn't find its file, so it can't be downloaded.
+    #[serde(default)]
+    pub missing_from_fs: bool,
+}
+
+/// One of RomM's systems: its ID, and its name in the plugin's table, such as `gba`.
+#[derive(Debug, Deserialize, PartialEq)]
+pub struct System {
+    pub id: u64,
+    pub slug: String,
+}
+
 /// Reads a string RomM may leave out, as `None` when it's `""` as well as `null`: RomM stores `""`
 /// for a hash it didn't compute (docs/research/romm-api.md, gotcha 11). `deserialize_with` stops
 /// serde reading a missing field as `None`, so each field using this needs `#[serde(default)]` too.
@@ -238,11 +264,11 @@ struct GamesPage {
 #[derive(Deserialize)]
 struct Heartbeat {
     #[serde(rename = "SYSTEM")]
-    system: System,
+    system: ServerInfo,
 }
 
 #[derive(Deserialize)]
-struct System {
+struct ServerInfo {
     #[serde(rename = "VERSION")]
     version: String,
 }
@@ -433,8 +459,54 @@ pub fn download_file(
         &["roms", &game_id, "content", file_name],
         &[("file_ids", &file_ids)],
     );
-    let request = Request::get(url).with_bearer(sign_in.api_key());
-    let response = send(pocket_sync, &request)?;
+    download(
+        pocket_sync,
+        &Request::get(url).with_bearer(sign_in.api_key()),
+    )
+}
+
+/// Every firmware file in RomM that `sign_in`'s user can see, on every system.
+pub fn firmware(
+    pocket_sync: &mut impl PocketSync,
+    base: &BaseUrl,
+    sign_in: &SignIn,
+) -> Result<Vec<Firmware>, ListError> {
+    let request = Request::get(base.api(&["firmware"])).with_bearer(sign_in.api_key());
+    get_list(pocket_sync, &request)
+}
+
+/// RomM's systems, which say which system each firmware file is for.
+pub fn systems(
+    pocket_sync: &mut impl PocketSync,
+    base: &BaseUrl,
+    sign_in: &SignIn,
+) -> Result<Vec<System>, ListError> {
+    let request = Request::get(base.api(&["platforms"])).with_bearer(sign_in.api_key());
+    get_list(pocket_sync, &request)
+}
+
+/// Firmware file `firmware`, whole, or `None` when RomM no longer has it. It must fit in one
+/// response, which Extism limits to 50 MB.
+pub fn download_firmware(
+    pocket_sync: &mut impl PocketSync,
+    base: &BaseUrl,
+    sign_in: &SignIn,
+    firmware: &Firmware,
+) -> Result<Option<Vec<u8>>, ListError> {
+    let id = firmware.id.to_string();
+    let url = base.api(&["firmware", &id, "content", &firmware.file_name]);
+    download(
+        pocket_sync,
+        &Request::get(url).with_bearer(sign_in.api_key()),
+    )
+}
+
+/// The file `request` downloads, whole, or `None` when RomM has no such file.
+fn download(
+    pocket_sync: &mut impl PocketSync,
+    request: &Request,
+) -> Result<Option<Vec<u8>>, ListError> {
+    let response = send(pocket_sync, request)?;
     match response.status {
         200 => Ok(Some(response.body)),
         401 => Err(ListError::Rejected),
@@ -906,6 +978,83 @@ mod tests {
         ] {
             assert_eq!(download(status, "{}").0, answer, "{status}");
         }
+    }
+
+    #[test]
+    fn every_firmware_file_is_read_with_the_sign_in() {
+        let mut pocket_sync = FakePocketSync::default();
+        let body = r#"[{"id": 6, "platform_id": 3, "file_name": "dmg_boot.bin",
+            "file_size_bytes": 256, "md5_hash": "32fbbd84168d3482956eb3c5051637f5",
+            "sha1_hash": "4ed31ec6b0b175bb109c0eb5fd3d193da823339f", "crc_hash": "59c8598e",
+            "is_verified": true, "full_path": "bios/gb/dmg_boot.bin"},
+            {"id": 7, "platform_id": 3, "file_name": "x.bin", "file_size_bytes": 0,
+             "md5_hash": "", "sha1_hash": null}]"#;
+        let url = "https://romm.example.com/api/firmware";
+        pocket_sync.respond("GET", url, 200, body);
+        let base = base("https://romm.example.com");
+        let firmware = firmware(&mut pocket_sync, &base, &test_sign_in("rmm_secret")).unwrap();
+        assert_eq!(
+            firmware[0],
+            Firmware {
+                id: 6,
+                platform_id: 3,
+                file_name: "dmg_boot.bin".into(),
+                file_size_bytes: 256,
+                md5_hash: Some("32fbbd84168d3482956eb3c5051637f5".into()),
+                sha1_hash: Some("4ed31ec6b0b175bb109c0eb5fd3d193da823339f".into()),
+                missing_from_fs: false,
+            }
+        );
+        assert_eq!(
+            (&firmware[1].md5_hash, &firmware[1].sha1_hash),
+            (&None, &None)
+        );
+        assert_eq!(
+            pocket_sync.sent[0].headers,
+            [("Authorization", "Bearer rmm_secret".to_string())]
+        );
+    }
+
+    #[test]
+    fn romms_systems_are_read_with_the_sign_in() {
+        let mut pocket_sync = FakePocketSync::default();
+        let url = "https://romm.example.com/api/platforms";
+        let body = r#"[{"id": 3, "slug": "gb", "fs_slug": "gb", "name": "Game Boy"}]"#;
+        pocket_sync.respond("GET", url, 200, body);
+        pocket_sync.respond("GET", url, 403, test_error_response("Forbidden"));
+        let base = base("https://romm.example.com");
+        let read = systems(&mut pocket_sync, &base, &test_sign_in("rmm_secret"));
+        let gb = System {
+            id: 3,
+            slug: "gb".into(),
+        };
+        assert_eq!(read, Ok(vec![gb]));
+        let read = systems(&mut pocket_sync, &base, &test_sign_in("rmm_secret"));
+        assert_eq!(read, Err(ListError::NotAllowed));
+    }
+
+    #[test]
+    fn a_firmware_file_is_downloaded_whole_under_its_escaped_name() {
+        let mut pocket_sync = FakePocketSync::default();
+        // `[` and `]` are allowed in a path segment, so they aren't escaped.
+        let url = "https://romm.example.com/api/firmware/9/content/[BIOS]%20NGP%20%23%3F.bin";
+        pocket_sync.respond("GET", url, 200, "the BIOS");
+        pocket_sync.respond("GET", url, 404, "{}");
+        let file = Firmware {
+            id: 9,
+            platform_id: 3,
+            file_name: "[BIOS] NGP #?.bin".into(),
+            file_size_bytes: 8,
+            md5_hash: None,
+            sha1_hash: None,
+            missing_from_fs: false,
+        };
+        let base = base("https://romm.example.com");
+        let sign_in = test_sign_in("rmm_secret");
+        let downloaded = download_firmware(&mut pocket_sync, &base, &sign_in, &file);
+        assert_eq!(downloaded, Ok(Some(b"the BIOS".to_vec())));
+        let downloaded = download_firmware(&mut pocket_sync, &base, &sign_in, &file);
+        assert_eq!(downloaded, Ok(None));
     }
 
     #[test]

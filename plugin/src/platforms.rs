@@ -210,6 +210,16 @@ impl Platforms {
     }
 }
 
+/// The RomM systems whose games can go to Pocket platform `platform`, in the order of `SYSTEMS`:
+/// `neo-geo-pocket` and `neo-geo-pocket-color` for `jtngpc`.
+pub fn systems_for(platform: &str) -> Vec<&'static str> {
+    SYSTEMS
+        .iter()
+        .filter(|(_, platforms)| platforms.contains(&platform))
+        .map(|(system, _)| *system)
+        .collect()
+}
+
 /// The extensions of Pocket platform `platform`'s games in `EXTENSIONS`.
 fn usual_extensions(platform: &str) -> Vec<String> {
     EXTENSIONS
@@ -236,6 +246,7 @@ mod tests {
         Core {
             platforms: vec![platform.into()],
             extensions: listed,
+            bios_files: Vec::new(),
         }
     }
 
@@ -349,6 +360,17 @@ mod tests {
                 target("coleco", &["col", "rom", "bin"]),
             ]
         );
+    }
+
+    #[test]
+    fn a_platform_takes_the_games_of_each_system_that_maps_to_it() {
+        assert_eq!(
+            systems_for("jtngpc"),
+            ["neo-geo-pocket", "neo-geo-pocket-color"]
+        );
+        assert_eq!(systems_for("jtngp"), ["neo-geo-pocket"]);
+        assert_eq!(systems_for("pce"), ["tg16", "supergrafx"]);
+        assert_eq!(systems_for("jtpatreon"), [] as [&str; 0]);
     }
 
     #[test]

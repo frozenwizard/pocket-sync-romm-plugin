@@ -29,7 +29,7 @@ What pairing gives the Pocket: a token, saved as `api_key` in `server.json`, tha
 _Avoid_: login, credentials, session
 
 **Unpair**:
-Undoing pairing: deleting the Pocket's device in RomM, which ends its sign-in, then removing the games RomM Sync put on the Pocket and deleting `server.json`. The Pocket keeps its ID and its saves.
+Undoing pairing: deleting the Pocket's device in RomM, which ends its sign-in, then removing the games and BIOS files RomM Sync put on the Pocket and deleting `server.json`. The Pocket keeps its ID and its saves.
 _Avoid_: sign out, reset, forget
 
 ### What goes on the Pocket
@@ -49,6 +49,10 @@ _Avoid_: system (RomM's word)
 **Core**:
 An emulator installed on the Pocket in `Cores/<author>.<core>/`, playing one or more platforms. Its `data.json` says which files it takes.
 _Avoid_: emulator
+
+**BIOS file**:
+A file a core needs besides the game, such as a console's boot ROM, named by a fixed `filename` in the core's `data.json`. RomM keeps them as its systems' firmware.
+_Avoid_: firmware (RomM's word, and Pocket Sync's word for the Pocket's own system software), BIOS on its own
 
 **Pocket collection**:
 The one regular RomM collection a Pocket mirrors: the games in it are the games that belong on the Pocket. Games sent to the Pocket with Install on device are added to it.
