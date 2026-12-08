@@ -92,6 +92,16 @@ struct OfferedCollections {
     now: Option<String>,
 }
 
+/// The RomM user the Pocket's device belongs to, whose collections the collection question offers.
+#[derive(Clone, Copy)]
+enum DeviceUser {
+    /// Not read yet: the collection question reads the Pocket's device first.
+    ToRead,
+    /// Read already, as Connect's sign-in check does: `None` when pairing didn't grant
+    /// `devices.read`, so every collection the sign-in can see is offered.
+    Read(Option<u64>),
+}
+
 /// Where the collection question was asked: what Back, and choosing a collection, lead to.
 #[derive(Clone, Copy)]
 enum AskedFrom {
@@ -344,7 +354,8 @@ fn answer(
         ui::SETTINGS => match ui::chosen(strings, value)? {
             SettingsChoice::ChangeCollection => match saved_server(run, pocket_sync) {
                 Ok(Some((host, sign_in))) => {
-                    ask_for_collection(run, &host, &sign_in, AskedFrom::Settings, pocket_sync)
+                    let (user, asked_from) = (DeviceUser::ToRead, AskedFrom::Settings);
+                    ask_for_collection(run, &host, &sign_in, user, asked_from, pocket_sync)
                 }
                 Ok(None) => {
                     pocket_sync.log(strings.get(Key::NotPaired));
@@ -422,14 +433,16 @@ fn settings_question(run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMess
 
 /// Asks which of the user's collections the Pocket mirrors, `asked_from` Connect, Settings or Sync
 /// now, reading them from the server at `host` with `sign_in` (Architecture §5.1, step 7). Only
-/// the user's own regular collections are offered, the user being the Pocket's device's, unless
-/// pairing didn't grant `devices.read`: then every collection the user can see is. When they can't
+/// the user's own regular collections are offered, the user being the Pocket's device's, read
+/// first unless `user` holds it already, and unless pairing didn't grant `devices.read`: then
+/// every collection the user can see is. When they can't
 /// be read, says why and goes back where the question was asked, or to Connect, which pairs again,
 /// when RomM rejects the sign-in.
 fn ask_for_collection(
     run: &mut Run,
     host: &str,
     sign_in: &SignIn,
+    user: DeviceUser,
     asked_from: AskedFrom,
     pocket_sync: &mut impl PocketSync,
 ) -> PluginMessage {
@@ -440,9 +453,12 @@ fn ask_for_collection(
     };
     // Logged first: when the server can't be reached, Extism ends the call before anything else is.
     pocket_sync.log(&strings.fill(Key::ReadingCollections, &[("host", host)]));
-    let user = match romm::signed_in_user(pocket_sync, &base, sign_in) {
-        Ok(user) => user,
-        Err(error) => return collections_unread(run, host, error, asked_from, pocket_sync),
+    let user = match user {
+        DeviceUser::Read(user) => user,
+        DeviceUser::ToRead => match romm::signed_in_user(pocket_sync, &base, sign_in) {
+            Ok(user) => user,
+            Err(error) => return collections_unread(run, host, error, asked_from, pocket_sync),
+        },
     };
     if user.is_none() {
         let needs = ("permissions", Permission::DevicesRead.name());
@@ -564,8 +580,9 @@ fn use_analogue_pocket(run: &mut Run, pocket_sync: &mut impl PocketSync) -> Plug
         Ok(created) => choose_collection(run, created, pocket_sync),
         Err(CreateError::NameTaken) => {
             pocket_sync.log(&strings.fill(Key::CollectionExists, &values));
-            let asked_from = offered_collections(run).asked_from;
-            ask_for_collection(run, &host, &sign_in, asked_from, pocket_sync)
+            // The device is read again, with the sign-in just read: `server.json` may have changed.
+            let (user, asked_from) = (DeviceUser::ToRead, offered_collections(run).asked_from);
+            ask_for_collection(run, &host, &sign_in, user, asked_from, pocket_sync)
         }
         Err(CreateError::Refused(ListError::NotAllowed)) => {
             let needs = ("permissions", Permission::CollectionsWrite.name());
@@ -603,16 +620,17 @@ fn choose_collection(
 }
 
 /// The menu, or first the collection question when the Pocket has no collection yet (Architecture
-/// §5.1, step 7), on the server at `host` with `sign_in`.
+/// §5.1, step 7), on the server at `host` with `sign_in`, whose device belongs to `user`.
 fn menu_or_collection(
     run: &mut Run,
     host: &str,
     sign_in: &SignIn,
+    user: DeviceUser,
     pocket_sync: &mut impl PocketSync,
 ) -> PluginMessage {
     match run.card.pocket_collection() {
         Ok(Some(_)) => ui::menu(&run.strings),
-        Ok(None) => ask_for_collection(run, host, sign_in, AskedFrom::Connect, pocket_sync),
+        Ok(None) => ask_for_collection(run, host, sign_in, user, AskedFrom::Connect, pocket_sync),
         Err(error) => server_file_unreadable(&run.strings, error, pocket_sync),
     }
 }
@@ -804,9 +822,9 @@ fn sign_in(
     };
     if let Some(saved) = saved {
         match romm::check_sign_in(pocket_sync, base, &saved) {
-            Ok(SignInCheck::Accepted) => {
+            Ok(SignInCheck::Accepted { user }) => {
                 pocket_sync.log(strings.get(Key::SignedIn));
-                return menu_or_collection(run, host, &saved, pocket_sync);
+                return menu_or_collection(run, host, &saved, DeviceUser::Read(user), pocket_sync);
             }
             Ok(SignInCheck::Rejected) => pocket_sync.log(strings.get(Key::SignInRejected)),
             Err(error) => return request_failed(strings, host, error, pocket_sync),
@@ -912,7 +930,7 @@ fn save_pairing(
     }
     pocket_sync.log(strings.get(Key::Paired));
     log_missing_permissions(strings, &paired.permissions, pocket_sync);
-    menu_or_collection(run, host, &paired.sign_in, pocket_sync)
+    menu_or_collection(run, host, &paired.sign_in, DeviceUser::ToRead, pocket_sync)
 }
 
 /// Unpairs the Pocket with the address and sign-in in `server.json`, read again since the file may
@@ -1134,7 +1152,14 @@ fn sync_now(run: &mut Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
         return ui::connect(strings, &host);
     };
     let Some(saved_collection) = saved_collection else {
-        return ask_for_collection(run, &host, &sign_in, AskedFrom::SyncNow, pocket_sync);
+        return ask_for_collection(
+            run,
+            &host,
+            &sign_in,
+            DeviceUser::ToRead,
+            AskedFrom::SyncNow,
+            pocket_sync,
+        );
     };
     let saved_name = ("collection", saved_collection.name.as_str());
     // Logged first: when the server can't be reached, Extism ends the call before anything else is.
@@ -1144,7 +1169,14 @@ fn sync_now(run: &mut Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
         Ok(Some(pocket_collection)) => pocket_collection,
         Ok(None) => {
             pocket_sync.log(&strings.fill(Key::CollectionGone, &[saved_name, ("host", &host)]));
-            return ask_for_collection(run, &host, &sign_in, AskedFrom::SyncNow, pocket_sync);
+            return ask_for_collection(
+                run,
+                &host,
+                &sign_in,
+                DeviceUser::ToRead,
+                AskedFrom::SyncNow,
+                pocket_sync,
+            );
         }
         Err(error) => return list_failed(strings, &host, error, pocket_sync),
     };
@@ -3838,6 +3870,16 @@ mod tests {
         assert_eq!(card.sign_in(), Ok(Some(card_sign_in())));
         let chosen = english().fill(Key::CollectionChosen, &[("collection", "Favourites")]);
         assert_eq!(pocket_sync.lines.last(), Some(&chosen));
+    }
+
+    #[test]
+    fn connect_reads_the_pockets_device_once_for_the_sign_in_and_the_collections() {
+        let root = card_without_a_collection();
+        let mut pocket_sync = romm_with_my(MY_COLLECTIONS);
+        let question = play(&root, &mut pocket_sync, &["Connect"]);
+        assert_eq!(question, collection_question(None, &["Favourites"]));
+        let reads = pocket_sync.sent.iter().filter(|sent| sent.url == DEVICE);
+        assert_eq!(reads.count(), 1);
     }
 
     #[test]

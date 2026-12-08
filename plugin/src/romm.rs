@@ -105,7 +105,10 @@ pub enum ConnectError {
 /// What RomM made of the sign-in saved on the card.
 #[derive(Debug, PartialEq)]
 pub enum SignInCheck {
-    Accepted,
+    /// RomM accepts the token. `user` is the RomM user it acts as, who owns the Pocket's device and
+    /// the collections it may mirror: `None` when pairing didn't grant `devices.read`, so RomM
+    /// won't say.
+    Accepted { user: Option<u64> },
     /// RomM doesn't accept the token (expired, revoked, its device deleted, or from another
     /// server), or the device ID isn't the token's.
     Rejected,
@@ -180,7 +183,9 @@ impl From<RequestError> for CreateError {
 /// The Pocket's device, as far as the plugin reads it.
 #[derive(Deserialize)]
 struct Device {
-    user_id: u64,
+    /// The RomM user it belongs to. Its answer is still taken without one: the sign-in works.
+    #[serde(default)]
+    user_id: Option<u64>,
 }
 
 /// A game in a collection, with its files. Keeps only the fields syncing needs.
@@ -370,7 +375,8 @@ fn is_supported(version: &str) -> bool {
     }
 }
 
-/// Asks RomM whether it still accepts `sign_in`, by reading the Pocket's device with it.
+/// Asks RomM whether it still accepts `sign_in`, and whose it is, by reading the Pocket's device
+/// with it.
 pub fn check_sign_in(
     pocket_sync: &mut impl PocketSync,
     base: &BaseUrl,
@@ -380,8 +386,14 @@ pub fn check_sign_in(
         Request::get(base.api(&["devices", sign_in.device_id()])).with_bearer(sign_in.api_key());
     let response = send(pocket_sync, &request)?;
     match response.status {
-        // A 403 means the token works, but pairing didn't grant `devices.read`.
-        200 | 403 => Ok(SignInCheck::Accepted),
+        // Accepted however the device reads: only its user is lost when it can't be read.
+        200 => {
+            let device = parse::<Device>(&response).ok();
+            let user = device.and_then(|device| device.user_id);
+            Ok(SignInCheck::Accepted { user })
+        }
+        // The token works, but pairing didn't grant `devices.read`.
+        403 => Ok(SignInCheck::Accepted { user: None }),
         // RomM hides another device's ID from a token bound to one device as a 404.
         401 | 404 => Ok(SignInCheck::Rejected),
         status => Err(RequestError::Unexpected(status)),
@@ -460,14 +472,9 @@ pub fn signed_in_user(
     base: &BaseUrl,
     sign_in: &SignIn,
 ) -> Result<Option<u64>, ListError> {
-    let request =
-        Request::get(base.api(&["devices", sign_in.device_id()])).with_bearer(sign_in.api_key());
-    match get_list::<Device>(pocket_sync, &request) {
-        Ok(device) => Ok(Some(device.user_id)),
-        Err(ListError::NotAllowed) => Ok(None),
-        // RomM hides another device's ID from a token bound to one device as a 404.
-        Err(ListError::Request(RequestError::Unexpected(404))) => Err(ListError::Rejected),
-        Err(error) => Err(error),
+    match check_sign_in(pocket_sync, base, sign_in)? {
+        SignInCheck::Accepted { user } => Ok(user),
+        SignInCheck::Rejected => Err(ListError::Rejected),
     }
 }
 
@@ -794,14 +801,14 @@ mod tests {
     #[test]
     fn the_sign_in_is_checked_by_reading_the_pockets_device() {
         let mut pocket_sync = FakePocketSync::default();
-        pocket_sync.respond("GET", DEVICE, 200, r#"{"id": "c1a2"}"#);
+        pocket_sync.respond("GET", DEVICE, 200, r#"{"id": "c1a2", "user_id": 1}"#);
         let sign_in = test_sign_in("rmm_secret");
         let checked = check_sign_in(
             &mut pocket_sync,
             &base("https://romm.example.com"),
             &sign_in,
         );
-        assert_eq!(checked, Ok(SignInCheck::Accepted));
+        assert_eq!(checked, Ok(SignInCheck::Accepted { user: Some(1) }));
         assert_eq!(
             pocket_sync.sent[0].headers,
             [("Authorization", "Bearer rmm_secret".to_string())]
@@ -811,7 +818,12 @@ mod tests {
     #[test]
     fn romm_accepts_or_rejects_the_sign_in() {
         let forbidden = test_error_response("Forbidden");
-        assert_eq!(check(403, &forbidden), Ok(SignInCheck::Accepted));
+        let unknown = SignInCheck::Accepted { user: None };
+        assert_eq!(check(403, &forbidden), Ok(unknown));
+        // A device RomM Sync can't read is still the sign-in working.
+        let no_user = Ok(SignInCheck::Accepted { user: None });
+        assert_eq!(check(200, "{}"), no_user);
+        assert_eq!(check(200, "not JSON"), no_user);
         assert_eq!(check(401, "{}"), Ok(SignInCheck::Rejected));
         assert_eq!(check(404, "{}"), Ok(SignInCheck::Rejected));
         assert_eq!(check(500, "oops"), Err(RequestError::Unexpected(500)));

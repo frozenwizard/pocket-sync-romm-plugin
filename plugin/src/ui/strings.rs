@@ -74,6 +74,8 @@ keys! {
     UseAnaloguePocket => "collection.use_analogue_pocket",
     MoreCollections => "collection.more",
     PreviousCollections => "collection.previous",
+    CollectionWithId => "collection.with_id",
+    UnnamedCollection => "collection.unnamed",
     WithoutCoreName => "settings.games_without_core.name",
     WithoutCoreQuery => "settings.games_without_core.query",
     WithoutCoreOn => "settings.games_without_core.on",
@@ -260,13 +262,33 @@ impl Strings {
             .unwrap_or_else(|| panic!("English has no {}", key.path()))
     }
 
-    /// The string for `key`, with each `{name}` in it replaced by its value in `values`.
+    /// The string for `key`, with each `{name}` in it replaced by its value in `values`. It's
+    /// filled in one pass, so a value holding a `{name}` of its own, such as a collection named
+    /// `{host} games`, is never filled in too. A `{name}` with no value stays as it is.
     pub fn fill(&self, key: Key, values: &[(&str, &str)]) -> String {
-        let mut string = self.get(key).to_string();
-        for (name, value) in values {
-            string = string.replace(&format!("{{{name}}}"), value);
+        let mut rest = self.get(key);
+        let mut filled = String::with_capacity(rest.len());
+        while let Some(open) = rest.find('{') {
+            filled.push_str(&rest[..open]);
+            let after = &rest[open + 1..];
+            let placeholder = after.find('}').and_then(|close| {
+                let name = &after[..close];
+                let value = values.iter().find(|(named, _)| *named == name)?.1;
+                Some((value, close))
+            });
+            match placeholder {
+                Some((value, close)) => {
+                    filled.push_str(value);
+                    rest = &after[close + 1..];
+                }
+                None => {
+                    filled.push('{');
+                    rest = after;
+                }
+            }
         }
-        string
+        filled.push_str(rest);
+        filled
     }
 }
 
@@ -353,6 +375,24 @@ mod tests {
             "{line}"
         );
         assert!(!line.contains('{'), "{line}");
+    }
+
+    #[test]
+    fn a_value_is_never_filled_in_again() {
+        let english = Strings::new("en");
+        let line = english.fill(
+            Key::ReadingCollection,
+            &[
+                ("collection", "{host} games"),
+                ("host", "https://romm.example.com"),
+            ],
+        );
+        assert_eq!(
+            line,
+            "Reading the {host} games collection on https://romm.example.com…"
+        );
+        let unnamed = english.fill(Key::CollectionWithId, &[("id", "3")]);
+        assert_eq!(unnamed, "{collection} (#3)");
     }
 
     // Every language falls back to English, so this is what keeps `get` from panicking.
