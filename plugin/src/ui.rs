@@ -7,6 +7,7 @@ use extism_pdk::{FromBytes, Json, ToBytes};
 pub use problems::file_error;
 
 use crate::card::Setting;
+use crate::removal::OnPocket;
 use serde::{Deserialize, Serialize};
 pub use strings::{Key, Strings};
 
@@ -233,18 +234,36 @@ impl Choices for UnpairChoice {
     }
 }
 
-/// Asks before unpairing the Pocket, saying what it removes.
-pub fn unpair(strings: &Strings) -> PluginMessage {
-    unpair_question(strings, UNPAIR)
+/// Asks before unpairing the Pocket from Options, saying what it removes: the games and BIOS
+/// files `on_pocket` counts, or none when it's `None`, since the manifest can't be read.
+pub fn unpair(strings: &Strings, on_pocket: Option<OnPocket>) -> PluginMessage {
+    unpair_question(strings, UNPAIR, on_pocket)
 }
 
-/// The question asked before unpairing, named `name`. It's asked from Options, Settings and the
-/// new-device question under a name for each, since Cancel goes back to each.
-fn unpair_question(strings: &Strings, name: &str) -> PluginMessage {
-    choice::<UnpairChoice>(strings, name, strings.get(Key::UnpairQuery).into())
+/// The question asked before unpairing, named `name`, saying what it removes as `unpair` does.
+/// It's asked from Options, Settings and the new-device question under a name for each, since
+/// Cancel goes back to each.
+fn unpair_question(strings: &Strings, name: &str, on_pocket: Option<OnPocket>) -> PluginMessage {
+    let query = match on_pocket {
+        None => strings.get(Key::UnpairQueryManifestUnreadable).into(),
+        Some(OnPocket {
+            games: 0,
+            bios_files: 0,
+        }) => strings.get(Key::UnpairQuery).into(),
+        Some(OnPocket { games, bios_files }) => {
+            let (games, bios_files) = (games.to_string(), bios_files.to_string());
+            let counts = [
+                ("games", games.as_str()),
+                ("bios_files", bios_files.as_str()),
+            ];
+            strings.fill(Key::UnpairQueryWithFiles, &counts)
+        }
+    };
+    choice::<UnpairChoice>(strings, name, query)
 }
 
-/// A button on the question asked when pairing gives the Pocket a new device.
+/// A button on the question asked when pairing gives the Pocket a new device, and when Sync now
+/// finds the manifest's games recorded with another device (Architecture §13, rule 8).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NewDeviceChoice {
     PairAsNewDevice,
@@ -274,9 +293,19 @@ pub fn new_device(strings: &Strings, host: &str) -> PluginMessage {
     choice::<NewDeviceChoice>(strings, NEW_DEVICE, query)
 }
 
-/// Asks before unpairing the Pocket from the new device pairing just gave it.
-pub fn unpair_new_device(strings: &Strings) -> PluginMessage {
-    unpair_question(strings, UNPAIR_NEW_DEVICE)
+/// Says the games and BIOS files RomM Sync put on the Pocket were recorded with another device
+/// than the one it's paired with on the server at `host`, and asks what to do, with the new-device
+/// question's name and buttons: it's the same question, found by Sync now (Architecture §13, rule
+/// 8).
+pub fn other_device_records(strings: &Strings, host: &str) -> PluginMessage {
+    let query = strings.fill(Key::OtherDeviceRecordsQuery, &[("host", host)]);
+    choice::<NewDeviceChoice>(strings, NEW_DEVICE, query)
+}
+
+/// Asks before unpairing the Pocket from the new-device question, saying what it removes as
+/// `unpair` does.
+pub fn unpair_new_device(strings: &Strings, on_pocket: Option<OnPocket>) -> PluginMessage {
+    unpair_question(strings, UNPAIR_NEW_DEVICE, on_pocket)
 }
 
 /// A button on the menu.
@@ -594,9 +623,9 @@ pub fn chosen_setting(strings: &Strings, setting: Setting, value: &str) -> Optio
     labelled(strings, setting_choices(setting), value)
 }
 
-/// Asks before unpairing the Pocket from Settings.
-pub fn unpair_from_settings(strings: &Strings) -> PluginMessage {
-    unpair_question(strings, UNPAIR_FROM_SETTINGS)
+/// Asks before unpairing the Pocket from Settings, saying what it removes as `unpair` does.
+pub fn unpair_from_settings(strings: &Strings, on_pocket: Option<OnPocket>) -> PluginMessage {
+    unpair_question(strings, UNPAIR_FROM_SETTINGS, on_pocket)
 }
 
 #[cfg(test)]

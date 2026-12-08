@@ -20,10 +20,13 @@
     "back": "Back"
   },
   "unpair": {
-    "query": "Unpair this Pocket from RomM? Its device is deleted in RomM, and the RomM address and sign-in are deleted from the Pocket. The Pocket keeps its ID and its saves."
+    "query": "Unpair this Pocket from RomM? Its device is deleted in RomM, and the RomM address and sign-in are deleted from the Pocket. The Pocket keeps its ID and its saves.",
+    "query_with_files": "Unpair this Pocket from RomM? Its device is deleted in RomM, and the RomM address and sign-in are deleted from the Pocket, with the games and BIOS files RomM Sync put on it (games: {games}, BIOS files: {bios_files}). The Pocket keeps its ID and its saves.",
+    "query_manifest_unreadable": "Unpair this Pocket from RomM? Its device is deleted in RomM, and the RomM address and sign-in are deleted from the Pocket. RomM Sync can't read romm-sync/manifest.json, its record of the games and BIOS files it put on the Pocket, so they stay, and the manifest is deleted. The Pocket keeps its ID and its saves."
   },
   "new_device": {
-    "query": "Pairing gave this Pocket a new device in RomM instead of the one it synced with before: that one was deleted in RomM, or {host} is a different RomM server. Pair as new device to sync with the new one, or unpair to delete it. Nothing is saved until you choose.",
+    "query": "Pairing gave this Pocket a new device in RomM instead of the one it synced with before: that one was deleted in RomM, or {host} is a different RomM server. Pair as new device to sync with the new one: the games and BIOS files RomM Sync already put on the Pocket stay, but it no longer updates or removes them. Or unpair to delete the new device, and remove those files. Nothing is saved until you choose.",
+    "other_device_records_query": "The games and BIOS files RomM Sync put on this Pocket were recorded with a different RomM device than the one it's paired with now: that one was deleted in RomM, or {host} is a different RomM server. Pair as new device to sync with the one it's paired with now: those files stay on the Pocket, but RomM Sync no longer updates or removes them. Or unpair to delete this Pocket's device in RomM, and remove those files. Nothing changes until you choose.",
     "pair": "Pair as new device"
   },
   "menu": {
@@ -97,6 +100,11 @@
     "pairing_busy": "RomM has had too many pairing attempts from this computer. Wait a minute, then connect again.",
     "paired": "This Pocket is paired with RomM.",
     "new_device_cancelled": "Nothing has changed on the Pocket. The new device stays in RomM, and Connect will ask about it again.",
+    "other_device_records_cancelled": "Nothing was synced, and nothing has changed on the Pocket. Sync now will ask again.",
+    "records_cleared": "RomM Sync's records of the games and BIOS files it put on this Pocket are cleared, since they were another device's. The files stay on the Pocket, but RomM Sync no longer updates or removes them.",
+    "manifest_replaced": "romm-sync/manifest.json on the card, RomM Sync's record of the games and BIOS files it put on this Pocket, can't be read, so it's replaced with an empty one for the new device. The files stay on the Pocket, but RomM Sync no longer updates or removes them:",
+    "manifest_backup_left": "romm-sync/manifest.json, RomM Sync's record of the games and BIOS files it put on this Pocket, is missing from the card, and its backup, manifest.json.bak, can't be read, so RomM Sync starts an empty manifest.json for the new device and leaves the backup as it is. The files stay on the Pocket, but RomM Sync no longer updates or removes them. You may be able to recover the backup by fixing the problem below, or delete it by hand; the next sync that saves the manifest replaces it:",
+    "records_not_cleared": "Couldn't clear the records in romm-sync/manifest.json on the card, so the new sign-in wasn't saved.",
     "sign_in_not_saved": "Couldn't save the sign-in to romm-sync/server.json on the card.",
     "permissions_missing": "RomM didn't allow everything RomM Sync asked for. Missing: {permissions}.",
     "games_off": "Syncing games is off: it needs {permissions}.",
@@ -109,6 +117,13 @@
     "unpair_rejected": "RomM didn't accept this Pocket's sign-in, so the Pocket can't be unpaired. Nothing has changed on the Pocket. Check the server address. If the sign-in expired, connect to pair again, then unpair. If this Pocket's device was already deleted in RomM, delete romm-sync/server.json on the card.",
     "unpair_not_allowed": "RomM didn't let this Pocket delete its device: that needs {permissions}, which pairing didn't grant. Nothing has changed on the Pocket. Delete this Pocket's device in RomM, then delete romm-sync/server.json on the card.",
     "unpair_no_device": "RomM has no device with the ID in romm-sync/server.json for this sign-in, so the Pocket can't be unpaired. Nothing has changed on the Pocket. Delete this Pocket's device in RomM, then delete romm-sync/server.json on the card.",
+    "manifest_unreadable_at_unpair": "romm-sync/manifest.json on the card, RomM Sync's record of the games and BIOS files it put on this Pocket, can't be read, so unpairing leaves them on the Pocket and deletes it:",
+    "files_left_on_pocket": "RomM Sync couldn't read romm-sync/manifest.json, so the games and BIOS files it put on this Pocket stay.",
+    "removing_files": "Removing the games and BIOS files RomM Sync put on this Pocket…",
+    "file_not_removed": "Couldn't remove {path} from the Pocket, so it stays. Delete it by hand:",
+    "games_removed": "Games removed: {count}",
+    "bios_removed": "BIOS files removed: {count}",
+    "manifest_not_deleted": "Couldn't delete romm-sync/manifest.json and manifest.json.bak, RomM Sync's record of the games and BIOS files it put on this Pocket. Delete them by hand, or the next Sync now will ask about them:",
     "server_file_not_deleted": "This Pocket's device is deleted in RomM, but romm-sync/server.json couldn't be deleted from the card. Delete it by hand.",
     "reading_collection": "Reading the {collection} collection on {host}…",
     "collection_gone": "{host} no longer has the {collection} collection this Pocket mirrors: it was deleted, or you can't see it any more. Choose another.",
@@ -122,7 +137,6 @@
     "manifest_unreadable": "romm-sync/manifest.json on the card, RomM Sync's record of the games it put on this Pocket, can't be read, and there's no backup of it RomM Sync can use, so nothing was synced. Fix the problem below, or delete romm-sync/manifest.json and manifest.json.bak: RomM Sync then leaves the games already on the Pocket alone.",
     "manifest_backup_unreadable": "romm-sync/manifest.json, RomM Sync's record of the games it put on this Pocket, is missing from the card, and its backup, manifest.json.bak, can't be read, so nothing was synced. Fix the problem below in manifest.json.bak, or delete it: RomM Sync then leaves the games already on the Pocket alone.",
     "manifest_from_backup": "romm-sync/manifest.json on the card is missing or can't be read, so RomM Sync is using its backup, manifest.json.bak.",
-    "manifest_other_device": "The games and BIOS files RomM Sync put on this Pocket were recorded with a different RomM device than the one this Pocket is paired with now, so nothing was synced. To sync with the new device, delete romm-sync/manifest.json and manifest.json.bak on the card: RomM Sync then leaves the files already on the Pocket alone.",
     "manifest_not_saved": "Couldn't save romm-sync/manifest.json on the card, so nothing was synced.",
     "cores_unreadable": "The Cores folder on the card can't be read, so RomM Sync finds no cores on this Pocket:",
     "core_entry_unreadable": "Something in the Cores folder on the card can't be read, so RomM Sync skips it:",

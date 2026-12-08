@@ -21,8 +21,11 @@ pub use cores::{BiosFile, Core, Extensions, UnreadableCore};
 /// The Pocket's folder of cores.
 const CORES: &str = "Cores";
 
+/// The Pocket's folder of games and the files cores take, where game and BIOS files go.
+const ASSETS: &str = "Assets";
+
 /// Folders every Pocket card has.
-const POCKET_FOLDERS: [&str; 3] = [CORES, "Assets", "Platforms"];
+const POCKET_FOLDERS: [&str; 3] = [CORES, ASSETS, "Platforms"];
 
 /// The plugin's folder on the card.
 const FOLDER: &str = "romm-sync";
@@ -209,6 +212,24 @@ pub enum Recovered<T> {
     Backup(T, Option<FileError>),
 }
 
+impl<T> Recovered<T> {
+    /// The file read, whichever copy it came from.
+    pub fn into_inner(self) -> T {
+        match self {
+            Recovered::File(file) | Recovered::Backup(file, _) => file,
+        }
+    }
+}
+
+/// What `Card::delete_managed` found at a managed file's path.
+#[derive(Debug, PartialEq)]
+pub enum Deletion {
+    /// The file, now deleted.
+    Deleted,
+    /// Nothing: it was already gone.
+    Gone,
+}
+
 /// Why `Card::read_with_backup` read neither a file nor its backup, naming the one to fix.
 #[derive(Debug, PartialEq)]
 pub enum Unreadable {
@@ -376,10 +397,7 @@ impl Card {
     /// Deletes `romm-sync/server.json`, the RomM address and sign-in, leaving the Pocket's ID. A
     /// missing file counts as deleted. The error says why it can't be deleted.
     pub fn delete_server_file(&self) -> Result<(), FileError> {
-        match fs::remove_file(self.path(SERVER_FILE)) {
-            Err(error) if error.kind() != ErrorKind::NotFound => Err(error.into()),
-            _ => Ok(()),
-        }
+        delete_if_there(&self.path(SERVER_FILE))
     }
 
     /// Reads `romm-sync/server.json` as plain JSON, applies `change`, and writes it back. A missing
@@ -401,7 +419,7 @@ impl Card {
     }
 
     /// The JSON file `name` in the plugin's folder, or `None` if there's no such file.
-    fn read<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>, FileError> {
+    pub fn read<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>, FileError> {
         read_json(&self.path(name))
     }
 
@@ -455,6 +473,33 @@ impl Card {
         Ok(())
     }
 
+    /// Deletes the JSON file `name` in the plugin's folder, its backup, `<name>.bak`, and the
+    /// `<name>.tmp` a cut-off `write_with_backup` may have left. The backup goes before the file, so
+    /// a delete cut off in between never leaves the backup for `read_with_backup` to bring back. A
+    /// missing one counts as deleted. The error says why one can't be deleted.
+    pub fn delete_with_backup(&self, name: &str) -> Result<(), FileError> {
+        delete_if_there(&with_suffix(&self.path(name), ".tmp"))?;
+        self.delete_backup(name)?;
+        delete_if_there(&self.path(name))
+    }
+
+    /// Deletes the backup `write_with_backup` keeps of the JSON file `name` in the plugin's folder,
+    /// `<name>.bak`. A missing one counts as deleted. The error says why it can't be deleted.
+    pub fn delete_backup(&self, name: &str) -> Result<(), FileError> {
+        delete_if_there(&self.path(&backup_name(name)))
+    }
+
+    /// Deletes the managed game or BIOS file at `path`, from the card's root: the path the manifest
+    /// records it at (Architecture §7.3). It isn't read first. The error says why it can't be
+    /// deleted.
+    pub fn delete_managed(&self, path: &str) -> Result<Deletion, FileError> {
+        match fs::remove_file(self.root.join(path)) {
+            Ok(()) => Ok(Deletion::Deleted),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Deletion::Gone),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Writes `bytes` as the game or BIOS file at `path`, from the card's root, creating its folder.
     /// It goes to `<path>.romm-sync.part` first, then is renamed, so a card pulled out mid-write
     /// never holds half a game. The name is RomM Sync's own, so a file of the user's is never truncated or
@@ -487,6 +532,14 @@ impl Card {
                 let _ = fs::remove_file(path);
             }
         }
+    }
+
+    /// Deletes the `<name>.romm-sync.part` files cut-off game and BIOS file copies left anywhere in
+    /// `Assets/`: Unpair, which removes everything the plugin put on the Pocket. Best effort: one
+    /// that can't be deleted, or a folder that can't be read, is left. Links aren't followed, so
+    /// nothing outside `Assets/` is touched.
+    pub fn remove_leftover_game_parts(&self) {
+        remove_parts_in(&self.root.join(ASSETS));
     }
 
     /// The path of `name` in the plugin's folder.
@@ -546,6 +599,33 @@ fn describe(path: &str, error: json::Error) -> FileError {
 /// The JSON the plugin writes for `file`.
 fn to_json(file: &impl Serialize) -> Vec<u8> {
     json::to_vec_pretty(file).expect("the plugin's files serialize")
+}
+
+/// Deletes every `<name>.romm-sync.part` file in `folder` and the folders inside it, without
+/// following links. Best effort, as `Card::remove_leftover_game_parts` says.
+fn remove_parts_in(folder: &Path) {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if kind.is_dir() {
+            remove_parts_in(&path);
+        } else if kind.is_file() && entry.file_name().to_string_lossy().ends_with(GAME_PART) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Deletes the file at `path`. A missing one counts as deleted.
+fn delete_if_there(path: &Path) -> Result<(), FileError> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
 }
 
 /// The name of the backup of the plugin's file `name`.
@@ -1010,6 +1090,58 @@ mod tests {
         assert!(card.has(path));
         assert_eq!(fs::read(root.path().join(path)).unwrap(), b"the game");
         assert!(!card.has("Assets/gb/common/Tetris (World).gb.romm-sync.part"));
+    }
+
+    /// Where the plugin writes Tetris on a test card.
+    const TETRIS: &str = "Assets/gb/common/Tetris (World).gb";
+
+    #[test]
+    fn a_managed_file_is_deleted_by_its_path_whatever_it_holds_now() {
+        let root = test_card();
+        let card = Card::new(root.path());
+        card.write_game(TETRIS, b"the game").unwrap();
+        fs::write(root.path().join(TETRIS), b"a patched game").unwrap();
+        assert_eq!(card.delete_managed(TETRIS), Ok(Deletion::Deleted));
+        assert!(!card.has(TETRIS));
+        assert_eq!(card.delete_managed(TETRIS), Ok(Deletion::Gone));
+    }
+
+    #[test]
+    fn leftover_game_copies_are_removed_from_every_folder_in_assets_and_nothing_else() {
+        let root = test_card();
+        let card = Card::new(root.path());
+        let assets = root.path().join(ASSETS);
+        let parts = [
+            assets.join("gb/common/Tetris (World).gb.romm-sync.part"),
+            assets.join("ngpc/janisc.NGPC/boot0.rom.romm-sync.part"),
+        ];
+        let kept = [
+            assets.join("gb/common/Tetris (World).gb"),
+            assets.join("gb/common/notes.part"),
+            root.path()
+                .join("Saves/gb/common/Tetris (World).sav.romm-sync.part"),
+        ];
+        for file in parts.iter().chain(&kept) {
+            test_json::write_text(file, "x");
+        }
+        card.remove_leftover_game_parts();
+        assert!(parts.iter().all(|part| !part.exists()));
+        assert!(kept.iter().all(|file| file.is_file()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_managed_file_that_cant_be_deleted_is_reported_and_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = test_card();
+        let card = Card::new(root.path());
+        card.write_game(TETRIS, b"the game").unwrap();
+        let folder = root.path().join("Assets/gb/common");
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+        let deleted = card.delete_managed(TETRIS);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(deleted, Err(FileError::Io(IoProblem::NotAllowed)));
+        assert!(card.has(TETRIS));
     }
 
     #[test]

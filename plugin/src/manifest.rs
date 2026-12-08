@@ -113,6 +113,11 @@ impl Manifest {
         self.games.get(&game_id)
     }
 
+    /// Every game the plugin put on the Pocket.
+    pub fn games(&self) -> impl Iterator<Item = &GameRecord> {
+        self.games.values()
+    }
+
     /// Records game `game_id` as `record`, replacing any record of it.
     pub fn record(&mut self, game_id: u64, record: GameRecord) {
         self.games.insert(game_id, record);
@@ -123,9 +128,30 @@ impl Manifest {
         self.bios_files.get(path)
     }
 
+    /// Every BIOS file the plugin put on the Pocket, with its path on the card.
+    pub fn bios_files(&self) -> impl Iterator<Item = (&str, &BiosRecord)> {
+        self.bios_files
+            .iter()
+            .map(|(path, record)| (path.as_str(), record))
+    }
+
     /// Records the BIOS file at `path` on the card as `record`, replacing any record of it.
     pub fn record_bios_file(&mut self, path: &str, record: BiosRecord) {
         self.bios_files.insert(path.into(), record);
+    }
+
+    /// Whether it records no games and no BIOS files.
+    pub fn is_empty(&self) -> bool {
+        self.games.is_empty() && self.bios_files.is_empty()
+    }
+
+    /// Forgets every game and BIOS file, whose files stay on the Pocket, no longer managed, and
+    /// moves the manifest to RomM device `romm_device_id`: Pair as new device, whose RomM IDs may
+    /// be another server's (Architecture §13, rule 8).
+    pub fn clear(&mut self, romm_device_id: &str) {
+        self.games.clear();
+        self.bios_files.clear();
+        self.romm_device_id = romm_device_id.into();
     }
 
     /// Matches the manifest to RomM device `romm_device_id`, the one the Pocket syncs with now. A
@@ -133,7 +159,7 @@ impl Manifest {
     pub fn match_device(&mut self, romm_device_id: &str) -> DeviceMatch {
         if self.romm_device_id == romm_device_id {
             DeviceMatch::Same
-        } else if self.games.is_empty() && self.bios_files.is_empty() {
+        } else if self.is_empty() {
             self.romm_device_id = romm_device_id.into();
             DeviceMatch::Moved
         } else {
@@ -148,6 +174,13 @@ pub fn load(card: &Card) -> Result<Option<Recovered<Manifest>>, Unreadable> {
     card.read_with_backup(FILE)
 }
 
+/// The manifest on the card, without falling back to its backup: Unpair, which deletes both,
+/// removes only what the manifest itself records. `None` when there's no such file. The error says
+/// why it can't be read.
+pub fn load_without_backup(card: &Card) -> Result<Option<Manifest>, FileError> {
+    card.read(FILE)
+}
+
 /// Writes `manifest` to the card with its revision raised, keeping the one it replaces as the
 /// backup. The error says why it can't be written.
 pub fn save(card: &Card, manifest: &mut Manifest) -> Result<(), FileError> {
@@ -155,11 +188,26 @@ pub fn save(card: &Card, manifest: &mut Manifest) -> Result<(), FileError> {
     card.write_with_backup(FILE, manifest)
 }
 
+/// Writes `manifest`, whose records were just cleared, as `save` does, then deletes the backup,
+/// which holds the records it replaced: kept, `load` would bring them back whenever the manifest
+/// can't be read (Architecture §13, rule 8). The error says why either can't be done.
+pub fn save_cleared(card: &Card, manifest: &mut Manifest) -> Result<(), FileError> {
+    save(card, manifest)?;
+    card.delete_backup(FILE)
+}
+
+/// Deletes the manifest and its backup from the card: Unpair, once the files it records are
+/// removed (Architecture §5.5). The error says why one can't be deleted.
+pub fn delete(card: &Card) -> Result<(), FileError> {
+    card.delete_with_backup(FILE)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::card::test_json;
     use extism_pdk::json::json;
+    use std::fs;
 
     /// Device `c1a2`'s manifest, with Metroid Fusion unzipped from RomM's zip, and the Neo Geo
     /// Pocket's BIOS file.
@@ -272,6 +320,60 @@ mod tests {
         let mut manifest = metroid_fusion();
         assert_eq!(manifest.match_device("b7e9"), DeviceMatch::Other);
         assert_eq!(manifest, metroid_fusion());
+    }
+
+    #[test]
+    fn clearing_forgets_every_game_and_bios_file_for_the_new_device() {
+        let mut manifest = metroid_fusion();
+        manifest.revision = 41;
+        assert!(!manifest.is_empty());
+        manifest.clear("b7e9");
+        let mut cleared = Manifest::new("b7e9");
+        cleared.revision = 41;
+        assert_eq!(manifest, cleared);
+        assert!(manifest.is_empty());
+    }
+
+    #[test]
+    fn a_cleared_manifest_keeps_no_backup_of_the_records_it_replaced() {
+        let root = card::test_card();
+        let card = Card::new(root.path());
+        let mut manifest = metroid_fusion();
+        save(&card, &mut manifest).unwrap();
+        manifest.clear("b7e9");
+        save_cleared(&card, &mut manifest).unwrap();
+        assert!(!test_json::file(&root, "manifest.json.bak").exists());
+        assert_eq!(load(&card), Ok(Some(Recovered::File(manifest))));
+    }
+
+    #[test]
+    fn loading_without_the_backup_never_falls_back_to_it() {
+        let root = card::test_card();
+        let card = Card::new(root.path());
+        let mut manifest = metroid_fusion();
+        save(&card, &mut manifest).unwrap();
+        save(&card, &mut manifest).unwrap();
+        test_json::write_text(&test_json::file(&root, FILE), "{");
+        assert!(load_without_backup(&card).is_err());
+        fs::remove_file(test_json::file(&root, FILE)).unwrap();
+        assert_eq!(load_without_backup(&card), Ok(None));
+    }
+
+    #[test]
+    fn deleting_takes_the_manifest_its_backup_and_a_leftover_temporary_file() {
+        let root = card::test_card();
+        let card = Card::new(root.path());
+        let mut manifest = metroid_fusion();
+        save(&card, &mut manifest).unwrap();
+        save(&card, &mut manifest).unwrap();
+        let temporary = test_json::file(&root, "manifest.json.tmp");
+        test_json::write_text(&temporary, "{");
+        delete(&card).unwrap();
+        assert_eq!(load(&card), Ok(None));
+        assert!(!test_json::file(&root, "manifest.json.bak").exists());
+        assert!(!temporary.exists());
+        // Already gone counts as deleted.
+        assert_eq!(delete(&card), Ok(()));
     }
 
     #[test]

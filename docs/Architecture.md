@@ -152,7 +152,7 @@ The same Pocket on a second computer needs no setup: the card carries the addres
 
 ### 5.2 Sync now
 
-1. **Preflight:** check the card looks like a Pocket card (`Cores/`, `Assets/`, `Platforms/`); load the card's files, including the address and sign-in in `server.json`; check the server; delete leftover `.part` files in the plugin's folders; empty `host/tmp/`.
+1. **Preflight:** check the card looks like a Pocket card (`Cores/`, `Assets/`, `Platforms/`); load the card's files, including the address and sign-in in `server.json`; check the server; delete leftover `.part` files in the plugin's folders; empty `host/tmp/`. A manifest recorded with another device than `server.json`'s asks the new-device question before anything else ([13](#13-safety-rules), rule 8).
 2. **(M6) Claim install requests** and add the playable games to the Pocket collection ([section 11](#11-install-on-device)).
 3. **Plan games:** fetch the Pocket collection's games with their files and compare them with the manifest, the card and the installed cores. This gives add, update, rename, adopt, remove, re-add and skip lists ([9.3](#93-planning)), and the BIOS files the games need ([9.5](#95-bios-files)).
 4. **Saves:** sync the saves of games in the manifest, including games about to be removed. Ask about each save conflict ([5.4](#54-save-conflicts)). A game to be removed whose conflict is skipped stays on the card for now.
@@ -184,7 +184,12 @@ Whichever copy isn't chosen is kept ([10.5](#105-conflicts-and-keeping-the-other
 
 **Options**, on the first screen, works before connecting, so a run that ended on a bad address can still reach it:
 - **Change server address:** asks for the new address, saves it in `server.json` (keeping the rest of the file, the sign-in included) and connects. A server that moved accepts the sign-in, so there's no pairing again. A different server rejects it, so Connect pairs, and the device ID pairing returns differs from the saved one, which is asked about before anything is saved ([13](#13-safety-rules), rule 8). Editing `server.json` by hand works too; the plugin reads it again each time it's needed.
-- **Unpair:** asks first, then checks the server (heartbeat), deletes the Pocket's device in RomM, and deletes `server.json`, so the next step asks for an address and pairs. From M2 the question also says how many games and BIOS files it removes ([13](#13-safety-rules), rule 5), and Unpair removes the games and BIOS files RomM Sync put on the Pocket and deletes `manifest.json` and its backup, whose device ID would otherwise trip rule 8 after pairing again. The Pocket keeps `device.json` (its ID) and its saves.
+- **Unpair:** asks first, saying how many games and BIOS files it removes ([13](#13-safety-rules), rule 5): those the manifest records whose file is on the card. Then it checks the server (heartbeat), deletes the Pocket's device in RomM, removes the games and BIOS files RomM Sync put on the Pocket, deletes `manifest.json` and its backup, whose device ID would otherwise trip rule 8 after pairing again, and deletes `server.json` last, so the next step asks for an address and pairs. The Pocket keeps `device.json` (its ID) and its saves.
+  - Only managed files are removed ([7.3](#73-rules)): each by the path the manifest records, without reading it, so a file changed by hand at that path goes too. The log ends with how many games and BIOS files were removed.
+  - Only `manifest.json` itself is read, for the question and the removal, never its backup: an older backup could count the wrong games, and Unpair deletes it unread.
+  - The `<name>.romm-sync.part` files cut-off copies left anywhere in `Assets/`, and a `manifest.json.tmp` a cut-off manifest write left, are deleted too ([13](#13-safety-rules), rule 2).
+  - A file that can't be deleted is logged with why, and the rest are removed; the manifest is deleted all the same, so the user deletes that file by hand. A manifest that can't be deleted is logged, and the next Sync now asks about it (rule 8).
+  - A manifest that can't be read is logged, with why, before the question, which then says the files stay: Unpair leaves them and deletes the manifest, and the log says only that they stayed.
   - When RomM doesn't delete the device (it doesn't accept the sign-in, pairing didn't grant `devices.write`, or the device isn't the sign-in's), the plugin says why and how to clean up by hand (in RomM, and by deleting `server.json`), changes nothing on the Pocket, and goes back to Options.
   - When RomM deleted the device but `server.json` can't be deleted, the run stops and says to delete it by hand.
   - A Pocket with no address or no sign-in isn't paired, so there's nothing to unpair.
@@ -328,8 +333,8 @@ Every file has a `schema` number, so a later plugin can tell an older file. `dev
 - `save` is missing until the game has a synced save. If the save file is deleted on the Pocket, the record stays, so the plugin knows it was deleted rather than never made ([10.3](#103-decisions)). When the game is removed, the whole entry goes, save record included.
 - `bios_files` holds the BIOS files the plugin put on the card, keyed by their path, since two cores can share one. `size` and `md5` are the file as written; `romm_firmware_id`, `romm_file_name` and `romm_file_md5` are RomM's firmware file it came from, which is copied as it is. `romm_file_md5` is `null` when RomM has no hash for it.
 - `revision` goes up on every write, so a computer can tell whether a cached copy is current.
-- Written to `manifest.json.tmp`, then the old file is renamed to `manifest.json.bak` and the new one renamed into place. An old file that can't be read isn't kept, so the backup stays the last good copy. On load, a missing or broken `manifest.json` falls back to `.bak`. When neither can be read, Sync now stops and leaves both alone.
-- A Pocket without one gets one at its first Sync now, with `server.json`'s `romm_device_id`, so the card says which device its games are recorded with.
+- Written to `manifest.json.tmp`, then the old file is renamed to `manifest.json.bak` and the new one renamed into place. An old file that can't be read isn't kept, so the backup stays the last good copy. On load, a missing or broken `manifest.json` falls back to `.bak`, except for Unpair, which reads only `manifest.json` ([5.5](#55-options-and-settings)). When neither can be read, Sync now stops and leaves both alone.
+- A Pocket without one gets one at its first Sync now, with `server.json`'s `romm_device_id`, so the card says which device its games are recorded with. Unpair deletes it and its backup, once it has removed the files it records ([5.5](#55-options-and-settings)); Pair as new device clears its records ([13](#13-safety-rules), rule 8).
 - Written every few games, right after every save upload, download or deletion, and at the end of a run. Writing after each save change means a cut-off run never mistakes the plugin's own upload for a change in RomM. Until adopting comes (M3), it's also written after every game and BIOS file copied: a file copied but not recorded would be skipped by every later sync.
 
 ### 7.2 On the computer (`host/`)
@@ -346,7 +351,7 @@ Nothing in `host/` is needed to sync. It holds working files and backups only.
 
 - The card holds everything any computer needs to carry on syncing, the address and the sign-in included.
 - The sign-in is on the card, so a lost card carries a working sign-in until it's revoked in RomM ([section 15](#15-security-and-privacy)).
-- The plugin only ever replaces, renames or deletes managed files: card files in the manifest that still match its recorded size and hash.
+- The plugin only ever replaces, renames or deletes managed files: the card files the manifest records, at the paths it records. It doesn't read a file to check it first. The size and MD5 recorded when it wrote each one, with RomM's file's, say which of RomM's files it is, so (M3) a file changed in RomM is spotted and updated.
 
 ## 8. RomM API used
 
@@ -510,10 +515,7 @@ Some cores won't play a game without a BIOS file, such as jotego's Neo Geo Pocke
 8. **Never removed by a sync:** not when RomM no longer has the file, the core is uninstalled or `copy_bios_files` turns `false`, since a core may still need it. Only Unpair removes the BIOS files the plugin put on the Pocket, and its question counts them ([5.5](#55-options-and-settings)). Pair as new device clears their records ([13](#13-safety-rules), rule 8). (M3) Adopting and updates apply to them as to games: an identical file already at the path is recorded, and one whose RomM file changed is replaced.
 9. **Permissions:** `firmware.read`, and `platforms.read` for the name match. When RomM refuses the firmware list, the log says copying BIOS files is off, and the games sync as usual.
 
-Built so far (M2): all of the above except what's marked M3, and:
-- Unpair removing BIOS files, which comes with Unpair removing games.
-- Pair as new device clearing their records, which comes with clearing the games' (§13, rule 8).
-- Games of a collection the Pocket no longer mirrors, which stay on the card until M3 removes them: they don't count in step 1 yet, so a BIOS file only they need isn't copied. Deferred: once M3 removes such games, only games recorded but kept back (a skipped save conflict) are left to count.
+Built so far (M2): all of the above except what's marked M3, and games of a collection the Pocket no longer mirrors, which stay on the card until M3 removes them: they don't count in step 1 yet, so a BIOS file only they need isn't copied. Deferred: once M3 removes such games, only games recorded but kept back (a skipped save conflict) are left to count.
 
 ## 10. Save sync
 
@@ -628,22 +630,29 @@ Pocket Sync calls `start()` once, then `handle_response()` with each answer, and
 start ──► Check card, Pocket ID ──► [no server.json] ──Text──► Connect
                                 └─► [server.json] ──Choice──► Connect / Options / Exit
 Options ──► Change server address ──Text──► Connect
-        └─► Unpair ──Choice──► Heartbeat ──► Delete the device in RomM ──► Delete server.json ──Text──► Connect
+        └─► Unpair ──Choice──► Heartbeat ──► Delete the device in RomM ──► Remove games and BIOS files,
+                               delete the manifest ──► Delete server.json ──Text──► Connect
 Connect ──► Heartbeat ──► Sign-in check ──► [none, or rejected] Pair ──► [no collection] ──Choice──► Collection
                                                                      └─► [new device] ──Choice──► New device
-New device ──► Pair as new device ──► Forget the collection ──Choice──► Collection
-           └─► Unpair ──Choice──► Heartbeat ──► Delete the new device in RomM ──► Delete server.json ──Text──► Connect
+New device ──► Pair as new device ──► Clear the manifest's records, forget the collection ──Choice──► Collection
+           └─► Unpair ──Choice──► Heartbeat ──► Delete the new device in RomM ──► Remove games and BIOS files,
+                                  delete the manifest ──► Delete server.json ──Text──► Connect
                       └─► Cancel ──Choice──► New device
            └─► Cancel ──Choice──► Connect / Options / Exit
 Collection ──► a collection, or Use "Analogue Pocket" (made if missing) ──► save ──► Menu, or Settings
            └─► More… / Previous ──Choice──► Collection
            └─► Back ──► where it was asked: Connect / Options / Exit, Settings, or Menu
-Menu ──Sync now──► [no collection, or RomM no longer has it] ──Choice──► Collection
+Menu ──Sync now──► [manifest of another device] ──Choice──► Other device's records
+                └─► [no collection, or RomM no longer has it] ──Choice──► Collection
                 └─► (M6 Claim) ──► Plan ──► Saves ──Choice per conflict──► Confirm ──Choice──►
                     Transfer ──► New-game saves ──► (M6 Report) ──► Finish ──► Menu
+Other device's records ──► Pair as new device ──► Clear the manifest's records ──► Sync now
+                       └─► Unpair ──Choice──► as from Settings, with Cancel back here and the menu instead of Settings
+                       └─► Cancel ──Choice──► Menu
 Menu ──Settings──► Change collection ──Choice──► Collection
                 └─► a setting ──Choice──► [its value changed] save ──► Settings
-                └─► Unpair ──Choice──► Heartbeat ──► Delete the device in RomM ──► Delete server.json ──Text──► Connect
+                └─► Unpair ──Choice──► Heartbeat ──► Delete the device in RomM ──► Remove games and BIOS files,
+                               delete the manifest ──► Delete server.json ──Text──► Connect
                                └─► [Cancel, not paired, device not deleted] ──► Settings
                                └─► [server can't be used, sign-in rejected] ──Choice──► Connect / Options / Exit
                 └─► Back ──► Menu
@@ -655,17 +664,17 @@ Menu ──Exit──► Exit
 ## 13. Safety rules
 
 1. **Never touch a file the plugin didn't write.** Only managed files are replaced, renamed or deleted.
-2. **No half-written files on the card.** Every card write goes to `.part` and is renamed when complete. Leftover `.part` files in the plugin's folders are deleted at the start of a run. Leftover `<name>.romm-sync.part` game files in `Assets/` are cleaned up from M3, with removals; until then the next copy of the same game replaces its own.
+2. **No half-written files on the card.** Every card write goes to `.part` and is renamed when complete. Leftover `.part` files in the plugin's folders are deleted at the start of a run. Leftover `<name>.romm-sync.part` game and BIOS files in `Assets/` are deleted by Unpair, and from M3 with removals too; until then the next copy of the same game replaces its own.
 3. **The manifest is replaced safely** (`.tmp`, `.bak`, rename) and written every few games and after every save change, so a cut-off run loses at most a few game entries and no save records. Until adopting comes (M3), it's written after every game copied.
 4. **A cut-off run recovers.** A card file with the right name that's missing from the manifest, and whose size and hash match RomM's, is adopted rather than downloaded again. (M6) Claimed requests come back on the next claim.
 5. **Ask before deleting games,** and say how many and which. BIOS files are only ever deleted by Unpair, which counts them in its question.
 6. **Saves are never lost.** The copy not chosen in a conflict is kept ([10.5](#105-conflicts-and-keeping-the-other-copy)), every card save the plugin replaces or deletes is backed up in `host/backups/`, and saves of removed games stay on the card.
 7. **Card full:** stop the transfer, delete the current `.part`, write the manifest, and say how much was left. (M6) Waiting install requests stay unreported.
 8. **New device:** a RomM device ID from pairing that differs from the one in `server.json` means the Pocket's device was deleted in RomM, or the address points at a different RomM server; the plugin can't tell which. It saves nothing until the user chooses:
-   - **Pair as new device** saves the new sign-in and starts fresh with it. `collection` is cleared first, so the collection is asked for again, and a run cut off between the two never syncs the old server's collection ID with the new sign-in. (M2) The manifest's game and BIOS file records are cleared (the files become unmanaged and are never deleted), so matching files are adopted again on the next plan. Not built yet: until it is, the manifest keeps the old device's ID, so Sync now stops at it, as the last bullet below says, and the log says to delete `manifest.json` and `manifest.json.bak`. `save_pairing` in `plugin/src/flow.rs` says how to build it.
+   - **Pair as new device** saves the new sign-in and starts fresh with it. The manifest's game and BIOS file records are cleared first, and the manifest takes the new device's ID; the files become unmanaged and are never replaced or deleted, so (M3) matching files are adopted again on the next plan. Until adopting comes, each is a file in the way. The backup, which holds the cleared records, is deleted once the cleared manifest is saved, so it can't bring them back. A `manifest.json` that can't be read is replaced by an empty one, once the log says why. One that's missing, with a backup that can't be read, gets an empty one too, and the backup is left as it is: the log says the user may recover it by fixing it, or delete it by hand, until the next save of the manifest replaces it. Then `collection` is cleared, so the collection is asked for again. A run cut off before the sign-in is saved never syncs the old server's records or collection ID with the new sign-in.
    - **Unpair** asks first, then unpairs as Options does ([5.5](#55-options-and-settings)) with the new sign-in, so it deletes the new device in RomM. Cancel on that question comes back to this one.
    - **Cancel** saves nothing and offers Connect again. The new device stays in RomM, and the next Connect asks again.
-   - (M2) A manifest whose `romm_device_id` differs from `server.json`'s (a run cut off before the manifest was cleared, or a hand edit) gets the same question, with the sign-in in `server.json`. Nothing syncs until the user chooses. A manifest with no games and no BIOS files has nothing to mix up, so it takes `server.json`'s device ID instead.
+   - A manifest whose `romm_device_id` differs from `server.json`'s (a manifest Unpair couldn't delete, `server.json` deleted by hand, or a hand edit) gets the same question from Sync now, with the sign-in in `server.json`, before RomM is asked anything. Nothing syncs until the user chooses. **Pair as new device** clears the records as above, and the sync goes on. **Unpair** asks first, with Cancel coming back to this question, then unpairs with that sign-in; when it doesn't unpair, it goes back to the menu, or to the first question when the server can't be used or RomM rejects the sign-in, as Settings' Unpair does. **Cancel** changes nothing and goes back to the menu. A manifest with no games and no BIOS files has nothing to mix up, so it takes `server.json`'s device ID instead.
 9. **Tokens never appear in logs.** An error about one of the plugin's files says where the problem is (line, column and field) and never quotes the file.
 
 ## 14. Performance

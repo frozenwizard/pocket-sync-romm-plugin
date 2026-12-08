@@ -4,12 +4,12 @@
 
 use std::io::{Cursor, Read};
 
-use md5::{Digest, Md5};
 use zip::ZipArchive;
 use zip::result::ZipError;
 
 use crate::card::{BiosFile, Card, FileError, IoProblem};
 use crate::choose::{self, Choice, Unpack};
+use crate::hash::{md5, same_md5};
 use crate::manifest::{BiosRecord, FileRecord, GameRecord, Source};
 use crate::plan::MAX_DOWNLOAD;
 use crate::pocket_sync::PocketSync;
@@ -100,7 +100,7 @@ pub fn copy_game(
         && file
             .md5
             .as_deref()
-            .is_some_and(|md5| !same_md5(&downloaded, md5));
+            .is_some_and(|expected| !same_md5(&md5(&downloaded), expected));
     if checks {
         return Err(GameError::WrongHash.into());
     }
@@ -168,7 +168,7 @@ pub fn copy_bios_file(
     let wrong_hash = firmware
         .md5_hash
         .as_deref()
-        .is_some_and(|md5| !same_md5(&downloaded, md5));
+        .is_some_and(|expected| !same_md5(&md5(&downloaded), expected));
     if wrong_hash {
         return Err(GameError::WrongHash.into());
     }
@@ -212,7 +212,7 @@ fn unzip(zip: &[u8], member: &ArchiveMember) -> Result<Vec<u8>, GameError> {
     let matches = member
         .md5_hash
         .as_deref()
-        .is_none_or(|md5| same_md5(&bytes, md5));
+        .is_none_or(|expected| same_md5(&md5(&bytes), expected));
     if !matches {
         return Err(GameError::WrongMember);
     }
@@ -279,16 +279,6 @@ fn read_whole(file: &mut zip::read::ZipFile<'_, impl Read>) -> Result<Vec<u8>, G
     file.read_to_end(&mut bytes)
         .map_err(|_| GameError::ZipUnreadable)?;
     Ok(bytes)
-}
-
-/// The MD5 of `bytes`, in lowercase hex.
-fn md5(bytes: &[u8]) -> String {
-    format!("{:x}", Md5::digest(bytes))
-}
-
-/// Whether `bytes` have the MD5 `md5_hex`, written in hex of either case.
-fn same_md5(bytes: &[u8], md5_hex: &str) -> bool {
-    md5(bytes).eq_ignore_ascii_case(md5_hex)
 }
 
 #[cfg(test)]
