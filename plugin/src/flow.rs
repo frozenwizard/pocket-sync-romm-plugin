@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use crate::bios::{self, NotFound};
 use crate::card::{
-    BiosFile, Card, FileError, PocketId, PocketIdError, Recovered, Unreadable, UnreadableCore,
+    BiosFile, Card, FileError, PocketId, PocketIdError, Recovered, Setting, Unreadable,
+    UnreadableCore,
 };
 use crate::choose::{self, Choice, ROMM_REGION_ORDER, Skip, Unpack};
 use crate::clock;
@@ -22,7 +23,7 @@ use crate::romm::{
 use crate::transfer::{self, CopyError, GameError, Stop};
 use crate::ui::{
     self, BadServerChoice, ConnectChoice, HostMessage, Key, MenuChoice, NewDeviceChoice,
-    OptionsChoice, PluginMessage, Strings, UnpairChoice,
+    OptionsChoice, PluginMessage, SettingChoice, SettingsChoice, Strings, UnpairChoice,
 };
 
 /// The permissions syncing games needs (Architecture §8).
@@ -69,6 +70,35 @@ pub struct Run {
     /// The pairing the new-device questions are about, kept while the new-device question, or the
     /// Unpair question asked from it, waits.
     new_device: Option<NewDevice>,
+}
+
+/// Where Unpair goes back to when it doesn't unpair the Pocket.
+#[derive(Clone, Copy)]
+enum BackTo {
+    Options,
+    /// Settings. But when the server can't be used, or RomM rejects the sign-in, it goes to the
+    /// first question instead: the log then says to check the address in Options or to connect
+    /// again, and only the first question reaches both.
+    Settings,
+}
+
+impl BackTo {
+    /// The question to go back to.
+    fn question(self, run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
+        match self {
+            BackTo::Options => ui::options(&run.strings),
+            BackTo::Settings => settings_question(run, pocket_sync),
+        }
+    }
+
+    /// The question to go back to when the server can't be used or RomM rejects the sign-in, for
+    /// the server at `host`.
+    fn question_to_fix(self, strings: &Strings, host: &str) -> PluginMessage {
+        match self {
+            BackTo::Options => ui::options(strings),
+            BackTo::Settings => ui::connect(strings, host),
+        }
+    }
 }
 
 /// A pairing that gave the Pocket a new device, not yet saved (Architecture §13, rule 8).
@@ -199,7 +229,7 @@ fn answer(
             OptionsChoice::Back => server_question(run, pocket_sync),
         },
         ui::UNPAIR => match ui::chosen(strings, value)? {
-            UnpairChoice::Unpair => unpair(run, pocket_sync),
+            UnpairChoice::Unpair => unpair(run, BackTo::Options, pocket_sync),
             UnpairChoice::Cancel => ui::options(strings),
         },
         ui::NEW_DEVICE => match ui::chosen(strings, value)? {
@@ -216,22 +246,85 @@ fn answer(
             let held = held_pairing(run);
             match ui::chosen(strings, value)? {
                 UnpairChoice::Unpair => {
-                    unpair_with(run, &held.host, &held.paired.sign_in, pocket_sync)
+                    let (host, sign_in) = (&held.host, &held.paired.sign_in);
+                    unpair_with(run, host, sign_in, BackTo::Options, pocket_sync)
                 }
                 UnpairChoice::Cancel => ui::new_device(strings, &held.host),
             }
         }
         ui::MENU => match ui::chosen(strings, value)? {
             MenuChoice::SyncNow => sync_now(run, pocket_sync),
-            MenuChoice::Settings => {
-                pocket_sync.log(strings.get(Key::SettingsNotReady));
-                ui::menu(strings)
-            }
+            MenuChoice::Settings => settings_question(run, pocket_sync),
             MenuChoice::Exit => PluginMessage::Exit,
         },
+        ui::SETTINGS => match ui::chosen(strings, value)? {
+            SettingsChoice::Change(setting) => match run.card.setting(setting) {
+                Ok(on) => ui::setting(strings, setting, on),
+                Err(error) => server_file_unreadable(strings, error, pocket_sync),
+            },
+            SettingsChoice::Unpair => match saved_sign_in(run, pocket_sync) {
+                Ok(Some(_)) => ui::unpair_from_settings(strings),
+                Ok(None) => {
+                    pocket_sync.log(strings.get(Key::NotPaired));
+                    settings_question(run, pocket_sync)
+                }
+                Err(end) => end,
+            },
+            SettingsChoice::Back => ui::menu(strings),
+        },
+        ui::UNPAIR_FROM_SETTINGS => match ui::chosen(strings, value)? {
+            UnpairChoice::Unpair => unpair(run, BackTo::Settings, pocket_sync),
+            UnpairChoice::Cancel => settings_question(run, pocket_sync),
+        },
+        ui::GAMES_WITHOUT_CORE | ui::UNLISTED_ZIPS | ui::BIOS_FILES => {
+            let setting = ui::setting_asked(name)?;
+            match ui::chosen_setting(strings, setting, value)? {
+                SettingChoice::Set(on) => change_setting(run, setting, on, pocket_sync),
+                SettingChoice::Back => settings_question(run, pocket_sync),
+            }
+        }
         _ => return None,
     };
     Some(question)
+}
+
+/// Settings, with each setting's value read from `server.json` (Architecture §5.5). `Exit`, once
+/// the log says why, when it can't be read.
+fn settings_question(run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
+    let mut on = Vec::new();
+    for setting in Setting::ALL {
+        match run.card.setting(setting) {
+            Ok(true) => on.push(setting),
+            Ok(false) => {}
+            Err(error) => return server_file_unreadable(&run.strings, error, pocket_sync),
+        }
+    }
+    ui::settings(&run.strings, |setting| on.contains(&setting))
+}
+
+/// Saves `setting` as `on` in `server.json`, keeping the rest of the file, says so, and shows
+/// Settings again. A setting is only written when it changes, so one the file leaves out keeps
+/// following its usual value.
+fn change_setting(
+    run: &Run,
+    setting: Setting,
+    on: bool,
+    pocket_sync: &mut impl PocketSync,
+) -> PluginMessage {
+    let strings = &run.strings;
+    match run.card.setting(setting) {
+        Ok(now) if now == on => return settings_question(run, pocket_sync),
+        Ok(_) => {}
+        Err(error) => return server_file_unreadable(strings, error, pocket_sync),
+    }
+    match run.card.save_setting(setting, on) {
+        Ok(()) => pocket_sync.log(&ui::setting_line(strings, Key::SettingSaved, setting, on)),
+        Err(error) => {
+            let headline = strings.get(Key::SettingNotSaved);
+            log_file_error(strings, headline, &error, pocket_sync);
+        }
+    }
+    settings_question(run, pocket_sync)
 }
 
 /// Offers to connect to the saved server, or asks for its address when there isn't one yet.
@@ -499,10 +592,13 @@ fn save_pairing(run: &Run, paired: &Paired, pocket_sync: &mut impl PocketSync) -
 
 /// Unpairs the Pocket with the address and sign-in in `server.json`, read again since the file may
 /// have changed while the plugin waited for the answer.
-fn unpair(run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
+fn unpair(run: &Run, back_to: BackTo, pocket_sync: &mut impl PocketSync) -> PluginMessage {
     match saved_server(run, pocket_sync) {
-        Ok(Some((host, sign_in))) => unpair_with(run, &host, &sign_in, pocket_sync),
-        Ok(None) => not_paired(&run.strings, pocket_sync),
+        Ok(Some((host, sign_in))) => unpair_with(run, &host, &sign_in, back_to, pocket_sync),
+        Ok(None) => {
+            pocket_sync.log(run.strings.get(Key::NotPaired));
+            back_to.question(run, pocket_sync)
+        }
         Err(end) => end,
     }
 }
@@ -510,28 +606,33 @@ fn unpair(run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
 /// Unpairs the Pocket with `sign_in`: checks the server at `host`, deletes the Pocket's device in
 /// RomM, then the RomM address and sign-in on the Pocket, and asks for a server's address. The
 /// Pocket keeps its ID. When RomM doesn't delete the device, says why, changes nothing on the
-/// Pocket, and goes back to Options. Takes the sign-in rather than reading it, so one pairing just
-/// returned, not yet saved, works too.
+/// Pocket, and goes back as `back_to` says. Takes the sign-in rather than reading it, so one
+/// pairing just returned, not yet saved, works too.
 fn unpair_with(
     run: &Run,
     host: &str,
     sign_in: &SignIn,
+    back_to: BackTo,
     pocket_sync: &mut impl PocketSync,
 ) -> PluginMessage {
     let strings = &run.strings;
     let Some(base) = check_server(strings, host, pocket_sync) else {
-        return ui::options(strings);
+        return back_to.question_to_fix(strings, host);
     };
     pocket_sync.log(strings.get(Key::Unpairing));
     if let Err(error) = romm::delete_device(pocket_sync, &base, sign_in) {
         let needs = ("permissions", Permission::DevicesWrite.name());
+        let rejected = error == DeleteDeviceError::Rejected;
         pocket_sync.log(&match error {
             DeleteDeviceError::Rejected => strings.get(Key::UnpairRejected).into(),
             DeleteDeviceError::NotAllowed => strings.fill(Key::UnpairNotAllowed, &[needs]),
             DeleteDeviceError::NoDevice => strings.get(Key::UnpairNoDevice).into(),
             DeleteDeviceError::Request(error) => request_error(strings, host, error),
         });
-        return ui::options(strings);
+        return match rejected {
+            true => back_to.question_to_fix(strings, host),
+            false => back_to.question(run, pocket_sync),
+        };
     }
     if let Err(error) = run.card.delete_server_file() {
         return end_run(strings, Key::ServerFileNotDeleted, &error, pocket_sync);
@@ -562,19 +663,21 @@ fn sync_now(run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
         Ok(installed) => installed,
         Err(end) => return end,
     };
-    let unzip_unlisted = match run.card.unzip_unlisted_zips() {
+    let unzip_unlisted = match run.card.setting(Setting::UnlistedZips) {
         Ok(unzip_unlisted) => unzip_unlisted,
         Err(error) => return server_file_unreadable(strings, error, pocket_sync),
     };
     if unzip_unlisted {
-        pocket_sync.log(strings.get(Key::UnzippingUnlistedZips));
+        let key = Key::UnzippingUnlistedZips;
+        pocket_sync.log(&ui::setting_line(strings, key, Setting::UnlistedZips, true));
     }
-    let copy_bios = match run.card.copy_bios_files() {
+    let copy_bios = match run.card.setting(Setting::BiosFiles) {
         Ok(copy_bios) => copy_bios,
         Err(error) => return server_file_unreadable(strings, error, pocket_sync),
     };
     if !copy_bios {
-        pocket_sync.log(strings.get(Key::NotCopyingBios));
+        let key = Key::NotCopyingBios;
+        pocket_sync.log(&ui::setting_line(strings, key, Setting::BiosFiles, false));
     }
     let Some(base) = check_server(strings, &host, pocket_sync) else {
         return ui::connect(strings, &host);
@@ -1065,7 +1168,15 @@ fn skip_line(strings: &Strings, game: &Game, skip: &Skip) -> String {
             let extensions = platforms::dotted(extensions);
             line(Key::NoGameFile, &[("extensions", &extensions)])
         }
-        Skip::ZipNotListed => line(Key::ZipNotListed, &[]),
+        Skip::ZipNotListed => {
+            // Points to the Settings button that looks inside such zips.
+            let setting = strings.get(ui::setting_name(Setting::UnlistedZips));
+            let choice = strings.get(ui::setting_button(Setting::UnlistedZips, true));
+            line(
+                Key::ZipNotListed,
+                &[("setting", setting), ("choice", choice)],
+            )
+        }
         Skip::SeveralFiles(names) => line(Key::SeveralGameFiles, &[("files", &names.join(", "))]),
         Skip::UnusableName => line(Key::UnusableName, &[]),
         Skip::SamePath(first) => line(Key::SamePath, &[("first", first)]),
@@ -1082,7 +1193,7 @@ fn installed_platforms(
     let strings = &run.strings;
     let copy_without_core = run
         .card
-        .copy_games_without_core()
+        .setting(Setting::GamesWithoutCore)
         .map_err(|error| server_file_unreadable(strings, error, pocket_sync))?;
     let read = run.card.cores().unwrap_or_else(|error| {
         log_file_error(
@@ -1109,7 +1220,13 @@ fn installed_platforms(
         pocket_sync.log(&strings.fill(Key::PocketPlatforms, &[("platforms", &played)]));
     }
     if copy_without_core {
-        pocket_sync.log(strings.get(Key::CopyingWithoutCore));
+        let key = Key::CopyingWithoutCore;
+        pocket_sync.log(&ui::setting_line(
+            strings,
+            key,
+            Setting::GamesWithoutCore,
+            true,
+        ));
     }
     let bios_files = cores.into_iter().flat_map(|core| core.bios_files).collect();
     Ok((platforms, bios_files))
@@ -2356,7 +2473,13 @@ mod tests {
         file["copy_games_without_core"] = json!(true);
         test_json::write(&server, &file);
         let (_, pocket_sync) = sync_now_on(&root);
-        let copying = english().get(Key::CopyingWithoutCore).to_string();
+        let key = Key::CopyingWithoutCore;
+        let copying = ui::setting_line(&english(), key, Setting::GamesWithoutCore, true);
+        assert_eq!(
+            copying,
+            "Games for platforms without a core on this Pocket are copied too, as set in \
+             Settings (Games without a core: copied anyway)."
+        );
         assert_logged(&pocket_sync.lines, &copying);
         assert_logged(&pocket_sync.lines, &copying_tetris());
     }
@@ -2548,10 +2671,9 @@ mod tests {
         let url = "https://romm.example.com/api/roms/12/content/Tetris%20(World).zip?file_ids=33";
         pocket_sync.respond("GET", url, 200, &zip);
         play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
-        assert_logged(
-            &pocket_sync.lines,
-            english().get(Key::UnzippingUnlistedZips),
-        );
+        let key = Key::UnzippingUnlistedZips;
+        let unzipping = ui::setting_line(&english(), key, Setting::UnlistedZips, true);
+        assert_logged(&pocket_sync.lines, &unzipping);
         assert_eq!(
             fs::read(root.path().join(TETRIS_PATH)).unwrap(),
             TETRIS_BYTES
@@ -2644,7 +2766,9 @@ mod tests {
         file["copy_bios_files"] = json!(false);
         test_json::write(&server, &file);
         let (_, pocket_sync) = sync_now_on(&root);
-        assert_logged(&pocket_sync.lines, english().get(Key::NotCopyingBios));
+        let key = Key::NotCopyingBios;
+        let not_copying = ui::setting_line(&english(), key, Setting::BiosFiles, false);
+        assert_logged(&pocket_sync.lines, &not_copying);
         assert!(!root.path().join(DMG_BIOS_PATH).exists());
         file["copy_bios_files"] = json!(true);
         test_json::write(&server, &file);
@@ -2845,14 +2969,201 @@ mod tests {
         assert_logged(lines, &copying_tetris());
     }
 
+    /// Connects the signed-in Pocket at `root` to RomM, opens Settings, then gives `answers`.
+    /// Returns the last question and what Pocket Sync saw.
+    fn in_settings(root: &TempDir, answers: &[&str]) -> (PluginMessage, FakePocketSync) {
+        let mut pocket_sync = romm_at(HOST);
+        pocket_sync.respond("DELETE", DEVICE, 204, "");
+        let mut all = vec!["Connect", "Settings"];
+        all.extend_from_slice(answers);
+        let question = play(root, &mut pocket_sync, &all);
+        (question, pocket_sync)
+    }
+
+    /// Settings, with `on` saying which settings are on.
+    fn settings_with(on: impl Fn(Setting) -> bool) -> PluginMessage {
+        ui::settings(&english(), on)
+    }
+
     #[test]
-    fn settings_are_not_available_yet() {
-        let english = english();
-        let not_ready = vec![english.get(Key::SettingsNotReady).to_string()];
-        assert_eq!(
-            at_menu(ui::MENU, english.get(Key::Settings)),
-            (ui::menu(&english), not_ready)
+    fn settings_say_each_settings_value() {
+        let (question, _) = in_settings(&signed_in_card(), &[]);
+        assert_eq!(question, settings_with(Setting::usual));
+    }
+
+    #[test]
+    fn a_setting_is_asked_with_its_value_then_saved_keeping_the_rest_of_server_json() {
+        let root = signed_in_card();
+        let (asked, _) = in_settings(&root, &["BIOS files"]);
+        assert_eq!(asked, ui::setting(&english(), Setting::BiosFiles, true));
+        let (question, pocket_sync) = in_settings(&root, &["BIOS files", "Skip them"]);
+        assert_eq!(question, settings_with(|_| false));
+        let saved = english().fill(
+            Key::SettingSaved,
+            &[("setting", "BIOS files"), ("state", "skipped")],
         );
+        assert_eq!(pocket_sync.lines.last(), Some(&saved));
+        let card = Card::new(root.path());
+        assert_eq!(card.setting(Setting::BiosFiles), Ok(false));
+        assert_eq!(card.sign_in(), Ok(Some(card_sign_in())));
+        assert_eq!(card.server_host(), Ok(Some(HOST.into())));
+        // Each button sets its value rather than flipping it, so Copy them is how it's undone.
+        let (question, _) = in_settings(&root, &["BIOS files", "Copy them"]);
+        assert_eq!(question, settings_with(Setting::usual));
+    }
+
+    #[test]
+    fn choosing_the_value_a_setting_already_has_changes_nothing() {
+        let root = signed_in_card();
+        let server = test_json::file(&root, "server.json");
+        let before = test_json::read(&server);
+        let (question, pocket_sync) = in_settings(&root, &["BIOS files", "Copy them"]);
+        assert_eq!(question, settings_with(Setting::usual));
+        // Left out, it keeps following its usual value.
+        assert_eq!(test_json::read(&server), before);
+        let saved = |line: &String| line.starts_with("BIOS files: now");
+        assert!(
+            !pocket_sync.lines.iter().any(saved),
+            "{:#?}",
+            pocket_sync.lines
+        );
+    }
+
+    #[test]
+    fn a_game_in_a_zip_romm_didnt_list_points_to_the_settings_button_that_looks_inside() {
+        let tetris = Game {
+            id: 12,
+            name: Some("Tetris".into()),
+            system: "gb".into(),
+            is_physical: false,
+            missing_from_fs: false,
+            files: vec![],
+        };
+        let line = skip_line(&english(), &tetris, &Skip::ZipNotListed);
+        let advice = "choose Zips RomM didn't list, then Look inside, in Settings.";
+        assert!(line.ends_with(advice), "{line}");
+    }
+
+    #[test]
+    fn each_setting_is_saved_in_its_own_field() {
+        let root = signed_in_card();
+        in_settings(&root, &["Games without a core", "Copy anyway"]);
+        in_settings(&root, &["Zips RomM didn't list", "Look inside"]);
+        let server = test_json::read(&test_json::file(&root, "server.json"));
+        assert_eq!(server["copy_games_without_core"], true);
+        assert_eq!(server["unzip_unlisted_zips"], true);
+        assert!(server["copy_bios_files"].is_null(), "{server}");
+    }
+
+    #[test]
+    fn back_leaves_a_setting_as_it_was_and_settings_for_the_menu() {
+        let root = signed_in_card();
+        let (question, _) = in_settings(&root, &["Games without a core", "Back"]);
+        assert_eq!(question, settings_with(Setting::usual));
+        let server = test_json::read(&test_json::file(&root, "server.json"));
+        assert!(server["copy_games_without_core"].is_null(), "{server}");
+        let (question, _) = in_settings(&root, &["Back"]);
+        assert_eq!(question, ui::menu(&english()));
+    }
+
+    #[test]
+    fn unpair_in_settings_asks_first_and_cancel_goes_back_to_settings() {
+        let root = signed_in_card();
+        let (asked, _) = in_settings(&root, &["Unpair"]);
+        assert_eq!(asked, ui::unpair_from_settings(&english()));
+        let (question, pocket_sync) = in_settings(&root, &["Unpair", "Cancel"]);
+        assert_eq!(question, settings_with(Setting::usual));
+        assert!(pocket_sync.sent.iter().all(|sent| sent.method != "DELETE"));
+        assert_eq!(Card::new(root.path()).sign_in(), Ok(Some(card_sign_in())));
+    }
+
+    #[test]
+    fn unpair_in_settings_unpairs_as_options_does() {
+        let root = signed_in_card();
+        let (question, pocket_sync) = in_settings(&root, &["Unpair", "Unpair"]);
+        assert_eq!(question, ui::server(&english(), None));
+        assert!(!root.path().join("romm-sync/server.json").exists());
+        assert_logged(&pocket_sync.lines, english().get(Key::Unpaired));
+    }
+
+    #[test]
+    fn unpair_in_settings_that_romm_refuses_goes_back_to_settings() {
+        let root = signed_in_card();
+        let mut pocket_sync = romm_at(HOST);
+        pocket_sync.respond("DELETE", DEVICE, 403, test_error_response("Forbidden"));
+        let answers = ["Connect", "Settings", "Unpair", "Unpair"];
+        let question = play(&root, &mut pocket_sync, &answers);
+        assert_eq!(question, settings_with(Setting::usual));
+        let needs = ("permissions", "devices.write");
+        let not_allowed = english().fill(Key::UnpairNotAllowed, &[needs]);
+        assert_eq!(pocket_sync.lines.last(), Some(&not_allowed));
+        assert_eq!(Card::new(root.path()).sign_in(), Ok(Some(card_sign_in())));
+    }
+
+    // The log says to check the address in Options, or to connect and pair again, and only the
+    // first question reaches both.
+    #[test]
+    fn unpair_in_settings_goes_to_the_first_question_when_the_server_or_sign_in_is_the_problem() {
+        let root = signed_in_card();
+        let mut pocket_sync = romm_at(HOST);
+        pocket_sync.respond("DELETE", DEVICE, 401, test_error_response("x"));
+        let answers = ["Connect", "Settings", "Unpair", "Unpair"];
+        let question = play(&root, &mut pocket_sync, &answers);
+        assert_eq!(question, ui::connect(&english(), HOST));
+        let rejected = english().get(Key::UnpairRejected).to_string();
+        assert_eq!(pocket_sync.lines.last(), Some(&rejected));
+
+        let mut pocket_sync = romm_at(HOST);
+        // The heartbeat answers Connect, then Unpair.
+        pocket_sync.respond("GET", HEARTBEAT, 404, "Not Found");
+        let question = play(&root, &mut pocket_sync, &answers);
+        assert_eq!(question, ui::connect(&english(), HOST));
+        let not_romm = english().fill(Key::NotRomm, &[("host", HOST), ("status", "404")]);
+        assert_eq!(pocket_sync.lines.last(), Some(&not_romm));
+        assert!(pocket_sync.sent.iter().all(|sent| sent.method != "DELETE"));
+    }
+
+    #[test]
+    fn unpair_in_settings_of_a_pocket_no_longer_paired_goes_back_to_settings() {
+        let root = signed_in_card();
+        let mut pocket_sync = romm_at(HOST);
+        let mut run = started(&root, &mut pocket_sync);
+        for value in ["Connect", "Settings", "Unpair"] {
+            let name = run.asked.name().unwrap().to_string();
+            handle(answer_to(&name, value), &mut run, &mut pocket_sync);
+        }
+        // The sign-in is gone from server.json while the question waits.
+        test_json::write(
+            &test_json::file(&root, "server.json"),
+            &json!({"host": HOST}),
+        );
+        let question = handle(
+            answer_to(ui::UNPAIR_FROM_SETTINGS, "Unpair"),
+            &mut run,
+            &mut pocket_sync,
+        );
+        assert_eq!(question, settings_with(Setting::usual));
+        let not_paired = english().get(Key::NotPaired).to_string();
+        assert_eq!(pocket_sync.lines.last(), Some(&not_paired));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_setting_that_cant_be_saved_is_logged_and_left_as_it_was() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = signed_in_card();
+        // Its ID first, since a run would write it there.
+        Card::new(root.path()).pocket_id().unwrap();
+        let folder = root.path().join("romm-sync");
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+        let (question, pocket_sync) = in_settings(&root, &["BIOS files", "Skip them"]);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(question, settings_with(Setting::usual));
+        let lines = &pocket_sync.lines;
+        let not_saved = english().get(Key::SettingNotSaved).to_string();
+        let at = lines.iter().position(|line| *line == not_saved);
+        let reason = english().get(Key::NotAllowed).to_string();
+        assert_eq!(lines[at.expect("the failure's logged") + 1], reason);
     }
 
     #[test]
