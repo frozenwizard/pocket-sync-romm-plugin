@@ -423,7 +423,7 @@ pub fn chosen_collection(
 
 /// The buttons' labels for `collections`, each an ID and a name, on the collection question: its
 /// name, or, when that's empty, another's too, or one of the question's own labels, its name and ID
-/// (`Favourites (#3)`), since Pocket Sync sends back only the label.
+/// (`Favourites (#3)`, or `(#3)` with no name), since Pocket Sync sends back only the label.
 pub fn collection_labels(strings: &Strings, collections: &[(u64, &str)]) -> Vec<String> {
     let own = [
         Key::UseAnaloguePocket,
@@ -440,9 +440,13 @@ pub fn collection_labels(strings: &Strings, collections: &[(u64, &str)]) -> Vec<
                 .filter(|(_, other)| *other == name)
                 .count()
                 > 1;
-            match name.is_empty() || shared || own.contains(&name) {
-                true => format!("{name} (#{id})").trim_start().to_string(),
-                false => name.to_string(),
+            if !(name.is_empty() || shared || own.contains(&name)) {
+                return name.to_string();
+            }
+            let (id, shown) = (id.to_string(), name.trim_start());
+            match shown.is_empty() {
+                true => strings.fill(Key::UnnamedCollection, &[("id", &id)]),
+                false => strings.fill(Key::CollectionWithId, &[("collection", shown), ("id", &id)]),
             }
         })
         .collect()
@@ -821,6 +825,12 @@ mod tests {
             (6, "RPGs"),
             (7, ""),
             (8, "More…"),
+            (9, " Puzzles"),
+            (10, " Puzzles"),
+            (11, " "),
+            (12, " "),
+            (13, "{id}"),
+            (14, "{id}"),
         ];
         assert_eq!(
             collection_labels(&english, &collections),
@@ -830,7 +840,13 @@ mod tests {
                 "RPGs (#5)",
                 "RPGs (#6)",
                 "(#7)",
-                "More… (#8)"
+                "More… (#8)",
+                "Puzzles (#9)",
+                "Puzzles (#10)",
+                "(#11)",
+                "(#12)",
+                "{id} (#13)",
+                "{id} (#14)"
             ]
         );
         let labels = collection_labels(&english, &collections);

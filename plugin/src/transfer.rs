@@ -83,27 +83,10 @@ pub fn copy_game(
     added_at: &str,
 ) -> Result<GameRecord, CopyError> {
     let file = &choice.file;
-    let downloaded =
-        match romm::download_file(pocket_sync, base, sign_in, game.id, file.id, &file.name) {
-            Ok(Some(downloaded)) => downloaded,
-            Ok(None) => return Err(GameError::FileGone.into()),
-            Err(ListError::Request(error)) => return Err(GameError::Download(error).into()),
-            Err(refused) => return Err(CopyError::Stop(Stop::Refused(refused))),
-        };
-    let got = downloaded.len() as u64;
-    if got != file.size {
-        let expected = file.size;
-        return Err(GameError::WrongSize { expected, got }.into());
-    }
+    let download = romm::download_file(pocket_sync, base, sign_in, game.id, file.id, &file.name);
     // RomM's hash for a zip is over the files inside it, so a zip is checked by size only.
-    let checks = !file.is_zip()
-        && file
-            .md5
-            .as_deref()
-            .is_some_and(|expected| !same_md5(&md5(&downloaded), expected));
-    if checks {
-        return Err(GameError::WrongHash.into());
-    }
+    let expected_md5 = file.md5.as_deref().filter(|_| !file.is_zip());
+    let downloaded = check_download(download, file.size, expected_md5)?;
     let (bytes, source, path) = match &choice.unpack {
         Unpack::No => (downloaded, Source::File, choice.path.clone()),
         Unpack::Listed(member) => {
@@ -154,32 +137,45 @@ pub fn copy_bios_file(
     bios: &BiosFile,
     firmware: &Firmware,
 ) -> Result<BiosRecord, CopyError> {
-    let downloaded = match romm::download_firmware(pocket_sync, base, sign_in, firmware) {
+    let download = romm::download_firmware(pocket_sync, base, sign_in, firmware);
+    let expected_md5 = firmware.md5_hash.as_deref();
+    let downloaded = check_download(download, firmware.file_size_bytes, expected_md5)?;
+    write(card, &bios.path, &downloaded)?;
+    Ok(BiosRecord {
+        size: downloaded.len() as u64,
+        md5: md5(&downloaded),
+        romm_firmware_id: firmware.id,
+        romm_file_name: firmware.file_name.clone(),
+        romm_file_md5: firmware.md5_hash.clone(),
+    })
+}
+
+/// The file `download` got from RomM, once it's checked against the `size` RomM gave for it, and
+/// against `expected_md5` when there's one to check. The error says why it can't be used, and stops
+/// copying when RomM refused the sign-in.
+fn check_download(
+    download: Result<Option<Vec<u8>>, ListError>,
+    size: u64,
+    expected_md5: Option<&str>,
+) -> Result<Vec<u8>, CopyError> {
+    let downloaded = match download {
         Ok(Some(downloaded)) => downloaded,
         Ok(None) => return Err(GameError::FileGone.into()),
         Err(ListError::Request(error)) => return Err(GameError::Download(error).into()),
         Err(refused) => return Err(CopyError::Stop(Stop::Refused(refused))),
     };
     let got = downloaded.len() as u64;
-    if got != firmware.file_size_bytes {
-        let expected = firmware.file_size_bytes;
-        return Err(GameError::WrongSize { expected, got }.into());
+    if got != size {
+        return Err(GameError::WrongSize {
+            expected: size,
+            got,
+        }
+        .into());
     }
-    let wrong_hash = firmware
-        .md5_hash
-        .as_deref()
-        .is_some_and(|expected| !same_md5(&md5(&downloaded), expected));
-    if wrong_hash {
+    if expected_md5.is_some_and(|expected| !same_md5(&md5(&downloaded), expected)) {
         return Err(GameError::WrongHash.into());
     }
-    write(card, &bios.path, &downloaded)?;
-    Ok(BiosRecord {
-        size: got,
-        md5: md5(&downloaded),
-        romm_firmware_id: firmware.id,
-        romm_file_name: firmware.file_name.clone(),
-        romm_file_md5: firmware.md5_hash.clone(),
-    })
+    Ok(downloaded)
 }
 
 /// Writes `bytes` as the game or BIOS file at `path` on the card. A full, read-only or forbidden

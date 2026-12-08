@@ -42,7 +42,9 @@
     "page": "Page {page} of {pages}.",
     "use_analogue_pocket": "Use \"Analogue Pocket\"",
     "more": "More…",
-    "previous": "Previous"
+    "previous": "Previous",
+    "with_id": "{collection} (#{id})",
+    "unnamed": "(#{id})"
   },
   "settings": {
     "query": "What would you like to change? {values}",
