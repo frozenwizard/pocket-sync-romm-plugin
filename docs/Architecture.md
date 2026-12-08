@@ -13,7 +13,7 @@ No tool does this today. Pocket Sync manages cores, firmware and save backups, b
 
 ## 2. Scope
 
-### First release (v1)
+### First stable release (v1)
 
 1. Sign in to RomM by pairing each Pocket as its own RomM device.
 2. Mirror one regular RomM collection onto the Pocket: add, update, rename and remove games.
@@ -25,7 +25,7 @@ No tool does this today. Pocket Sync manages cores, firmware and save backups, b
 
 ### Later milestones
 
-- **Install on device** (M6): designed in [section 11](#11-install-on-device), built after the first release.
+- **Install on device** (M6): designed in [section 11](#11-install-on-device), built after v1.
 - **Shared saves:** carry a game on between the Pocket and Rommarch, RomP or RomM's web player, switched on one system at a time after testing on a real Pocket ([ADR 0001](adr/0001-pocket-saves-stay-separate.md), [10.7](#107-shared-saves-later)).
 - **Restore deleted saves:** a Settings option that brings back RomM's copy of saves deleted on the Pocket, one button per game plus **All**.
 - **Translations** into other languages (v1 is English only). Support for them is built in M0.
@@ -738,9 +738,11 @@ Cases worth a test each:
   }
   ```
 
+  Until saves sync (M4), the description is "Sync games from your RomM library to this Pocket", so a test release doesn't promise saves.
+
 - **Release:**
   - A GitHub release with `plugin.wasm` and `plugin.json` attached.
-  - Pocket Sync installs and updates from the latest release, and records its tag as the version.
+  - Pocket Sync installs and updates from the latest release, and records its tag as the version. GitHub's latest release is never a draft or a pre-release, so Pocket Sync doesn't see those.
   - The plugin's ID in Pocket Sync is `<owner>-pocket-sync-romm-plugin`, which also names its `host/` folder. Renaming the repo makes it a different plugin and strands every user's save backups in `host/`, so the name is fixed.
 - **CI:**
   - `.github/workflows/ci.yml` runs format, Clippy for both targets, the unit tests and the `wasm32-wasip1` build on every pull request and every push to `main`;
@@ -758,9 +760,11 @@ Each milestone is small, tested commits, with its tests passing before the next 
 | M2 | Games: add | Choose or create the Pocket collection; plan and copy the games of every mapped system ([9.1](#91-systems)); copy the BIOS files they need from RomM's firmware ([9.5](#95-bios-files)); manifest; checking each game in memory (staging in `host/tmp/` comes with pieces, M3); `.part` then rename |
 | M3 | Games: update, rename, remove, adopt | Hash-based updates, renames, confirmed removals, adopting existing files, recovery after a cut-off run, `Range` downloads, for BIOS files too where it applies |
 | M4 | Saves | Pocket slot, decisions, conflicts, backups, final sync for removed games |
-| M5 | First release | Each mapped system checked on a real Pocket, its cores' BIOS files in the table of known ones ([9.5](#95-bios-files)), README, `plugin.json`, release, a real-Pocket test on all three operating systems |
+| M5 | First stable release (v1) | Each mapped system checked on a real Pocket, its cores' BIOS files in the table of known ones ([9.5](#95-bios-files)), README, `plugin.json`, the v1.0.0 release, a real-Pocket test on all three operating systems |
 | M6 | Install on device | Accept installs, claim, add to the collection, report outcomes |
 | Later | Shared saves (per system), Restore deleted saves (Settings), translations into other languages, save states, pupdate | |
+
+Test releases, numbered v0.x, can come out between milestones so the plugin can be tried on a real Pocket before v1. The first, v0.1.0, came out at M2. Each one's notes say what doesn't work yet.
 
 ## 19. Open questions
 

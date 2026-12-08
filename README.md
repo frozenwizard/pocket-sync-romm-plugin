@@ -16,6 +16,6 @@ A [Pocket Sync](https://github.com/neil-morrison44/pocket-sync) plugin that sync
 
 ## Release
 
-Publish a normal GitHub release, not a draft or a pre-release. `.github/workflows/add_to_release.yml` builds the plugin and attaches `plugin.wasm` and `plugin.json`, which is what Pocket Sync installs. In Pocket Sync, add the plugin under **Plugins → Add** with this repo's URL.
+Publish a normal GitHub release, not a draft or a pre-release. Pocket Sync only sees the latest release, and shows its tag, such as `v0.1.0`, as the version. `.github/workflows/add_to_release.yml` builds the plugin and attaches `plugin.wasm` and `plugin.json`, which is what Pocket Sync installs. In Pocket Sync, add the plugin under **Plugins → Add** with this repo's URL, `https://github.com/frozenwizard/pocket-sync-romm-plugin`.
 
-The repo has to be public first. Pocket Sync downloads release files without its GitHub token, so it can't install from a private repo. Until the first release, [docs/running-locally.md](docs/running-locally.md#in-pocket-sync) shows how to run a local build in Pocket Sync.
+Releases before v1 are test releases ([Architecture §18](docs/Architecture.md#18-milestones)), and their notes say what doesn't work yet. The repo has to stay public: Pocket Sync downloads release files without its GitHub token, so it can't install from a private repo.
