@@ -44,28 +44,27 @@ cargo run --manifest-path ../pocket-plugin/Cargo.toml -p demo_host -- \
 
 ## In Pocket Sync
 
-Pocket Sync installs plugins only from a release in a public GitHub repo. It downloads the release's files without the GitHub token in its settings (v7.2.1), so a private repo's files fail to download. This repo has no release yet, so install pocket-plugin's example plugin and link your build in its place.
+Pocket Sync installs plugins only from a release in a public GitHub repo. It downloads the release's files without the GitHub token in its settings (v7.2.1), so a private repo's files fail to download. To run your own build, install RomM Sync's latest release and link your build in its place.
 
 Once:
 
 1. In Pocket Sync, choose `test-pocket/` as the Pocket.
-2. Under **Plugins → Add**, add `https://github.com/openfpga-library/pocket-plugin`. Pocket Sync downloads the example plugin into its data folder.
-3. Replace the example's files with links to your build. On macOS, from this repo:
+2. Under **Plugins → Add**, add `https://github.com/frozenwizard/pocket-sync-romm-plugin`. Pocket Sync downloads the latest release into its data folder.
+3. Replace the release's files with links to your build. On macOS, from this repo:
 
    ```sh
-   plugin_folder="$HOME/Library/Application Support/today.neil.pocket-sync/openfpga-library-pocket-plugin"
+   plugin_folder="$HOME/Library/Application Support/today.neil.pocket-sync/frozenwizard-pocket-sync-romm-plugin"
    ln -sf "$PWD/target/wasm32-wasip1/release/plugin.wasm" "$plugin_folder/plugin.wasm"
    ln -sf "$PWD/target/wasm32-wasip1/release/plugin.json" "$plugin_folder/plugin.json"
    ```
 
    On Linux, Pocket Sync's data folder is `~/.local/share/today.neil.pocket-sync/`. On Windows it's `%APPDATA%\today.neil.pocket-sync\`, and making links needs Developer Mode; without it, copy the two files there after each build.
-4. Press **Refresh** on the Plugins page. The plugin shows as RomM Sync, with the example's GitHub link and version.
+4. Press **Refresh** on the Plugins page. The plugin still shows the release's version, not your build's.
 
 After each build, close the plugin's window and press play again. Pocket Sync reads `plugin.wasm` again on every run, so it doesn't need restarting.
 
 - A blank plugin window means Pocket Sync couldn't load the plugin, most often because `target/wasm32-wasip1/release/plugin.wasm` is gone, after a `cargo clean` for one. Pocket Sync doesn't show the error, and its log doesn't record it. Build again.
-- The plugin uses the example's `host/` folder, next to the links.
-- When the example plugin publishes a new release, Pocket Sync writes it through the links, over your build. Run `cargo clean -p plugin --release --target wasm32-wasip1` and build again.
-- **Plugins → Remove** deletes the example's folder and the links in it, not your build.
-
-Once this repo has a release, add `https://github.com/frozenwizard/pocket-sync-romm-plugin` instead, and link your build into its folder, `frozenwizard-pocket-sync-romm-plugin/`.
+- Your build uses the release's `host/` folder, next to the links.
+- When this repo publishes a new release, Pocket Sync writes it through the links, over your build. Run `cargo clean -p plugin --release --target wasm32-wasip1` and build again.
+- **Plugins → Remove** deletes RomM Sync's folder and the links in it, not your build.
+- Set up before v0.1.0, with your build linked into pocket-plugin's example? Remove the example under **Plugins → Remove** and follow the steps above.
