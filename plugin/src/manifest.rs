@@ -118,9 +118,35 @@ impl Manifest {
         self.games.values()
     }
 
+    /// Every game the plugin put on the Pocket, with its RomM game ID.
+    pub fn games_by_id(&self) -> impl Iterator<Item = (u64, &GameRecord)> {
+        self.games.iter().map(|(&id, record)| (id, record))
+    }
+
+    /// The games with a file recorded at `path`, with their IDs, compared without regard to
+    /// capitals as the card does. A manifest from before the plugin stopped writing over files can
+    /// record two games at one path.
+    pub fn games_at<'a>(&'a self, path: &'a str) -> impl Iterator<Item = (u64, &'a GameRecord)> {
+        // Upper-cased a character at a time, as FAT32 and exFAT compare names, so a word-final
+        // `ς` and `σ` match as they do on the card. Both sides alike, and without allocating:
+        // Sync now asks this for every game.
+        let folded = |text: &'a str| text.chars().flat_map(char::to_uppercase);
+        self.games_by_id().filter(move |(_, record)| {
+            record
+                .files
+                .iter()
+                .any(|file| folded(&file.path).eq(folded(path)))
+        })
+    }
+
     /// Records game `game_id` as `record`, replacing any record of it.
     pub fn record(&mut self, game_id: u64, record: GameRecord) {
         self.games.insert(game_id, record);
+    }
+
+    /// Forgets game `game_id`, once its files are removed from the Pocket.
+    pub fn forget(&mut self, game_id: u64) {
+        self.games.remove(&game_id);
     }
 
     /// The record of the BIOS file at `path` on the card, when the plugin put it there.
@@ -239,6 +265,26 @@ mod tests {
         };
         manifest.record_bios_file("Assets/jtngp/common/ngp.rom", bios);
         manifest
+    }
+
+    #[test]
+    fn games_are_found_by_their_files_path_whatever_its_capitals() {
+        let mut manifest = metroid_fusion();
+        let ids_at = |manifest: &Manifest, path| -> Vec<u64> {
+            manifest.games_at(path).map(|(id, _)| id).collect()
+        };
+        let path = "assets/GBA/common/metroid fusion (usa).GBA";
+        assert_eq!(ids_at(&manifest, path), [1234]);
+        assert!(ids_at(&manifest, "Assets/jtngp/common/ngp.rom").is_empty());
+        // RomM keeps file names as they are on its disk, so they can be in any script.
+        let mut odyssey = metroid_fusion();
+        let file = &mut odyssey.games.get_mut(&1234).unwrap().files[0];
+        file.path = "Assets/gba/common/ΟΔΥΣΣΕΥΣ.gba".into();
+        assert_eq!(ids_at(&odyssey, "Assets/gba/common/ΟΔΥΣΣΕΥΣ.gba"), [1234]);
+        assert_eq!(ids_at(&odyssey, "assets/gba/common/οδυσσευς.gba"), [1234]);
+        manifest.forget(1234);
+        assert_eq!(manifest.game(1234), None);
+        assert!(ids_at(&manifest, path).is_empty());
     }
 
     #[test]

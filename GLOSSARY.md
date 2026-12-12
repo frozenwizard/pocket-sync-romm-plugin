@@ -73,7 +73,7 @@ The record on the Pocket of every file the plugin put there, and the last-synced
 _Avoid_: index, database, state file
 
 **Managed file**:
-A file on the Pocket that the manifest records, at the path it records. The only kind of file the plugin replaces or deletes.
+A file on the Pocket that the manifest records, at the path it records, in `Assets/`. The only kind of file the plugin replaces, renames or deletes.
 _Avoid_: owned file, synced file
 
 **Adopt**:

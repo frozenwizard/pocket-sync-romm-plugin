@@ -249,7 +249,7 @@ pub struct ArchiveMember {
 }
 
 /// A firmware file in RomM, such as a BIOS file. Keeps only what the plugin reads.
-#[derive(Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Firmware {
     pub id: u64,
     /// RomM's ID for its system, which `systems` gives the name of.

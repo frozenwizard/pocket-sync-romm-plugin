@@ -57,8 +57,9 @@ pub enum GameError {
     SeveralInZip(Vec<String>),
     /// The file to take from its zip is this big, over 32 MiB.
     TooBigInZip(u64),
-    /// Something is already at this path, where the file from its unlisted zip would go. It's
-    /// never replaced (Architecture §13, rule 1).
+    /// Something is already at this path, where it would go: a file of the user's, or of another
+    /// game, as when the file from its unlisted zip has another extension than the plan thought.
+    /// It's never replaced (Architecture §13, rule 1).
     InTheWay(String),
     /// Writing it to the card failed, in a way that may not stop the next game.
     NotWritten(FileError),
@@ -99,12 +100,9 @@ pub fn copy_game(
             region_order,
         } => {
             let (extension, bytes) = unzip_unlisted(&downloaded, extensions, region_order)?;
-            let path = format!("{stem}.{extension}");
-            // The plan checked the path only with the platform's first extension.
-            if path != choice.path && card.has(&path) {
-                return Err(GameError::InTheWay(path).into());
-            }
-            (bytes, Source::ZipMember, path)
+            // The plan checked the path only with the platform's first extension. Writing never
+            // replaces what's at the one it holds.
+            (bytes, Source::ZipMember, format!("{stem}.{extension}"))
         }
     };
     write(card, &path, &bytes)?;
@@ -178,18 +176,16 @@ fn check_download(
     Ok(downloaded)
 }
 
-/// Writes `bytes` as the game or BIOS file at `path` on the card. A full, read-only or forbidden
-/// card stops copying; any other problem may be this file's alone.
+/// Writes `bytes` as the game or BIOS file at `path` on the card, which never replaces anything
+/// already there. A full, read-only or forbidden card stops copying; any other problem may be this
+/// file's alone.
 fn write(card: &Card, path: &str, bytes: &[u8]) -> Result<(), CopyError> {
-    card.write_game(path, bytes).map_err(|error| {
-        let stops = matches!(
-            error,
-            FileError::Io(IoProblem::Full | IoProblem::ReadOnly | IoProblem::NotAllowed)
-        );
-        match stops {
-            true => CopyError::Stop(Stop::Card(error)),
-            false => GameError::NotWritten(error).into(),
+    card.write_game(path, bytes).map_err(|error| match error {
+        FileError::Io(IoProblem::Exists) => GameError::InTheWay(path.into()).into(),
+        FileError::Io(IoProblem::Full | IoProblem::ReadOnly | IoProblem::NotAllowed) => {
+            CopyError::Stop(Stop::Card(error))
         }
+        _ => GameError::NotWritten(error).into(),
     })
 }
 

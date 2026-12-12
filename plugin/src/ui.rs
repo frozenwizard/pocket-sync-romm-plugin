@@ -63,6 +63,7 @@ pub const GAMES_WITHOUT_CORE: &str = "games-without-core";
 pub const UNLISTED_ZIPS: &str = "unlisted-zips";
 pub const BIOS_FILES: &str = "bios-files";
 pub const COLLECTION: &str = "collection";
+pub const CONFIRM_SYNC: &str = "confirm-sync";
 
 /// The buttons of a `Choice` question.
 pub trait Choices: Copy + 'static {
@@ -330,6 +331,62 @@ impl Choices for MenuChoice {
 
 pub fn menu(strings: &Strings) -> PluginMessage {
     choice::<MenuChoice>(strings, MENU, strings.get(Key::MenuQuery).into())
+}
+
+/// A button on the question asked before a sync removes games (Architecture §5.2, step 5).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ConfirmSyncChoice {
+    Sync,
+    /// Writes what the sync does to the log, and asks again.
+    ShowDetails,
+    Cancel,
+}
+
+impl Choices for ConfirmSyncChoice {
+    const ALL: &'static [Self] = &[
+        ConfirmSyncChoice::Sync,
+        ConfirmSyncChoice::ShowDetails,
+        ConfirmSyncChoice::Cancel,
+    ];
+
+    fn label(self) -> Key {
+        match self {
+            ConfirmSyncChoice::Sync => Key::Sync,
+            ConfirmSyncChoice::ShowDetails => Key::ShowDetails,
+            ConfirmSyncChoice::Cancel => Key::Cancel,
+        }
+    }
+}
+
+/// What a sync that removes games does, for the question asked first.
+pub struct SyncSummary<'a> {
+    /// The Pocket collection's name.
+    pub collection: &'a str,
+    /// How many games it removes.
+    pub removing: usize,
+    /// How many games and BIOS files it copies, and how much they download, in words.
+    pub games: usize,
+    pub bios_files: usize,
+    pub size: String,
+}
+
+/// Asks before a sync removes games from the Pocket, saying what it does (Architecture §5.2, step
+/// 5; §13, rule 5).
+pub fn confirm_sync(strings: &Strings, summary: &SyncSummary) -> PluginMessage {
+    let removing = summary.removing.to_string();
+    let (games, bios_files) = (summary.games.to_string(), summary.bios_files.to_string());
+    let values = [
+        ("collection", summary.collection),
+        ("count", &removing),
+        ("games", &games),
+        ("bios_files", &bios_files),
+        ("size", &summary.size),
+    ];
+    let key = match summary.games + summary.bios_files {
+        0 => Key::ConfirmSyncQuery,
+        _ => Key::ConfirmSyncQueryWithCopies,
+    };
+    choice::<ConfirmSyncChoice>(strings, CONFIRM_SYNC, strings.fill(key, &values))
 }
 
 /// How many collections the collection question offers at once.
@@ -701,6 +758,7 @@ mod tests {
         labels_find_their_choice::<NewDeviceChoice>();
         labels_find_their_choice::<MenuChoice>();
         labels_find_their_choice::<SettingsChoice>();
+        labels_find_their_choice::<ConfirmSyncChoice>();
         let english = Strings::new("en-US");
         for setting in Setting::ALL {
             for (choice, label) in setting_choices(setting) {
@@ -870,6 +928,7 @@ mod tests {
             labels::<NewDeviceChoice>(),
             labels::<MenuChoice>(),
             labels::<SettingsChoice>(),
+            labels::<ConfirmSyncChoice>(),
         ];
         let questions = questions.into_iter().chain(Setting::ALL.map(|setting| {
             setting_choices(setting)
