@@ -37,6 +37,7 @@ fn io_problem(strings: &Strings, problem: IoProblem) -> String {
         IoProblem::NotAllowed => Key::NotAllowed,
         IoProblem::Full => Key::CardFull,
         IoProblem::ReadOnly => Key::CardReadOnly,
+        IoProblem::Exists => Key::Exists,
         IoProblem::Other(Some(code)) => {
             return strings.fill(Key::SystemError, &[("code", &code.to_string())]);
         }

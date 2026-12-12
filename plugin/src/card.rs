@@ -172,6 +172,9 @@ pub enum IoProblem {
     Full,
     /// The card is read-only, as it is in an SD adapter with its lock switch on.
     ReadOnly,
+    /// Something is already at the path, and RomM Sync never replaces it (Architecture §13, rule
+    /// 1).
+    Exists,
     /// Anything else, with the system's error number when there is one. Inside Pocket Sync the
     /// plugin runs on WASI, so the number is WASI's (29 is an I/O error), not the computer's.
     Other(Option<i32>),
@@ -228,6 +231,9 @@ pub enum Deletion {
     Deleted,
     /// Nothing: it was already gone.
     Gone,
+    /// Nothing was touched: the path isn't in `Assets/`, so it can't be one of the plugin's files,
+    /// whatever a damaged or hand-edited manifest says (`in_assets`).
+    NotInAssets,
 }
 
 /// Why `Card::read_with_backup` read neither a file nor its backup, naming the one to fix.
@@ -490,9 +496,12 @@ impl Card {
     }
 
     /// Deletes the managed game or BIOS file at `path`, from the card's root: the path the manifest
-    /// records it at (Architecture §7.3). It isn't read first. The error says why it can't be
-    /// deleted.
+    /// records it at (Architecture §7.3). It isn't read first. A path outside `Assets/` is left
+    /// alone. The error says why it can't be deleted.
     pub fn delete_managed(&self, path: &str) -> Result<Deletion, FileError> {
+        if !in_assets(path) {
+            return Ok(Deletion::NotInAssets);
+        }
         match fs::remove_file(self.root.join(path)) {
             Ok(()) => Ok(Deletion::Deleted),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Deletion::Gone),
@@ -503,16 +512,33 @@ impl Card {
     /// Writes `bytes` as the game or BIOS file at `path`, from the card's root, creating its folder.
     /// It goes to `<path>.romm-sync.part` first, then is renamed, so a card pulled out mid-write
     /// never holds half a game. The name is RomM Sync's own, so a file of the user's is never truncated or
-    /// deleted for it, and a leftover one is known to be the plugin's.
+    /// deleted for it, and a leftover one is known to be the plugin's. Anything already at `path`,
+    /// even another game the plugin put there, is never replaced: that's `IoProblem::Exists`.
     pub fn write_game(&self, path: &str, bytes: &[u8]) -> Result<(), FileError> {
         let path = self.root.join(path);
-        write_then(&path, GAME_PART, bytes, |part| fs::rename(part, &path))?;
-        Ok(())
+        let exists = FileError::Io(IoProblem::Exists);
+        // Checked before writing, so nothing is written in vain, and again before the rename,
+        // which would replace it.
+        if is_there(&path) {
+            return Err(exists);
+        }
+        let mut taken = false;
+        let written = write_then(&path, GAME_PART, bytes, |part| {
+            taken = is_there(&path);
+            match taken {
+                true => Err(ErrorKind::AlreadyExists.into()),
+                false => fs::rename(part, &path),
+            }
+        });
+        match written {
+            Err(_) if taken => Err(exists),
+            written => Ok(written?),
+        }
     }
 
     /// Whether anything is at `path`, from the card's root, such as `Assets/gb/common/Tetris.gb`.
     pub fn has(&self, path: &str) -> bool {
-        self.root.join(path).symlink_metadata().is_ok()
+        is_there(&self.root.join(path))
     }
 
     /// Deletes the `.part` files a cut-off write left in the plugin's folder (Architecture §13,
@@ -546,6 +572,24 @@ impl Card {
     fn path(&self, name: &str) -> PathBuf {
         self.root.join(FOLDER).join(name)
     }
+}
+
+/// Whether `path`, from the manifest, can be one of the plugin's files: relative, in `Assets/`, with
+/// no `..`, `.` or empty parts. The plugin only ever writes games and BIOS files in `Assets/`, so a
+/// path anywhere else comes from a damaged or hand-edited manifest, and is never deleted, replaced
+/// or renamed (Architecture §7.3, §13 rule 1). Without this, `Path::join` would let an absolute
+/// path, or one climbing out with `..`, reach any file the plugin's folders do.
+pub fn in_assets(path: &str) -> bool {
+    let mut parts = path.split('/');
+    parts.next() == Some(ASSETS)
+        && !path.contains('\\')
+        && path.len() > ASSETS.len() + 1
+        && parts.all(|part| !matches!(part, "" | "." | ".."))
+}
+
+/// Whether anything is at `path`, a link included, without following it.
+fn is_there(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
 }
 
 /// The JSON file at `path`, or `None` if there's no such file.
@@ -1094,6 +1138,61 @@ mod tests {
 
     /// Where the plugin writes Tetris on a test card.
     const TETRIS: &str = "Assets/gb/common/Tetris (World).gb";
+
+    #[test]
+    fn a_game_never_replaces_anything_at_its_path() {
+        let root = test_card();
+        let card = Card::new(root.path());
+        test_json::write_text(&root.path().join(TETRIS), "the user's own");
+        let exists = Err(FileError::Io(IoProblem::Exists));
+        assert_eq!(card.write_game(TETRIS, b"the game"), exists);
+        // Not even a game the plugin put there itself.
+        let other = "Assets/gb/common/Other.gb";
+        card.write_game(other, b"one game").unwrap();
+        assert_eq!(card.write_game(other, b"another game"), exists);
+        assert_eq!(fs::read(root.path().join(other)).unwrap(), b"one game");
+        let part = format!("{other}{GAME_PART}");
+        assert!(!card.has(&part));
+    }
+
+    #[test]
+    fn only_relative_paths_in_assets_can_be_the_plugins_files() {
+        for path in [
+            "Assets/gb/common/Tetris (World).gb",
+            "Assets/jtngp/common/ngp.rom",
+            "Assets/gb/common/..Tetris.gb",
+        ] {
+            assert!(in_assets(path), "{path}");
+        }
+        for path in [
+            "romm-sync/device.json",
+            "/Assets/gb/common/Tetris.gb",
+            "Assets",
+            "Assets/",
+            "Assets/../romm-sync/device.json",
+            "Assets/gb/./common/Tetris.gb",
+            "Assets/gb//Tetris.gb",
+            "Assets/gb/common/",
+            "Assets\\..\\romm-sync\\device.json",
+            "assets/gb/common/Tetris.gb",
+            "C:/Assets/gb/common/Tetris.gb",
+            "",
+        ] {
+            assert!(!in_assets(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_manifest_path_outside_assets_is_never_deleted() {
+        let root = test_card();
+        let card = Card::new(root.path());
+        test_json::write_text(&card.path(DEVICE_FILE), "{}");
+        let climbing = "Assets/../romm-sync/device.json";
+        for path in [climbing, "romm-sync/device.json"] {
+            assert_eq!(card.delete_managed(path), Ok(Deletion::NotInAssets));
+        }
+        assert!(card.path(DEVICE_FILE).is_file());
+    }
 
     #[test]
     fn a_managed_file_is_deleted_by_its_path_whatever_it_holds_now() {

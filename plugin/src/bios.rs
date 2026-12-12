@@ -48,7 +48,7 @@ const KNOWN: &[(&str, &str, &[&str])] = &[
 ];
 
 /// What to do with a BIOS file the Pocket's games need.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Plan {
     /// Copy it: it isn't on the Pocket.
     Add,

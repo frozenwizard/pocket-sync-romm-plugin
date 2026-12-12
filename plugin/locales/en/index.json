@@ -35,6 +35,12 @@
     "settings": "Settings",
     "exit": "Exit"
   },
+  "confirm_sync": {
+    "query": "The {collection} collection no longer has some of the games RomM Sync put on this Pocket, so this sync removes them from the Pocket (games: {count}). Their saves stay on the Pocket. Show details lists them in the log.",
+    "query_with_copies": "The {collection} collection no longer has some of the games RomM Sync put on this Pocket, so this sync removes them from the Pocket (games: {count}), then copies what's new (games: {games}, BIOS files: {bios_files}, {size}). Their saves stay on the Pocket. Show details lists them in the log.",
+    "sync": "Sync",
+    "show_details": "Show details"
+  },
   "sentence_separator": " ",
   "collection": {
     "query": "Which of your RomM collections should this Pocket mirror? The games in it are copied onto the Pocket.",
@@ -124,6 +130,7 @@
     "removing_files": "Removing the games and BIOS files RomM Sync put on this Pocket…",
     "file_not_removed": "Couldn't remove {path} from the Pocket, so it stays. Delete it by hand:",
     "games_removed": "Games removed: {count}",
+    "not_in_assets": "romm-sync/manifest.json records {path}, which isn't in the Assets folder, so it isn't a file RomM Sync put on the Pocket, and it's left alone.",
     "bios_removed": "BIOS files removed: {count}",
     "manifest_not_deleted": "Couldn't delete romm-sync/manifest.json and manifest.json.bak, RomM Sync's record of the games and BIOS files it put on this Pocket. Delete them by hand, or the next Sync now will ask about them:",
     "server_file_not_deleted": "This Pocket's device is deleted in RomM, but romm-sync/server.json couldn't be deleted from the card. Delete it by hand.",
@@ -162,6 +169,14 @@
     "same_path": "{game}: skipped, {first} already goes to the same place on the Pocket.",
     "in_the_way": "{game}: skipped, something RomM Sync didn't put there is already at {path}, and RomM Sync never replaces it.",
     "too_big": "{game}: skipped, its file is {size}, too big for RomM Sync to download yet.",
+    "details_removing": "Games this sync removes: {game_names}",
+    "details_copying": "Games this sync copies: {game_names}",
+    "details_bios": "BIOS files this sync copies: {paths}",
+    "sync_cancelled": "Nothing was synced, and nothing has changed on the Pocket.",
+    "removing_game": "Removing {game} from the Pocket…",
+    "game_not_removed": "Couldn't remove {path} from the Pocket, so {game} stays, and the next sync tries again:",
+    "games_removed_of": "Games removed: {removed} of {total}",
+    "manifest_not_saved_after_removing": "Couldn't save romm-sync/manifest.json on the card after removing games, so RomM Sync stopped before copying anything. The next sync finishes recording what was removed:",
     "games_on_pocket": "Games already on the Pocket: {count}",
     "nothing_to_copy": "There are no new games to copy.",
     "games_to_copy": "Games to copy: {count} ({size})",
@@ -214,6 +229,7 @@
     "not_allowed": "RomM Sync isn't allowed to read or write it",
     "card_full": "the card is full",
     "card_read_only": "the card is read-only: if it's in an SD adapter, check the adapter's lock switch",
+    "exists": "something is already there, and RomM Sync never replaces it",
     "system_error": "error {code} reading or writing the card",
     "unknown_error": "an error reading or writing the card"
   },

@@ -18,14 +18,14 @@ use crate::pocket_sync::PocketSync;
 use crate::removal::{self, OnPocket};
 use crate::romm::pairing::{self, Paired, Permission, Poll, StartError};
 use crate::romm::{
-    self, BaseUrl, Collection, ConnectError, CreateError, DeleteDeviceError, Game, ListError,
-    RequestError, SignIn, SignInCheck,
+    self, BaseUrl, Collection, ConnectError, CreateError, DeleteDeviceError, Firmware, Game,
+    ListError, RequestError, SignIn, SignInCheck,
 };
 use crate::transfer::{self, CopyError, GameError, Stop};
 use crate::ui::{
-    self, BadServerChoice, CollectionChoice, ConnectChoice, HostMessage, Key, MenuChoice,
-    NewDeviceChoice, OptionsChoice, PluginMessage, SettingChoice, SettingsChoice, Strings,
-    UnpairChoice,
+    self, BadServerChoice, CollectionChoice, ConfirmSyncChoice, ConnectChoice, HostMessage, Key,
+    MenuChoice, NewDeviceChoice, OptionsChoice, PluginMessage, SettingChoice, SettingsChoice,
+    Strings, SyncSummary, UnpairChoice,
 };
 
 /// The permissions syncing games needs (Architecture §8).
@@ -74,6 +74,8 @@ pub struct Run {
     new_device: Option<NewDevice>,
     /// The collections the collection question offers, kept while it waits.
     collections: Option<OfferedCollections>,
+    /// The sync the question asked before removing games is about, kept while it waits.
+    planned: Option<PlannedSync>,
 }
 
 /// The collections the collection question offers, and where it was asked.
@@ -204,6 +206,7 @@ pub fn start(
         asked: PluginMessage::Exit,
         new_device: None,
         collections: None,
+        planned: None,
     };
     let question = server_question(&run, pocket_sync);
     run.asked = question.clone();
@@ -235,6 +238,11 @@ pub fn handle(
     // Leaving the collection question drops the collections it offers.
     if question.name() != Some(ui::COLLECTION) {
         run.collections = None;
+    }
+    // Leaving the question asked before removing games drops the sync it's about: the next Sync
+    // now plans afresh.
+    if question.name() != Some(ui::CONFIRM_SYNC) {
+        run.planned = None;
     }
     run.asked = question.clone();
     question
@@ -398,6 +406,20 @@ fn answer(
                 }
             }
         }
+        ui::CONFIRM_SYNC => match ui::chosen(strings, value)? {
+            ConfirmSyncChoice::Sync => {
+                let planned = run.planned.take()?;
+                transfer(run, planned, pocket_sync)
+            }
+            ConfirmSyncChoice::ShowDetails => {
+                run.planned.as_ref()?.log_details(strings, pocket_sync);
+                run.asked.clone()
+            }
+            ConfirmSyncChoice::Cancel => {
+                pocket_sync.log(strings.get(Key::SyncCancelled));
+                ui::menu(strings)
+            }
+        },
         ui::GAMES_WITHOUT_CORE | ui::UNLISTED_ZIPS | ui::BIOS_FILES => {
             let setting = ui::setting_asked(name)?;
             match ui::chosen_setting(strings, setting, value)? {
@@ -1049,6 +1071,7 @@ fn remove_from_pocket(run: &Run, pocket_sync: &mut impl PocketSync) {
             let headline = strings.fill(Key::FileNotRemoved, &[("path", path)]);
             log_file_error(strings, &headline, error, pocket_sync);
         }
+        log_not_in_assets(strings, &removed.not_in_assets, pocket_sync);
         let (games, bios_files) = (removed.games.to_string(), removed.bios_files.to_string());
         pocket_sync.log(&strings.fill(Key::GamesRemoved, &[("count", &games)]));
         pocket_sync.log(&strings.fill(Key::BiosRemoved, &[("count", &bios_files)]));
@@ -1119,7 +1142,7 @@ fn sync_now(run: &mut Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
         Err(end) => return end,
     };
     // The card's files come first (Architecture §5.2, step 1). Planning reads the manifest.
-    let mut manifest = match open_manifest(run, &host, &sign_in, pocket_sync) {
+    let manifest = match open_manifest(run, &host, &sign_in, pocket_sync) {
         Ok(manifest) => manifest,
         Err(question) => return question,
     };
@@ -1203,23 +1226,25 @@ fn sync_now(run: &mut Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
         ROMM_REGION_ORDER.map(String::from).to_vec()
     });
     let chosen = choose::choose(&games, &platforms, &region_order, unzip_unlisted);
+    let in_collection = games.iter().map(|game| game.id).collect();
+    // Removed before anything is copied, which frees their paths.
+    let removing = plan::removals(&manifest, &in_collection);
     let mut to_copy = Vec::new();
     let mut on_pocket = 0;
     // The platforms of the games on the Pocket once this sync is done, whose BIOS files it needs.
-    // Only games in the collection count for now: games of a collection the Pocket no longer
-    // mirrors stay on the card until M3 removes them, and don't get their BIOS files (Architecture
-    // §9.5, step 1).
+    // Games it removes don't count (Architecture §9.5, step 1).
     let mut games_platforms = BTreeSet::new();
-    for (game, chosen) in games.iter().zip(chosen) {
+    for (game, chosen) in games.into_iter().zip(chosen) {
         let choice = match chosen {
             Ok(choice) => choice,
             Err(skip) => {
-                pocket_sync.log(&skip_line(strings, game, &skip));
+                pocket_sync.log(&skip_line(strings, &game, &skip));
                 continue;
             }
         };
         let name = game.log_name();
-        match plan::plan(game.id, &choice, &manifest, |path| run.card.has(path)) {
+        let on_card = |path: &str| run.card.has(path);
+        match plan::plan(game.id, &choice, &manifest, &removing, on_card) {
             Plan::OnPocket => {
                 on_pocket += 1;
                 // Where its file is, which isn't where it would go now if another core came first.
@@ -1231,6 +1256,13 @@ fn sync_now(run: &mut Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
             Plan::InTheWay => {
                 let values = [("game", name.as_str()), ("path", choice.path.as_str())];
                 pocket_sync.log(&strings.fill(Key::InTheWay, &values));
+            }
+            Plan::SamePath(other) => {
+                let first = manifest
+                    .game(other)
+                    .map_or("", |record| record.name.as_str());
+                let values = [("game", name.as_str()), ("first", first)];
+                pocket_sync.log(&strings.fill(Key::SamePath, &values));
             }
             Plan::TooBig => {
                 let size = size_text(strings, choice.file.size);
@@ -1251,21 +1283,176 @@ fn sync_now(run: &mut Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
         base: &base,
         sign_in: &sign_in,
     };
-    // Before any game, so a core has its BIOS file however far the games get (Architecture §9.5).
-    if copy_bios {
-        let needed = bios::needed(&bios_files, &games_platforms);
-        if let Some(end) = copy_bios_files(run, &copying, &mut manifest, &needed, pocket_sync) {
-            return end;
+    let bios_to_copy = match copy_bios {
+        true => {
+            let needed = bios::needed(&bios_files, &games_platforms);
+            match match_bios_files(run, &copying, &manifest, &needed, pocket_sync) {
+                Ok(matched) => matched,
+                Err(end) => return end,
+            }
         }
+        false => Vec::new(),
+    };
+    let planned = PlannedSync {
+        host,
+        base,
+        sign_in,
+        manifest,
+        removing,
+        bios_files: bios_to_copy,
+        games: to_copy,
+    };
+    if planned.removing.is_empty() {
+        return transfer(run, planned, pocket_sync);
     }
-    copy_games(run, &copying, &mut manifest, &to_copy, pocket_sync)
+    let summary = planned.summary(&run.strings, &pocket_collection.name);
+    let question = ui::confirm_sync(&run.strings, &summary);
+    run.planned = Some(planned);
+    question
+}
+
+/// A sync Sync now planned: what it removes from the Pocket and what it copies, and where from.
+/// Kept in `Run` while the question asked before removing games waits.
+struct PlannedSync {
+    host: String,
+    base: BaseUrl,
+    sign_in: SignIn,
+    manifest: Manifest,
+    /// The games the manifest records that the collection no longer has.
+    removing: BTreeSet<u64>,
+    bios_files: Vec<BiosToCopy>,
+    games: Vec<ToCopy>,
 }
 
 /// A game to copy onto the Pocket, chosen as `choice`: `Plan::Add` or `Plan::ReAdd`.
-struct ToCopy<'a> {
-    game: &'a Game,
+struct ToCopy {
+    game: Game,
     choice: Choice,
     plan: Plan,
+}
+
+/// A BIOS file to copy onto the Pocket, from RomM's firmware file `firmware`: `bios::Plan::Add`
+/// or `bios::Plan::ReAdd`.
+struct BiosToCopy {
+    bios: BiosFile,
+    plan: bios::Plan,
+    firmware: Firmware,
+}
+
+impl PlannedSync {
+    /// What it does, for the question asked before it removes games. `collection` is the Pocket
+    /// collection's name.
+    fn summary<'a>(&self, strings: &Strings, collection: &'a str) -> SyncSummary<'a> {
+        SyncSummary {
+            collection,
+            removing: self.removing.len(),
+            games: self.games.len(),
+            bios_files: self.bios_files.len(),
+            size: size_text(
+                strings,
+                total_size(&self.games) + bios_size(&self.bios_files),
+            ),
+        }
+    }
+
+    /// Writes what it removes and copies to the log: Show details.
+    fn log_details(&self, strings: &Strings, pocket_sync: &mut impl PocketSync) {
+        let removing: Vec<&str> = self
+            .removing
+            .iter()
+            .filter_map(|&id| self.manifest.game(id))
+            .map(|record| record.name.as_str())
+            .collect();
+        let game_names = removing.join(", ");
+        pocket_sync.log(&strings.fill(Key::DetailsRemoving, &[("game_names", &game_names)]));
+        if !self.games.is_empty() {
+            let names: Vec<String> = self
+                .games
+                .iter()
+                .map(|to_copy| to_copy.game.log_name())
+                .collect();
+            let game_names = names.join(", ");
+            pocket_sync.log(&strings.fill(Key::DetailsCopying, &[("game_names", &game_names)]));
+        }
+        if !self.bios_files.is_empty() {
+            let paths: Vec<&str> = self
+                .bios_files
+                .iter()
+                .map(|to_copy| to_copy.bios.path.as_str())
+                .collect();
+            let paths = paths.join(", ");
+            pocket_sync.log(&strings.fill(Key::DetailsBios, &[("paths", &paths)]));
+        }
+    }
+}
+
+/// Carries out `planned`: removes the games the collection no longer has, then copies the BIOS
+/// files, then the games (Architecture §5.2, step 6). Ends with the menu, or with the question a
+/// stopped sync ends with.
+fn transfer(run: &Run, planned: PlannedSync, pocket_sync: &mut impl PocketSync) -> PluginMessage {
+    let PlannedSync {
+        host,
+        base,
+        sign_in,
+        mut manifest,
+        removing,
+        bios_files,
+        games,
+    } = planned;
+    if !removing.is_empty() && !remove_games(run, &mut manifest, &removing, pocket_sync) {
+        return ui::menu(&run.strings);
+    }
+    let copying = Copying {
+        host: &host,
+        base: &base,
+        sign_in: &sign_in,
+    };
+    // Before any game, so a core has its BIOS file however far the games get (Architecture §9.5).
+    if let Some(end) = copy_bios_files(run, &copying, &mut manifest, &bios_files, pocket_sync) {
+        return end;
+    }
+    copy_games(run, &copying, &mut manifest, &games, pocket_sync)
+}
+
+/// Removes the games of `removing` from the Pocket and from `manifest`, then saves it. Whether it
+/// was saved: when it wasn't, the log says so, and Sync now stops before copying anything.
+fn remove_games(
+    run: &Run,
+    manifest: &mut Manifest,
+    removing: &BTreeSet<u64>,
+    pocket_sync: &mut impl PocketSync,
+) -> bool {
+    let strings = &run.strings;
+    let mut removed = 0;
+    for &id in removing {
+        let Some(name) = manifest.game(id).map(|record| record.name.clone()) else {
+            continue;
+        };
+        pocket_sync.log(&strings.fill(Key::RemovingGame, &[("game", &name)]));
+        let game = removal::remove_game(&run.card, manifest, id);
+        for (path, error) in &game.failed {
+            let headline = strings.fill(Key::GameNotRemoved, &[("game", &name), ("path", path)]);
+            log_file_error(strings, &headline, error, pocket_sync);
+        }
+        log_not_in_assets(strings, &game.not_in_assets, pocket_sync);
+        removed += game.games;
+    }
+    let (removed, total) = (removed.to_string(), removing.len().to_string());
+    let values = [("removed", removed.as_str()), ("total", total.as_str())];
+    pocket_sync.log(&strings.fill(Key::GamesRemovedOf, &values));
+    save_manifest(
+        run,
+        manifest,
+        Key::ManifestNotSavedAfterRemoving,
+        pocket_sync,
+    )
+}
+
+/// Says each of `paths`, which the manifest records outside `Assets/`, is left alone.
+fn log_not_in_assets(strings: &Strings, paths: &[String], pocket_sync: &mut impl PocketSync) {
+    for path in paths {
+        pocket_sync.log(&strings.fill(Key::NotInAssets, &[("path", path)]));
+    }
 }
 
 /// The RomM server games are copied from, and the sign-in that downloads them.
@@ -1275,22 +1462,19 @@ struct Copying<'a> {
     sign_in: &'a SignIn,
 }
 
-/// Copies each BIOS file of `needed` that isn't on the Pocket from RomM's firmware, and records it
-/// in `manifest`, saving the manifest after each one: until adopting comes (M3), a file copied but
-/// not recorded would be skipped by every later sync. RomM's firmware is read only when one is
-/// missing, and its systems only when one of those has to be matched by name. Every missing BIOS
-/// file is matched to RomM's file first, so the log says what's copied, how big, and what RomM
-/// doesn't have, before anything is downloaded. `None` to go on to the games, as when RomM's
-/// firmware can't be read or a BIOS file can't be copied; otherwise the question Sync now ends
-/// with, when the manifest can't be saved, RomM stops accepting the sign-in, or the card can't be
-/// written.
-fn copy_bios_files(
+/// Matches each BIOS file of `needed` that isn't on the Pocket to RomM's firmware file to copy it
+/// from, before anything is downloaded, so the log says what's copied, how big, and what RomM
+/// doesn't have. RomM's firmware is read only when one is missing, and its systems only when one
+/// of those has to be matched by name. The error is the question Sync now ends with, when RomM
+/// stops accepting the sign-in; when RomM's firmware can't be read otherwise, no BIOS files are
+/// copied, and the games are.
+fn match_bios_files(
     run: &Run,
     copying: &Copying,
-    manifest: &mut Manifest,
+    manifest: &Manifest,
     needed: &[&BiosFile],
     pocket_sync: &mut impl PocketSync,
-) -> Option<PluginMessage> {
+) -> Result<Vec<BiosToCopy>, PluginMessage> {
     let strings = &run.strings;
     let mut on_pocket = 0;
     let mut missing = Vec::new();
@@ -1305,14 +1489,17 @@ fn copy_bios_files(
         pocket_sync.log(&strings.fill(Key::BiosOnPocket, &[("count", &count)]));
     }
     if missing.is_empty() {
-        return None;
+        return Ok(Vec::new());
     }
     let count = missing.len().to_string();
     pocket_sync.log(&strings.fill(Key::BiosMissing, &[("count", &count)]));
     let (host, base, sign_in) = (copying.host, copying.base, copying.sign_in);
     let firmware = match romm::firmware(pocket_sync, base, sign_in) {
         Ok(firmware) => firmware,
-        Err(error) => return firmware_unread(strings, host, error, pocket_sync),
+        Err(error) => match firmware_unread(strings, host, error, pocket_sync) {
+            Some(end) => return Err(end),
+            None => return Ok(Vec::new()),
+        },
     };
     // RomM's systems, read only for the BIOS files found by name. `None` when they can't be read:
     // those BIOS files are skipped, and the ones found by SHA-1 are still copied.
@@ -1328,7 +1515,7 @@ fn copy_bios_files(
             Err(error) => {
                 let reason = match error {
                     ListError::Rejected => {
-                        return Some(list_failed(strings, host, error, pocket_sync));
+                        return Err(list_failed(strings, host, error, pocket_sync));
                     }
                     ListError::NotAllowed => {
                         let needs = ("permissions", Permission::PlatformsRead.name());
@@ -1376,28 +1563,52 @@ fn copy_bios_files(
             pocket_sync.log(&strings.fill(Key::BiosTooBig, &values));
             continue;
         }
-        to_copy.push((*bios, copy, file));
+        to_copy.push(BiosToCopy {
+            bios: (*bios).clone(),
+            plan: *copy,
+            firmware: file.clone(),
+        });
     }
     if !not_in_romm.is_empty() {
         let paths = not_in_romm.join(", ");
         pocket_sync.log(&strings.fill(Key::BiosNotInRomm, &[("paths", &paths)]));
     }
+    if !to_copy.is_empty() {
+        let count = to_copy.len().to_string();
+        let size = size_text(strings, bios_size(&to_copy));
+        pocket_sync.log(&strings.fill(Key::BiosToCopy, &[("count", &count), ("size", &size)]));
+    }
+    Ok(to_copy)
+}
+
+/// Copies each BIOS file of `to_copy` from RomM's firmware, and records it in `manifest`, saving
+/// the manifest after each one: until adopting comes (M3), a file copied but not recorded would be
+/// skipped by every later sync. `None` to go on to the games, as when a BIOS file can't be copied;
+/// otherwise the question Sync now ends with, when the manifest can't be saved, RomM stops
+/// accepting the sign-in, or the card can't be written.
+fn copy_bios_files(
+    run: &Run,
+    copying: &Copying,
+    manifest: &mut Manifest,
+    to_copy: &[BiosToCopy],
+    pocket_sync: &mut impl PocketSync,
+) -> Option<PluginMessage> {
     if to_copy.is_empty() {
         return None;
     }
-    let count = to_copy.len().to_string();
-    let size: u64 = to_copy
-        .iter()
-        .map(|(_, _, file)| file.file_size_bytes)
-        .sum();
-    let size = size_text(strings, size);
-    pocket_sync.log(&strings.fill(Key::BiosToCopy, &[("count", &count), ("size", &size)]));
+    let strings = &run.strings;
+    let (host, base, sign_in) = (copying.host, copying.base, copying.sign_in);
     let mut copied = 0;
     // The question Sync now ends with, once the summary is logged.
     let mut end = None;
-    for (bios, copy, file) in &to_copy {
+    for BiosToCopy {
+        bios,
+        plan: copy,
+        firmware: file,
+    } in to_copy
+    {
         let path = bios.path.as_str();
-        if **copy == bios::Plan::ReAdd {
+        if *copy == bios::Plan::ReAdd {
             pocket_sync.log(&strings.fill(Key::BiosReAdding, &[("path", path)]));
         }
         let values = [("path", path), ("file", &file.file_name)];
@@ -1561,6 +1772,14 @@ fn copy_games(
 /// How much the games of `to_copy` download.
 fn total_size(to_copy: &[ToCopy]) -> u64 {
     to_copy.iter().map(|to_copy| to_copy.choice.file.size).sum()
+}
+
+/// How much the BIOS files of `to_copy` download.
+fn bios_size(to_copy: &[BiosToCopy]) -> u64 {
+    to_copy
+        .iter()
+        .map(|to_copy| to_copy.firmware.file_size_bytes)
+        .sum()
 }
 
 /// Saves `manifest`, or logs `key`'s line and why it can't be saved. Whether it was saved.
@@ -2487,6 +2706,7 @@ mod tests {
             pocket_id: PocketId::parse("6f1c5d0e-2b7a-4c1e-9a3d-0e5f8b2c4d71").unwrap(),
             new_device: None,
             collections: None,
+            planned: None,
         };
         let mut pocket_sync = FakePocketSync::default();
         for value in ["Pair as new device", "Cancel"] {
@@ -2688,9 +2908,12 @@ mod tests {
     /// Puts Tetris and the Game Boy boot ROM on the card at `root` as RomM Sync does, recorded in
     /// a manifest, and its backup, for RomM device `device_id`.
     fn put_tetris_and_its_bios_file(root: &TempDir, device_id: &str) {
-        let card = Card::new(root.path());
-        card.write_game(TETRIS_PATH, TETRIS_BYTES).unwrap();
-        card.write_game(DMG_BIOS_PATH, DMG_BOOT).unwrap();
+        // Written over what an earlier run of the test left, which `Card::write_game` wouldn't do.
+        for (path, bytes) in [(TETRIS_PATH, TETRIS_BYTES), (DMG_BIOS_PATH, DMG_BOOT)] {
+            let file = root.path().join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, bytes).unwrap();
+        }
         let tetris_md5 = crate::hash::md5(TETRIS_BYTES);
         let tetris = json!({
             "path": TETRIS_PATH, "size": TETRIS_BYTES.len(), "md5": tetris_md5,
@@ -2921,6 +3144,7 @@ mod tests {
             pocket_id: PocketId::parse("6f1c5d0e-2b7a-4c1e-9a3d-0e5f8b2c4d71").unwrap(),
             new_device: None,
             collections: None,
+            planned: None,
         };
         let mut pocket_sync = FakePocketSync::default();
         let question = handle(answer_to(name, value), &mut run, &mut pocket_sync);
@@ -4282,5 +4506,161 @@ mod tests {
         // A menu label sent to a question that isn't waiting is ignored too.
         let exit = english().get(Key::Exit).to_string();
         assert_eq!(at_menu(ui::CONNECT, &exit), (ui::menu(&english()), vec![]));
+    }
+
+    const PONG_PATH: &str = "Assets/gb/common/Pong.gb";
+
+    /// Puts game `id`, named `name`, at `path` on the card at `root`, as RomM Sync does, recorded
+    /// in the manifest for RomM device `c1a2`, which is started when there's none.
+    fn put_game(root: &TempDir, id: u64, name: &str, path: &str) {
+        let file = root.path().join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, name).unwrap();
+        let manifest_path = manifest_file(root, "");
+        let mut manifest = match manifest_path.exists() {
+            true => test_json::read(&manifest_path),
+            false => json!({"schema": 1, "romm_device_id": "c1a2", "games": {}}),
+        };
+        let md5 = crate::hash::md5(name.as_bytes());
+        let record = json!({
+            "path": path, "size": name.len(), "md5": md5, "romm_file_id": id + 100,
+            "romm_file_name": format!("{name}.gb"), "romm_file_size": name.len(),
+            "romm_file_md5": md5, "source": "file"
+        });
+        manifest["games"][id.to_string()] = json!({
+            "name": name, "platform": "gb", "files": [record], "added_at": "2026-11-18T09:05:00Z"
+        });
+        test_json::write(&manifest_path, &manifest);
+    }
+
+    /// What a sync removing Pong, which the Pocket collection no longer has, does.
+    fn removing_pong() -> SyncSummary<'static> {
+        SyncSummary {
+            collection: "Analogue Pocket",
+            removing: 1,
+            games: 1,
+            bios_files: 0,
+            size: "1 KB".into(),
+        }
+    }
+
+    /// A card with a Game Boy core, and Pong, which the Pocket collection no longer has.
+    fn card_with_pong() -> TempDir {
+        let root = signed_in_card();
+        install_core(&root, "gb", &["gb"]);
+        put_game(&root, 40, "Pong", PONG_PATH);
+        root
+    }
+
+    #[test]
+    fn a_sync_that_removes_games_asks_first_and_cancel_changes_nothing() {
+        let root = card_with_pong();
+        let mut pocket_sync = romm_with_collection();
+        let question = play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
+        assert_eq!(question, ui::confirm_sync(&english(), &removing_pong()));
+        let PluginMessage::Choice { query, .. } = &question else {
+            panic!("{question:?}");
+        };
+        assert_eq!(
+            query,
+            "The Analogue Pocket collection no longer has some of the games RomM Sync put on this \
+             Pocket, so this sync removes them from the Pocket (games: 1), then copies what's new \
+             (games: 1, BIOS files: 0, 1 KB). Their saves stay on the Pocket. Show details lists \
+             them in the log."
+        );
+        // Nothing is downloaded before the answer.
+        assert!(pocket_sync.sent.iter().all(|sent| sent.url != TETRIS_FILE));
+        let answers = ["Connect", "Sync now", "Cancel"];
+        let question = play(&root, &mut pocket_sync, &answers);
+        assert_eq!(question, ui::menu(&english()));
+        assert_logged(&pocket_sync.lines, english().get(Key::SyncCancelled));
+        assert!(root.path().join(PONG_PATH).exists());
+        assert!(!root.path().join(TETRIS_PATH).exists());
+        assert!(test_json::read(&manifest_file(&root, ""))["games"]["40"].is_object());
+    }
+
+    #[test]
+    fn sync_on_the_question_removes_the_games_first_then_copies() {
+        let root = card_with_pong();
+        let mut pocket_sync = romm_with_collection();
+        let question = play(&root, &mut pocket_sync, &["Connect", "Sync now", "Sync"]);
+        assert_eq!(question, ui::menu(&english()));
+        assert!(!root.path().join(PONG_PATH).exists());
+        assert_eq!(
+            fs::read(root.path().join(TETRIS_PATH)).unwrap(),
+            TETRIS_BYTES
+        );
+        let games = &test_json::read(&manifest_file(&root, ""))["games"];
+        assert!(games["40"].is_null() && games["12"].is_object(), "{games}");
+        let lines = &pocket_sync.lines;
+        let at = |line: &str| lines.iter().position(|logged| logged == line);
+        let removing = english().fill(Key::RemovingGame, &[("game", "Pong")]);
+        assert!(at(&removing) < at(&copying_tetris()), "{lines:#?}");
+        let removed = [("removed", "1"), ("total", "1")];
+        assert_logged(lines, &english().fill(Key::GamesRemovedOf, &removed));
+    }
+
+    #[test]
+    fn show_details_lists_what_the_sync_removes_and_copies_and_asks_again() {
+        let root = card_with_pong();
+        let mut pocket_sync = romm_with_collection();
+        let answers = ["Connect", "Sync now", "Show details"];
+        let question = play(&root, &mut pocket_sync, &answers);
+        assert_eq!(question, ui::confirm_sync(&english(), &removing_pong()));
+        let removing = english().fill(Key::DetailsRemoving, &[("game_names", "Pong")]);
+        assert_logged(&pocket_sync.lines, &removing);
+        let copying = english().fill(Key::DetailsCopying, &[("game_names", "Tetris")]);
+        assert_logged(&pocket_sync.lines, &copying);
+        assert!(root.path().join(PONG_PATH).exists());
+        let answers = ["Connect", "Sync now", "Show details", "Sync"];
+        let question = play(&root, &mut romm_with_collection(), &answers);
+        assert_eq!(question, ui::menu(&english()));
+        assert!(!root.path().join(PONG_PATH).exists());
+    }
+
+    #[test]
+    fn a_new_game_goes_where_a_game_this_sync_removes_was() {
+        let root = signed_in_card();
+        install_core(&root, "gb", &["gb"]);
+        // RomM gave Tetris a new ID, and the old one left the collection.
+        put_game(&root, 40, "Tetris (old)", TETRIS_PATH);
+        let mut pocket_sync = romm_with_collection();
+        let question = play(&root, &mut pocket_sync, &["Connect", "Sync now", "Sync"]);
+        assert_eq!(question, ui::menu(&english()));
+        assert_eq!(
+            fs::read(root.path().join(TETRIS_PATH)).unwrap(),
+            TETRIS_BYTES
+        );
+        let games = &test_json::read(&manifest_file(&root, ""))["games"];
+        assert!(games["40"].is_null(), "{games}");
+        assert_eq!(games["12"]["files"][0]["path"], TETRIS_PATH);
+    }
+
+    #[test]
+    fn a_path_a_game_staying_on_the_pocket_holds_is_never_taken() {
+        let root = signed_in_card();
+        install_core(&root, "gb", &["gb"]);
+        put_game(&root, 50, "Tetris DX", TETRIS_PATH);
+        let mut pocket_sync = romm_at(HOST);
+        pocket_sync.respond("GET", COLLECTION_URL, 200, POCKET_COLLECTION);
+        // Tetris DX is still in the collection, though RomM can't find its file, so it stays.
+        let games = r#"{"items": [{"id": 12, "name": "Tetris", "platform_slug": "gb",
+            "is_physical": false, "missing_from_fs": false, "files": [
+            {"id": 31, "file_name": "Tetris (World).gb", "file_size_bytes": 15,
+             "md5_hash": "d9bc4267452b61761144c7c847c9ab22", "category": null, "archive_members": null}
+        ]}, {"id": 50, "name": "Tetris DX", "platform_slug": "gb",
+            "is_physical": false, "missing_from_fs": true, "files": []}]}"#;
+        pocket_sync.respond("GET", GAMES, 200, games);
+        pocket_sync.respond("GET", CONFIG, 200, REGION_CONFIG);
+        let question = play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
+        assert_eq!(question, ui::menu(&english()));
+        let same_path = [("game", "Tetris"), ("first", "Tetris DX")];
+        assert_logged(
+            &pocket_sync.lines,
+            &english().fill(Key::SamePath, &same_path),
+        );
+        let kept = fs::read_to_string(root.path().join(TETRIS_PATH)).unwrap();
+        assert_eq!(kept, "Tetris DX");
+        assert!(pocket_sync.sent.iter().all(|sent| sent.url != TETRIS_FILE));
     }
 }
