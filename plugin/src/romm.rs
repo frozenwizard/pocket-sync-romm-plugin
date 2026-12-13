@@ -9,6 +9,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use url::Url;
 
+use crate::hash::Fingerprint;
 use crate::pocket_sync::{PocketSync, Request, Response};
 
 /// The URL RomM's paths join onto, made by `base_url`. It ends in `/`, so a server under a sub-path
@@ -265,6 +266,17 @@ pub struct Firmware {
     /// RomM's last scan couldn't find its file, so it can't be downloaded.
     #[serde(default)]
     pub missing_from_fs: bool,
+}
+
+impl Firmware {
+    /// Its size and MD5, when RomM has an MD5 for it.
+    pub fn fingerprint(&self) -> Option<Fingerprint> {
+        let md5 = self.md5_hash.clone()?;
+        Some(Fingerprint {
+            size: self.file_size_bytes,
+            md5,
+        })
+    }
 }
 
 /// One of RomM's systems: its ID, and its name in the plugin's table, such as `gba`.

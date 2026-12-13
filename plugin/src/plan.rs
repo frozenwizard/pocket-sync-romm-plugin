@@ -1,14 +1,15 @@
-//! What Sync now does with each chosen game, and with the games taken out of the collection,
-//! against the manifest and the card. See Architecture.md, section 9.3. What changed in RomM is
-//! told from what RomM says about each file against what the manifest recorded: the card's files
-//! are never read for it.
+//! What Sync now and Repair do with each chosen game, and with the games taken out of the
+//! collection, against the manifest and the card. See Architecture.md, section 9.3. What changed in
+//! RomM is told from what RomM says about each file against what the manifest recorded: Sync now
+//! never reads the card's files for it. Repair reads them back too, to adopt the files identical to
+//! RomM's and copy damaged ones again.
 
 use std::collections::BTreeSet;
 
-use crate::card::{self, AssetPath};
+use crate::card::{self, AssetPath, FileError};
 use crate::choose::{Choice, Unpack};
-use crate::hash::same_md5;
-use crate::manifest::{GameRecord, Manifest};
+use crate::hash::{Fingerprint, same_md5};
+use crate::manifest::{FileRecord, GameRecord, Manifest};
 
 /// The biggest file the plugin downloads, until downloads come in pieces: the biggest Game Boy
 /// Advance cartridge, 32 MiB.
@@ -44,6 +45,114 @@ pub enum Plan {
     /// Leave it: the manifest records it at this path, outside `Assets/`, which the plugin never
     /// changes (`card::in_assets`).
     NotInAssets(String),
+    /// Repair: record the file at this path as the game's, without copying it: it's identical to
+    /// the file RomM's would make, as one copied by a sync that was stopped before recording it.
+    Adopt(String),
+    /// Repair: record the file at the choice's path as the game's, without copying it, then delete
+    /// the managed file at this path, its old one, and move its saves: a `Replace` stopped after
+    /// copying the new file, before deleting the old one.
+    AdoptReplacing(AssetPath),
+    /// Repair: copy RomM's file over the managed file at this path, keeping its name: the file
+    /// isn't the one the plugin wrote, nor RomM's.
+    Damaged(AssetPath),
+    /// Repair: skip it, something the plugin didn't put there is at its path, and RomM has no hash
+    /// for the file it would put there, so the two can't be shown to be the same (Architecture
+    /// §19, question 7).
+    NoHash,
+    /// Repair: leave it as it is, the file at this path can't be read back to check it.
+    NotReadBack(String, FileError),
+}
+
+/// What planning learns about the card's files.
+pub trait OnCard {
+    /// Whether anything is at `path`, from the card's root.
+    fn has(&self, path: &str) -> bool;
+
+    /// Whether files are read back from the card to check them, as Repair does. Sync now never
+    /// reads them.
+    fn reads_back(&self) -> bool;
+
+    /// The MD5 of the file at `path`, read back from the card, when it's `size` bytes; `None` when
+    /// it's another size, which isn't read. Asked only when `reads_back`. The error says why it
+    /// can't be read.
+    fn md5(&self, path: &str, size: u64) -> Result<Option<String>, FileError>;
+
+    /// Whether the file at `path`, read back from the card, is the one `fingerprint` describes. It's
+    /// read only when its size matches. Asked only when `reads_back`. The error says why it can't
+    /// be read.
+    fn holds(&self, path: &str, fingerprint: &Fingerprint) -> Result<bool, FileError> {
+        let md5 = self.md5(path, fingerprint.size)?;
+        Ok(md5.is_some_and(|md5| same_md5(&md5, &fingerprint.md5)))
+    }
+}
+
+/// The card as Sync now sees it, from whether anything is at a path, which tests give as a closure:
+/// it never reads files back.
+#[cfg(test)]
+impl<F: Fn(&str) -> bool> OnCard for F {
+    fn has(&self, path: &str) -> bool {
+        self(path)
+    }
+
+    fn reads_back(&self) -> bool {
+        false
+    }
+
+    fn md5(&self, _: &str, _: u64) -> Result<Option<String>, FileError> {
+        Ok(None)
+    }
+}
+
+/// A card for tests, read back as Repair reads it: it holds `files`, each a path and what's in it.
+/// Reading any of them back fails with `FakeCard::error` when it's `unreadable`.
+#[cfg(test)]
+pub struct FakeCard<'a> {
+    files: &'a [(&'a str, &'a [u8])],
+    unreadable: bool,
+}
+
+#[cfg(test)]
+impl<'a> FakeCard<'a> {
+    /// A card holding `files`.
+    pub fn with(files: &'a [(&'a str, &'a [u8])]) -> Self {
+        FakeCard {
+            files,
+            unreadable: false,
+        }
+    }
+
+    /// A card holding `files`, none of which can be read back.
+    pub fn unreadable(files: &'a [(&'a str, &'a [u8])]) -> Self {
+        FakeCard {
+            files,
+            unreadable: true,
+        }
+    }
+
+    /// Why an unreadable card's files can't be read back.
+    pub fn error() -> FileError {
+        FileError::Io(card::IoProblem::Other(Some(29)))
+    }
+}
+
+#[cfg(test)]
+impl OnCard for FakeCard<'_> {
+    fn has(&self, path: &str) -> bool {
+        self.files.iter().any(|(there, _)| *there == path)
+    }
+
+    fn reads_back(&self) -> bool {
+        true
+    }
+
+    fn md5(&self, path: &str, size: u64) -> Result<Option<String>, FileError> {
+        if self.unreadable {
+            return Err(FakeCard::error());
+        }
+        let file = self.files.iter().find(|(there, _)| *there == path);
+        let file = file.filter(|(_, bytes)| bytes.len() as u64 == size);
+        Ok(file.map(|(_, bytes)| crate::hash::md5(bytes)))
+    }
 }
 
 /// The games `manifest` records that aren't among `in_collection`, the IDs of the collection's
@@ -59,30 +168,81 @@ pub fn removals(manifest: &Manifest, in_collection: &BTreeSet<u64>) -> BTreeSet<
 
 /// What to do with game `game_id`, chosen as `choice`. A game already on the Pocket stays in its
 /// folder, so its choice is in that folder (`Choice::in_folder`). `removing` are the games this
-/// sync removes, which it does before copying or renaming any, so their paths are free. `on_card`
-/// says whether anything is at a path on the card.
+/// sync removes, which it does before copying or renaming any, so their paths are free. `card`
+/// says what's on the card, and for Repair, reads files back from it.
 pub fn plan(
     game_id: u64,
     choice: &Choice,
     manifest: &Manifest,
     removing: &BTreeSet<u64>,
-    on_card: impl Fn(&str) -> bool,
+    card: &impl OnCard,
 ) -> Plan {
     let recorded = manifest.game(game_id);
     if let Some(record) = recorded
-        && record.is_on_card(&on_card)
+        && record.is_on_card(|path| card.has(path))
     {
-        return changes(game_id, record, choice, manifest, removing, &on_card);
+        if card.reads_back()
+            && let Some(file) = record.file()
+            && let Some(repair) = read_back(file, choice, card)
+        {
+            return repair;
+        }
+        return changes(game_id, record, choice, manifest, removing, card);
+    }
+    let taken = taken(game_id, &choice.path, manifest, removing, card);
+    // Adopting copies nothing, so a file too big to download can still be adopted.
+    if taken == Some(Plan::InTheWay) && card.reads_back() {
+        return adopt(choice, card);
     }
     if choice.file.size > MAX_DOWNLOAD {
         return Plan::TooBig;
     }
-    if let Some(skip) = taken(game_id, &choice.path, manifest, removing, &on_card) {
+    if let Some(skip) = taken {
         return skip;
     }
     match recorded {
         Some(_) => Plan::ReAdd,
         None => Plan::Add,
+    }
+}
+
+/// Repair, reading back `file`, a game's managed file, chosen now as `choice`: `None` when it's the
+/// file the plugin wrote, to plan as Sync now does. When it's not, but it's identical to the file
+/// RomM's would make, as an update stopped before recording it leaves it, it's adopted; otherwise
+/// it's damaged, and RomM's is copied over it.
+fn read_back(file: &FileRecord, choice: &Choice, card: &impl OnCard) -> Option<Plan> {
+    let not_read_back = |error| Some(Plan::NotReadBack(file.path.clone(), error));
+    match card.holds(&file.path, &file.fingerprint()) {
+        Ok(true) => return None,
+        Ok(false) => {}
+        Err(error) => return not_read_back(error),
+    }
+    if let Some(romms) = choice.fingerprint() {
+        match card.holds(&file.path, &romms) {
+            Ok(true) => return Some(Plan::Adopt(file.path.clone())),
+            Ok(false) => {}
+            Err(error) => return not_read_back(error),
+        }
+    }
+    let Some(at) = AssetPath::new(&file.path) else {
+        return Some(Plan::NotInAssets(file.path.clone()));
+    };
+    match choice.file.size > MAX_DOWNLOAD {
+        true => Some(Plan::TooBig),
+        false => Some(Plan::Damaged(at)),
+    }
+}
+
+/// Repair, finding something the manifest doesn't record at `choice`'s path: whether it's the file
+/// RomM's would make, to adopt. One RomM has no hash for is never adopted.
+fn adopt(choice: &Choice, card: &impl OnCard) -> Plan {
+    let Some(romms) = choice.fingerprint() else {
+        return Plan::NoHash;
+    };
+    match card.holds(&choice.path, &romms) {
+        Ok(true) => Plan::Adopt(choice.path.clone()),
+        Ok(false) => Plan::InTheWay,
+        Err(error) => Plan::NotReadBack(choice.path.clone(), error),
     }
 }
 
@@ -94,7 +254,7 @@ fn changes(
     choice: &Choice,
     manifest: &Manifest,
     removing: &BTreeSet<u64>,
-    on_card: &impl Fn(&str) -> bool,
+    card: &impl OnCard,
 ) -> Plan {
     let Some(file) = record.file() else {
         return Plan::OnPocket;
@@ -132,17 +292,24 @@ fn changes(
         return Plan::NotInAssets(file.path.clone());
     };
     match change {
-        Change::Update | Change::Replace if romm.size > MAX_DOWNLOAD => Plan::TooBig,
+        Change::Update if romm.size > MAX_DOWNLOAD => Plan::TooBig,
         Change::Update => Plan::Update(at),
-        Change::Replace => match taken(game_id, &choice.path, manifest, removing, on_card) {
+        Change::Replace => match taken(game_id, &choice.path, manifest, removing, card) {
+            // A replace stopped after copying the new file, before deleting the old one, leaves
+            // RomM's file at the new path.
+            Some(Plan::InTheWay) if card.reads_back() => match adopt(choice, card) {
+                Plan::Adopt(_) => Plan::AdoptReplacing(at),
+                not_adopted => not_adopted,
+            },
             Some(skip) => skip,
+            None if romm.size > MAX_DOWNLOAD => Plan::TooBig,
             None => Plan::Replace(at),
         },
         Change::Rename => {
             let to = renamed_to(choice, &file.path);
             match (
                 AssetPath::new(&to),
-                taken(game_id, &to, manifest, removing, on_card),
+                taken(game_id, &to, manifest, removing, card),
             ) {
                 (Some(to), None) => Plan::Rename { from: at, to },
                 _ => Plan::RenameBlocked(to),
@@ -195,7 +362,7 @@ fn taken(
     path: &str,
     manifest: &Manifest,
     removing: &BTreeSet<u64>,
-    on_card: &impl Fn(&str) -> bool,
+    card: &impl OnCard,
 ) -> Option<Plan> {
     let mut others = manifest
         .games_at(path)
@@ -206,14 +373,16 @@ fn taken(
     if let Some(staying) = others.find(|id| !removing.contains(id)) {
         return Some(Plan::SamePath(staying));
     }
-    (!held && on_card(path)).then_some(Plan::InTheWay)
+    (!held && card.has(path)).then_some(Plan::InTheWay)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::choose::test_choice;
+    use crate::hash::md5;
     use crate::manifest::{FileRecord, GameRecord, Source};
+    use crate::romm::ArchiveMember;
 
     const PATH: &str = "Assets/gb/common/Tetris (World).gb";
 
@@ -251,7 +420,7 @@ mod tests {
 
     /// What to do with Tetris, game 12, when this sync removes nothing.
     fn plan_tetris(choice: &Choice, manifest: &Manifest, on_card: impl Fn(&str) -> bool) -> Plan {
-        plan(12, choice, manifest, &BTreeSet::new(), on_card)
+        plan(12, choice, manifest, &BTreeSet::new(), &on_card)
     }
 
     #[test]
@@ -312,7 +481,7 @@ mod tests {
         record_at(&mut manifest, 40, "Assets/gb/common/TETRIS (World).gb");
         let on_card = |path: &str| path.eq_ignore_ascii_case(PATH);
         let removing = BTreeSet::new();
-        let plan_for = |removing| plan(12, &choice(32768), &manifest, removing, on_card);
+        let plan_for = |removing| plan(12, &choice(32768), &manifest, removing, &on_card);
         assert_eq!(plan_for(&removing), Plan::SamePath(40));
         // Unless this sync removes that game first.
         assert_eq!(plan_for(&BTreeSet::from([40])), Plan::Add);
@@ -324,8 +493,9 @@ mod tests {
         let mut manifest = Manifest::new("c1a2");
         record_at(&mut manifest, 40, PATH);
         record_at(&mut manifest, 41, PATH);
-        let plan_for =
-            |removing: &BTreeSet<u64>| plan(12, &choice(32768), &manifest, removing, |_| true);
+        let plan_for = |removing: &BTreeSet<u64>| {
+            plan(12, &choice(32768), &manifest, removing, &|_: &str| true)
+        };
         assert_eq!(plan_for(&BTreeSet::from([40])), Plan::SamePath(41));
         assert_eq!(plan_for(&BTreeSet::from([41])), Plan::SamePath(40));
         assert_eq!(plan_for(&BTreeSet::from([40, 41])), Plan::Add);
@@ -448,6 +618,138 @@ mod tests {
         let on_card = |_: &str| true;
         let climbing = Plan::NotInAssets("Assets/../romm-sync/device.json".into());
         assert_eq!(plan_tetris(&changed, &manifest, on_card), climbing);
+    }
+
+    const GAME: &[u8] = b"a Game Boy game";
+
+    /// Tetris chosen as RomM's file holding `bytes`, with RomM's hash for it.
+    fn romms(bytes: &[u8]) -> Choice {
+        test_choice("Tetris (World).gb", bytes.len() as u64, Some(md5(bytes)))
+    }
+
+    /// The manifest recording Tetris at `path` as the file holding `bytes`, copied from RomM's.
+    fn recording(path: &str, bytes: &[u8]) -> Manifest {
+        let mut manifest = manifest_with_tetris_at(path);
+        let file = &mut manifest.game_mut(12).unwrap().files[0];
+        (file.size, file.md5) = (bytes.len() as u64, md5(bytes));
+        (file.romm_file_size, file.romm_file_md5) = (bytes.len() as u64, Some(md5(bytes)));
+        manifest
+    }
+
+    #[test]
+    fn repair_adopts_a_file_identical_to_romms_at_a_games_path() {
+        let manifest = Manifest::new("c1a2");
+        let plan_with =
+            |choice: &Choice, card: &FakeCard| plan(12, choice, &manifest, &BTreeSet::new(), card);
+        let identical = FakeCard::with(&[(PATH, GAME)]);
+        assert_eq!(
+            plan_with(&romms(GAME), &identical),
+            Plan::Adopt(PATH.into())
+        );
+        let different = FakeCard::with(&[(PATH, b"another Game Boy")]);
+        assert_eq!(
+            plan_with(&romms(b"another Game Boy"), &identical),
+            Plan::InTheWay
+        );
+        assert_eq!(plan_with(&romms(GAME), &different), Plan::InTheWay);
+        // Without RomM's hash there's nothing to show it's the same file.
+        let unhashed = test_choice("Tetris (World).gb", GAME.len() as u64, None);
+        assert_eq!(plan_with(&unhashed, &identical), Plan::NoHash);
+        // A zip's hash in RomM is over the files inside, so a zip copied as it is has none.
+        let mut zip = test_choice("Tetris (World).zip", GAME.len() as u64, Some(md5(GAME)));
+        zip.path = PATH.into();
+        assert_eq!(plan_with(&zip, &identical), Plan::NoHash);
+        let unread = plan(
+            12,
+            &romms(GAME),
+            &manifest,
+            &BTreeSet::new(),
+            &FakeCard::unreadable(&[(PATH, GAME)]),
+        );
+        assert_eq!(unread, Plan::NotReadBack(PATH.into(), FakeCard::error()));
+    }
+
+    #[test]
+    fn repair_adopts_a_file_from_a_zip_by_what_romm_listed_in_it_however_big_the_zip() {
+        let manifest = Manifest::new("c1a2");
+        let mut zipped = test_choice("Tetris (World).zip", MAX_DOWNLOAD + 1, None);
+        zipped.path = PATH.into();
+        zipped.unpack = Unpack::Listed(ArchiveMember {
+            name: "Tetris (World).gb".into(),
+            size: GAME.len() as u64,
+            md5_hash: Some(md5(GAME)),
+        });
+        let card = FakeCard::with(&[(PATH, GAME)]);
+        let plan_with = |card: &FakeCard| plan(12, &zipped, &manifest, &BTreeSet::new(), card);
+        assert_eq!(plan_with(&card), Plan::Adopt(PATH.into()));
+        // Nothing to adopt, and too big to copy.
+        assert_eq!(plan_with(&FakeCard::with(&[])), Plan::TooBig);
+    }
+
+    #[test]
+    fn repair_plans_the_plugins_own_file_as_sync_now_does_when_its_the_one_it_wrote() {
+        let manifest = recording(PATH, GAME);
+        let card = FakeCard::with(&[(PATH, GAME)]);
+        let plan_with = |choice: &Choice| plan(12, choice, &manifest, &BTreeSet::new(), &card);
+        assert_eq!(plan_with(&romms(GAME)), Plan::OnPocket);
+        assert_eq!(plan_with(&romms(b"Tetris, fixed")), Plan::Update(at(PATH)));
+    }
+
+    #[test]
+    fn repair_copies_the_plugins_own_file_again_when_its_damaged() {
+        let manifest = recording(PATH, GAME);
+        let plan_with = |card: &FakeCard| plan(12, &romms(GAME), &manifest, &BTreeSet::new(), card);
+        assert_eq!(
+            plan_with(&FakeCard::with(&[(PATH, b"a Game Boy gamf")])),
+            Plan::Damaged(at(PATH))
+        );
+        assert_eq!(
+            plan_with(&FakeCard::with(&[(PATH, b"cut off")])),
+            Plan::Damaged(at(PATH))
+        );
+        let unread = plan(
+            12,
+            &romms(GAME),
+            &manifest,
+            &BTreeSet::new(),
+            &FakeCard::unreadable(&[(PATH, GAME)]),
+        );
+        assert_eq!(unread, Plan::NotReadBack(PATH.into(), FakeCard::error()));
+    }
+
+    #[test]
+    fn repair_records_the_plugins_own_file_when_its_romms_new_one_already() {
+        // An update stopped after writing the file and before recording it.
+        let manifest = recording(PATH, GAME);
+        let card = FakeCard::with(&[(PATH, b"Tetris, fixed")]);
+        let fixed = romms(b"Tetris, fixed");
+        let plan = plan(12, &fixed, &manifest, &BTreeSet::new(), &card);
+        assert_eq!(plan, Plan::Adopt(PATH.into()));
+    }
+
+    #[test]
+    fn repair_records_a_game_under_its_new_name_after_a_stopped_rename() {
+        let manifest = recording(PATH, GAME);
+        let card = FakeCard::with(&[(RENAMED, GAME)]);
+        let renamed = test_choice("Tetris (World) (Rev 1).gb", 15, Some(md5(GAME)));
+        let plan = plan(12, &renamed, &manifest, &BTreeSet::new(), &card);
+        assert_eq!(plan, Plan::Adopt(RENAMED.into()));
+    }
+
+    #[test]
+    fn repair_finishes_replacing_a_games_old_file_when_romms_new_one_is_there_already() {
+        let manifest = recording(PATH, GAME);
+        let mut other = test_choice("Tetris (World) (Rev 1).gb", 10, Some(md5(b"Revision 1")));
+        other.file.id = 32;
+        let plan_with = |card: &FakeCard| plan(12, &other, &manifest, &BTreeSet::new(), card);
+        let both = FakeCard::with(&[(PATH, GAME), (RENAMED, b"Revision 1")]);
+        assert_eq!(plan_with(&both), Plan::AdoptReplacing(at(PATH)));
+        let theirs = FakeCard::with(&[(PATH, GAME), (RENAMED, b"Revision X")]);
+        assert_eq!(plan_with(&theirs), Plan::InTheWay);
+        assert_eq!(
+            plan_with(&FakeCard::with(&[(PATH, GAME)])),
+            Plan::Replace(at(PATH))
+        );
     }
 
     #[test]

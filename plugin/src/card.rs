@@ -12,6 +12,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::hash;
 use crate::romm::SignIn;
 
 mod cores;
@@ -638,6 +639,19 @@ impl Card {
         is_there(&self.root.join(path))
     }
 
+    /// The MD5 of the game or BIOS file at `path`, from the card's root, read back from the card,
+    /// when it's a file of `size` bytes: Repair checks the card's files (Architecture §9.3). `None`
+    /// when it's another size or isn't a file, which isn't read, so a file that can't be the one
+    /// wanted costs nothing to check. The error says why it can't be read.
+    pub fn md5_if_size(&self, path: &str, size: u64) -> Result<Option<String>, FileError> {
+        let path = self.root.join(path);
+        let metadata = path.symlink_metadata()?;
+        if !metadata.is_file() || metadata.len() != size {
+            return Ok(None);
+        }
+        Ok(Some(hash::md5_of(fs::File::open(path)?)?))
+    }
+
     /// Deletes the `.part` files a cut-off write left in the plugin's folder (Architecture §13,
     /// rule 2). Best effort: one that can't be deleted stays, and the next write of its file
     /// replaces it anyway.
@@ -658,11 +672,12 @@ impl Card {
     }
 
     /// Deletes the `<name>.romm-sync.part` files cut-off game and BIOS file copies left anywhere in
-    /// `Assets/`: Unpair, which removes everything the plugin put on the Pocket. Best effort: one
-    /// that can't be deleted, or a folder that can't be read, is left. Links aren't followed, so
-    /// nothing outside `Assets/` is touched.
-    pub fn remove_leftover_game_parts(&self) {
-        remove_parts_in(&self.root.join(ASSETS));
+    /// `Assets/`: Unpair, which removes everything the plugin put on the Pocket, and Repair, which
+    /// cleans up after stopped syncs. Returns how many were deleted. Best effort: one that can't be
+    /// deleted, or a folder that can't be read, is left. Links aren't followed, so nothing outside
+    /// `Assets/` is touched.
+    pub fn remove_leftover_game_parts(&self) -> usize {
+        remove_parts_in(&self.root.join(ASSETS))
     }
 
     /// The path of `name` in the plugin's folder.
@@ -753,22 +768,28 @@ fn to_json(file: &impl Serialize) -> Vec<u8> {
 }
 
 /// Deletes every `<name>.romm-sync.part` file in `folder` and the folders inside it, without
-/// following links. Best effort, as `Card::remove_leftover_game_parts` says.
-fn remove_parts_in(folder: &Path) {
+/// following links, and returns how many were deleted. Best effort, as
+/// `Card::remove_leftover_game_parts` says.
+fn remove_parts_in(folder: &Path) -> usize {
     let Ok(entries) = fs::read_dir(folder) else {
-        return;
+        return 0;
     };
+    let mut deleted = 0;
     for entry in entries.flatten() {
         let Ok(kind) = entry.file_type() else {
             continue;
         };
         let path = entry.path();
         if kind.is_dir() {
-            remove_parts_in(&path);
-        } else if kind.is_file() && entry.file_name().to_string_lossy().ends_with(GAME_PART) {
-            let _ = fs::remove_file(path);
+            deleted += remove_parts_in(&path);
+        } else if kind.is_file()
+            && entry.file_name().to_string_lossy().ends_with(GAME_PART)
+            && fs::remove_file(path).is_ok()
+        {
+            deleted += 1;
         }
     }
+    deleted
 }
 
 /// Deletes the file at `path`. A missing one counts as deleted.
@@ -1410,9 +1431,22 @@ mod tests {
         for file in parts.iter().chain(&kept) {
             test_json::write_text(file, "x");
         }
-        card.remove_leftover_game_parts();
+        assert_eq!(card.remove_leftover_game_parts(), 2);
         assert!(parts.iter().all(|part| !part.exists()));
         assert!(kept.iter().all(|file| file.is_file()));
+    }
+
+    #[test]
+    fn a_file_is_read_back_for_its_md5_only_when_its_size_matches() {
+        let root = test_card();
+        let card = Card::new(root.path());
+        card.write_game(TETRIS, b"the game").unwrap();
+        let md5 = card.md5_if_size(TETRIS, 8).unwrap();
+        assert_eq!(md5, Some(hash::md5(b"the game")));
+        assert_eq!(card.md5_if_size(TETRIS, 9), Ok(None));
+        assert_eq!(card.md5_if_size("Assets/gb/common", 8), Ok(None));
+        let missing = card.md5_if_size("Assets/gb/common/Pong.gb", 8);
+        assert_eq!(missing, Err(FileError::Io(IoProblem::NotFound)));
     }
 
     #[cfg(unix)]

@@ -77,8 +77,12 @@ A file on the Pocket that the manifest records, at the path it records, in `Asse
 _Avoid_: owned file, synced file
 
 **Adopt**:
-To record a file already on the Pocket, identical to RomM's copy, as a managed file without copying it again.
+To record a file already on the Pocket, identical to RomM's copy, as a managed file without copying it again. Only Repair adopts.
 _Avoid_: take over, import
+
+**Repair**:
+Sync now with checking turned on, from Settings: it reads each game and BIOS file back from the Pocket, copies damaged ones again, adopts files identical to RomM's, and cleans up after syncs that were stopped partway.
+_Avoid_: fix, verify, rescan, check (on its own)
 
 ### Saves
 

@@ -9,6 +9,7 @@ mod plan;
 mod platforms;
 mod pocket_sync;
 mod removal;
+mod repair;
 mod romm;
 mod transfer;
 mod ui;
