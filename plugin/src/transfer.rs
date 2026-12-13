@@ -1,19 +1,46 @@
-//! Copying a chosen game or a BIOS file onto the Pocket: download, check, unzip, write to the card,
-//! and the record for the manifest. See Architecture.md, sections 9.4 and 9.5. Until downloads
-//! come in pieces, a file is held and checked in memory, then written to the card in one go.
+//! Copying a chosen game or a BIOS file onto the Pocket: download it in pieces into `host/tmp/`,
+//! check it, unzip it there, copy it to the card, and make the record for the manifest. See
+//! Architecture.md, sections 9.4 and 9.5. A file is never held in memory whole, only a piece of its
+//! download at a time, so a file of any size can be copied.
 
-use std::io::{Cursor, Read};
+use std::fs::File;
+use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Write};
+use std::path::Path;
+use std::time::Duration;
 
 use zip::ZipArchive;
 use zip::result::ZipError;
 
 use crate::card::{AssetPath, BiosFile, Card, FileError, IoProblem};
 use crate::choose::{self, Choice, Unpack};
-use crate::hash::{md5, same_md5};
+use crate::hash::{Fingerprint, Fingerprinter, same_md5};
 use crate::manifest::{BiosRecord, FileRecord, GameRecord, Source};
-use crate::plan::MAX_DOWNLOAD;
 use crate::pocket_sync::PocketSync;
-use crate::romm::{self, ArchiveMember, BaseUrl, Firmware, Game, ListError, RequestError, SignIn};
+use crate::romm::{
+    self, ArchiveMember, BaseUrl, Download, Firmware, Game, ListError, Piece, RequestError, SignIn,
+};
+use crate::staging::{Staged, Staging};
+
+/// How much of a file is downloaded at a time, give or take the byte `download_in_pieces` adds to
+/// the last piece: under the 50 MB Extism allows a response (Architecture §3.2), and as big as the
+/// biggest Game Boy Advance cartridge, so most games come in one piece.
+pub const PIECE: u64 = 32 * 1024 * 1024;
+
+/// How many times a piece is asked for before its file fails, when RomM answers with a problem that
+/// may pass.
+const TRIES: u32 = 3;
+
+/// How long to wait before asking for a piece again.
+const RETRY_AFTER: Duration = Duration::from_secs(2);
+
+/// How much is unzipped at a time.
+const UNZIP_SIZE: usize = 1024 * 1024;
+
+/// The name of a file's download in its folder in `host/tmp/`.
+const DOWNLOADED: &str = "download";
+
+/// The name of the file unzipped from a download, beside it.
+const UNZIPPED: &str = "unzipped";
 
 /// Why a game or BIOS file wasn't copied.
 #[derive(Debug, PartialEq)]
@@ -31,6 +58,8 @@ pub enum Stop {
     Refused(ListError),
     /// The card is full, read-only or not RomM Sync's to write.
     Card(FileError),
+    /// A download can't be kept in `host/tmp/` on the computer, as when its disk is full.
+    Staging(IoProblem),
 }
 
 /// Why one game wasn't copied. A BIOS file fails only as a download, or when it can't be written.
@@ -40,7 +69,8 @@ pub enum GameError {
     Download(RequestError),
     /// RomM no longer has the file, as when it changed after the game list was read.
     FileGone,
-    /// The download's size isn't the size RomM gave for the file.
+    /// The download's size isn't the size RomM gave for the file. A download longer than that is
+    /// stopped at the end of the piece that makes it too long.
     WrongSize { expected: u64, got: u64 },
     /// The download's MD5 isn't RomM's.
     WrongHash,
@@ -55,8 +85,6 @@ pub enum GameError {
     /// Its zip, which RomM didn't list, holds several files that could be the game, and RomM's
     /// region order doesn't pick one. Holds their names.
     SeveralInZip(Vec<String>),
-    /// The file to take from its zip is this big, over 32 MiB.
-    TooBigInZip(u64),
     /// Something is already at this path, where it would go: a file of the user's, or of another
     /// game, as when the file from its unlisted zip has another extension than the plan thought.
     /// It's never replaced (Architecture §13, rule 1).
@@ -69,6 +97,17 @@ impl From<GameError> for CopyError {
     fn from(error: GameError) -> Self {
         CopyError::Game(error)
     }
+}
+
+/// What games and BIOS files are copied with: RomM, `host/tmp/` and the card.
+pub struct Copier<'a> {
+    pub base: &'a BaseUrl,
+    pub sign_in: &'a SignIn,
+    pub staging: &'a Staging,
+    pub card: &'a Card,
+    /// The log line saying `done` bytes of a file of `size` bytes are downloaded, logged after each
+    /// piece of a file bigger than one piece.
+    pub progress: &'a dyn Fn(u64, u64) -> String,
 }
 
 /// Where `copy_game` puts a game's copy, and what it records it as.
@@ -84,53 +123,55 @@ pub struct Destination<'a> {
 }
 
 /// Copies `game`, chosen as `choice`, onto the Pocket as `destination` says, and returns its record
-/// for the manifest. Nothing is written to the card until the file is checked.
+/// for the manifest. It's downloaded, checked and unzipped in `host/tmp/<game ID>/`, which is
+/// deleted once it's copied or fails. Nothing is written to the card until the file is checked.
 pub fn copy_game(
     pocket_sync: &mut impl PocketSync,
-    base: &BaseUrl,
-    sign_in: &SignIn,
-    card: &Card,
+    copier: &Copier,
     game: &Game,
     choice: &Choice,
     destination: &Destination,
 ) -> Result<GameRecord, CopyError> {
     let file = &choice.file;
-    let download = romm::download_file(pocket_sync, base, sign_in, game.id, file.id, &file.name);
+    let staged = stage(copier, &game.id.to_string())?;
+    let download = romm::game_file(copier.base, copier.sign_in, game.id, file.id, &file.name);
+    let downloaded = staged.path(DOWNLOADED);
     // RomM's hash for a zip is over the files inside it, so a zip is checked by size only.
     let expected_md5 = file.md5.as_deref().filter(|_| !file.is_zip());
-    let downloaded = check_download(download, file.size, expected_md5)?;
-    let (bytes, source, path) = match &choice.unpack {
-        Unpack::No => (downloaded, Source::File, choice.path.clone()),
+    let checked = download_checked(
+        pocket_sync,
+        copier,
+        &download,
+        file.size,
+        expected_md5,
+        &downloaded,
+    )?;
+    let (from, checked, source, path) = match &choice.unpack {
+        Unpack::No => (downloaded, checked, Source::File, choice.path.clone()),
         Unpack::Listed(member) => {
-            let bytes = unzip(&downloaded, member)?;
-            (bytes, Source::ZipMember, choice.path.clone())
+            let unzipped = staged.path(UNZIPPED);
+            let checked = unzip(&downloaded, member, &unzipped)?;
+            (unzipped, checked, Source::ZipMember, choice.path.clone())
         }
         Unpack::Unlisted {
             extensions,
             stem,
             region_order,
         } => {
-            let (extension, bytes) = unzip_unlisted(&downloaded, extensions, region_order)?;
+            let unzipped = staged.path(UNZIPPED);
+            let (extension, checked) =
+                unzip_unlisted(&downloaded, extensions, region_order, &unzipped)?;
             // The plan checked the path only with the platform's first extension. Writing never
             // replaces what's at the one it holds.
-            (bytes, Source::ZipMember, format!("{stem}.{extension}"))
+            let path = format!("{stem}.{extension}");
+            (unzipped, checked, Source::ZipMember, path)
         }
     };
-    let path = match destination.over {
-        Some(over) => {
-            card.update_managed(over, &bytes)
-                .map_err(|error| not_written(error, over.as_str()))?;
-            over.as_str().to_string()
-        }
-        None => {
-            write(card, &path, &bytes)?;
-            path
-        }
-    };
+    let path = place(copier.card, &from, checked.size, destination.over, &path)?;
     let record = FileRecord {
         path,
-        size: bytes.len() as u64,
-        md5: md5(&bytes),
+        size: checked.size,
+        md5: checked.md5,
         romm_file_id: file.id,
         romm_file_name: file.name.clone(),
         romm_file_size: file.size,
@@ -147,29 +188,30 @@ pub fn copy_game(
 
 /// Copies BIOS file `bios`, which is RomM's firmware file `firmware`, onto the Pocket as it is, and
 /// returns its record for the manifest. It's written where nothing is, or over the plugin's own
-/// damaged copy at `over`: Repair. Nothing is written to the card until the file is checked against
-/// RomM's size and MD5.
+/// damaged copy at `over`: Repair. It's downloaded in `host/tmp/bios-<firmware ID>/`, as a game is,
+/// and nothing is written to the card until it's checked against RomM's size and MD5.
 pub fn copy_bios_file(
     pocket_sync: &mut impl PocketSync,
-    base: &BaseUrl,
-    sign_in: &SignIn,
-    card: &Card,
+    copier: &Copier,
     bios: &BiosFile,
     firmware: &Firmware,
     over: Option<&AssetPath>,
 ) -> Result<BiosRecord, CopyError> {
-    let download = romm::download_firmware(pocket_sync, base, sign_in, firmware);
-    let expected_md5 = firmware.md5_hash.as_deref();
-    let downloaded = check_download(download, firmware.file_size_bytes, expected_md5)?;
-    match over {
-        Some(over) => card
-            .update_managed(over, &downloaded)
-            .map_err(|error| not_written(error, over.as_str()))?,
-        None => write(card, &bios.path, &downloaded)?,
-    }
+    let staged = stage(copier, &format!("bios-{}", firmware.id))?;
+    let download = romm::firmware_file(copier.base, copier.sign_in, firmware);
+    let downloaded = staged.path(DOWNLOADED);
+    let checked = download_checked(
+        pocket_sync,
+        copier,
+        &download,
+        firmware.file_size_bytes,
+        firmware.md5_hash.as_deref(),
+        &downloaded,
+    )?;
+    place(copier.card, &downloaded, checked.size, over, &bios.path)?;
     Ok(BiosRecord {
-        size: downloaded.len() as u64,
-        md5: md5(&downloaded),
+        size: checked.size,
+        md5: checked.md5,
         romm_firmware_id: firmware.id,
         romm_file_name: firmware.file_name.clone(),
         romm_file_md5: firmware.md5_hash.clone(),
@@ -222,40 +264,143 @@ pub fn adopted_bios_file(firmware: &Firmware) -> Option<BiosRecord> {
     })
 }
 
-/// The file `download` got from RomM, once it's checked against the `size` RomM gave for it, and
-/// against `expected_md5` when there's one to check. The error says why it can't be used, and stops
-/// copying when RomM refused the sign-in.
-fn check_download(
-    download: Result<Option<Vec<u8>>, ListError>,
+/// A new folder in `host/tmp/` named `name`, for one file's download. Copying stops when it can't
+/// be made: no other file's could be either.
+fn stage(copier: &Copier, name: &str) -> Result<Staged, CopyError> {
+    copier.staging.folder(name).map_err(not_staged)
+}
+
+/// Copying stops because of `error`, keeping a download in `host/tmp/`.
+fn not_staged(error: io::Error) -> CopyError {
+    CopyError::Stop(Stop::Staging(error.into()))
+}
+
+/// Downloads `download`, RomM's file of `size` bytes, to `to`, and checks it against `size`, and
+/// against `expected_md5` when there's one to check. Returns its fingerprint. The error says why
+/// it can't be used.
+fn download_checked(
+    pocket_sync: &mut impl PocketSync,
+    copier: &Copier,
+    download: &Download,
     size: u64,
     expected_md5: Option<&str>,
-) -> Result<Vec<u8>, CopyError> {
-    let downloaded = match download {
-        Ok(Some(downloaded)) => downloaded,
-        Ok(None) => return Err(GameError::FileGone.into()),
-        Err(ListError::Request(error)) => return Err(GameError::Download(error).into()),
-        Err(refused) => return Err(CopyError::Stop(Stop::Refused(refused))),
-    };
-    let got = downloaded.len() as u64;
-    if got != size {
+    to: &Path,
+) -> Result<Fingerprint, CopyError> {
+    let downloaded = download_in_pieces(pocket_sync, copier, download, size, to, PIECE)?;
+    if downloaded.size != size {
+        let got = downloaded.size;
         return Err(GameError::WrongSize {
             expected: size,
             got,
         }
         .into());
     }
-    if expected_md5.is_some_and(|expected| !same_md5(&md5(&downloaded), expected)) {
+    if expected_md5.is_some_and(|expected| !same_md5(&downloaded.md5, expected)) {
         return Err(GameError::WrongHash.into());
     }
     Ok(downloaded)
 }
 
-/// Writes `bytes` as the game or BIOS file at `path` on the card, which never replaces anything
-/// already there. A full, read-only or forbidden card stops copying; any other problem may be this
-/// file's alone.
-fn write(card: &Card, path: &str, bytes: &[u8]) -> Result<(), CopyError> {
-    card.write_game(path, bytes)
-        .map_err(|error| not_written(error, path))
+/// Downloads `download`, RomM's file of `size` bytes, to `to`, `piece_size` bytes at a time,
+/// appending each piece, and returns the fingerprint of what it got. Each piece of a file bigger
+/// than one piece logs how much is downloaded. Response headers, which would give the file's size,
+/// don't reach the plugin, so the last piece asks for one byte more than RomM's size leaves: the
+/// file ends where a piece comes back shorter than asked for, or RomM says nothing is left (`416`),
+/// and a file longer than RomM says shows up without asking again. Downloading stops once there's
+/// more than `size`.
+fn download_in_pieces(
+    pocket_sync: &mut impl PocketSync,
+    copier: &Copier,
+    download: &Download,
+    size: u64,
+    to: &Path,
+    piece_size: u64,
+) -> Result<Fingerprint, CopyError> {
+    let mut file = File::create(to).map_err(not_staged)?;
+    let mut downloaded = Fingerprinter::default();
+    loop {
+        let start = downloaded.size();
+        let left = size.saturating_sub(start);
+        let length = match left <= piece_size {
+            true => left + 1,
+            false => piece_size,
+        };
+        let (bytes, last) = match download_piece_retrying(pocket_sync, download, start, length)? {
+            Piece::Part(bytes) => {
+                let last = (bytes.len() as u64) < length;
+                (bytes, last)
+            }
+            // A server that doesn't serve pieces sends the whole file to the first request.
+            Piece::Whole(bytes) if start == 0 => (bytes, true),
+            Piece::Whole(_) => {
+                return Err(GameError::Download(RequestError::Unexpected(200)).into());
+            }
+            Piece::PastEnd => break,
+            Piece::Gone => return Err(GameError::FileGone.into()),
+        };
+        file.write_all(&bytes).map_err(not_staged)?;
+        downloaded.add(&bytes);
+        if size > piece_size {
+            pocket_sync.log(&(copier.progress)(downloaded.size(), size));
+        }
+        if last || downloaded.size() > size {
+            break;
+        }
+    }
+    Ok(downloaded.finish())
+}
+
+/// RomM's `length` bytes of `download`'s file from byte `start`, as `romm::download_piece` gets
+/// them, but asked for again when RomM answers with a problem that may pass, `TRIES` times in all.
+/// A rejected sign-in stops copying.
+fn download_piece_retrying(
+    pocket_sync: &mut impl PocketSync,
+    download: &Download,
+    start: u64,
+    length: u64,
+) -> Result<Piece, CopyError> {
+    let mut tries = 1;
+    loop {
+        match romm::download_piece(pocket_sync, download, start, length) {
+            Ok(piece) => return Ok(piece),
+            Err(ListError::Request(error)) if tries < TRIES && may_pass(&error) => {
+                tries += 1;
+                pocket_sync.wait(RETRY_AFTER);
+            }
+            Err(ListError::Request(error)) => return Err(GameError::Download(error).into()),
+            Err(refused) => return Err(CopyError::Stop(Stop::Refused(refused))),
+        }
+    }
+}
+
+/// Whether `error` may not happen when the same request is sent again: a problem of the server's
+/// own (`5xx`), too many requests (`429`), or the rare failure without a response that doesn't end
+/// the plugin's call (`PocketSync::send`).
+fn may_pass(error: &RequestError) -> bool {
+    match error {
+        RequestError::NoResponse => true,
+        RequestError::Unexpected(status) => *status == 429 || *status >= 500,
+    }
+}
+
+/// Copies the checked file at `from`, in `host/tmp/`, `size` bytes, to the card: over the managed
+/// file at `over`, keeping its path, or else as a new game or BIOS file at `path`, which never
+/// replaces anything already there. Returns the path it's at. A copy of another size isn't kept. A
+/// full, read-only or forbidden card stops copying; any other problem may be this file's alone.
+fn place(
+    card: &Card,
+    from: &Path,
+    size: u64,
+    over: Option<&AssetPath>,
+    path: &str,
+) -> Result<String, CopyError> {
+    let contents = File::open(from).map_err(not_staged)?;
+    let (written, path) = match over {
+        Some(over) => (card.update_managed(over, contents, size), over.as_str()),
+        None => (card.write_game(path, contents, size), path),
+    };
+    written.map_err(|error| not_written(error, path))?;
+    Ok(path.into())
 }
 
 /// Why the game or BIOS file at `path` wasn't written to the card: `error`. A full, read-only or
@@ -270,37 +415,44 @@ fn not_written(error: FileError, path: &str) -> CopyError {
     }
 }
 
-/// `member` of zip `zip`, checked against its size and MD5 in RomM's listing.
-fn unzip(zip: &[u8], member: &ArchiveMember) -> Result<Vec<u8>, GameError> {
-    let mut archive = ZipArchive::new(Cursor::new(zip)).map_err(|_| GameError::ZipUnreadable)?;
+/// The zip downloaded to `zip`, in `host/tmp/`.
+fn open_zip(zip: &Path) -> Result<ZipArchive<BufReader<File>>, CopyError> {
+    let file = File::open(zip).map_err(not_staged)?;
+    Ok(ZipArchive::new(BufReader::new(file)).map_err(|_| GameError::ZipUnreadable)?)
+}
+
+/// Unzips `member` of the zip at `zip` to `to`, beside it, checks it against its size and MD5 in
+/// RomM's listing, and returns its fingerprint.
+fn unzip(zip: &Path, member: &ArchiveMember, to: &Path) -> Result<Fingerprint, CopyError> {
+    let mut archive = open_zip(zip)?;
     let mut file = archive.by_name(&member.name).map_err(|error| match error {
         ZipError::FileNotFound => GameError::NotInZip,
         _ => GameError::ZipUnreadable,
     })?;
-    // Checked before unpacking, so a member bigger than listed is never held in memory.
+    // Checked before unzipping, so a file of another size isn't unzipped in vain.
     if file.size() != member.size {
-        return Err(GameError::WrongMember);
+        return Err(GameError::WrongMember.into());
     }
-    let bytes = read_whole(&mut file)?;
-    let matches = member
-        .md5_hash
-        .as_deref()
-        .is_none_or(|expected| same_md5(&md5(&bytes), expected));
+    let unzipped = unzip_to(&mut file, to)?;
+    let matches = unzipped.size == member.size
+        && (member.md5_hash.as_deref()).is_none_or(|expected| same_md5(&unzipped.md5, expected));
     if !matches {
-        return Err(GameError::WrongMember);
+        return Err(GameError::WrongMember.into());
     }
-    Ok(bytes)
+    Ok(unzipped)
 }
 
-/// The one file in zip `zip`, which RomM didn't list, with one of `extensions`, a platform's: its
-/// extension as `extensions` spells it, and its contents, checked by the zip's own CRC. Of several,
-/// RomM's `region_order` picks one. Folders, and the `__MACOSX` copies a Mac adds, aren't files.
+/// Unzips the one file in the zip at `zip`, which RomM didn't list, with one of `extensions`, a
+/// platform's, to `to`, beside it. Returns its extension as `extensions` spells it, and its
+/// fingerprint; the zip's own CRC checks it. Of several, RomM's `region_order` picks one. Folders,
+/// and the `__MACOSX` copies a Mac adds, aren't files.
 fn unzip_unlisted(
-    zip: &[u8],
+    zip: &Path,
     extensions: &[String],
     region_order: &[String],
-) -> Result<(String, Vec<u8>), GameError> {
-    let mut archive = ZipArchive::new(Cursor::new(zip)).map_err(|_| GameError::ZipUnreadable)?;
+    to: &Path,
+) -> Result<(String, Fingerprint), CopyError> {
+    let mut archive = open_zip(zip)?;
     let mut candidates = Vec::new();
     for index in 0..archive.len() {
         let entry = archive
@@ -319,7 +471,7 @@ fn unzip_unlisted(
         }
     }
     let chosen = match candidates.len() {
-        0 => return Err(GameError::NoFileInZip(extensions.to_vec())),
+        0 => return Err(GameError::NoFileInZip(extensions.to_vec()).into()),
         1 => 0,
         _ => {
             let names = candidates
@@ -329,7 +481,7 @@ fn unzip_unlisted(
                 Some(chosen) => chosen,
                 None => {
                     let names = candidates.into_iter().map(|(_, name, _)| name);
-                    return Err(GameError::SeveralInZip(names.collect()));
+                    return Err(GameError::SeveralInZip(names.collect()).into());
                 }
             }
         }
@@ -338,20 +490,29 @@ fn unzip_unlisted(
     let mut file = archive
         .by_index(index)
         .map_err(|_| GameError::ZipUnreadable)?;
-    let bytes = read_whole(&mut file)?;
-    Ok((extension, bytes))
+    let unzipped = unzip_to(&mut file, to)?;
+    Ok((extension, unzipped))
 }
 
-/// All of `file`, from a zip, when it's 32 MiB or less: it's checked first, so a bigger one is
-/// never held in memory. The zip reader checks the file's CRC as it reads it.
-fn read_whole(file: &mut zip::read::ZipFile<'_, impl Read>) -> Result<Vec<u8>, GameError> {
-    if file.size() > MAX_DOWNLOAD {
-        return Err(GameError::TooBigInZip(file.size()));
+/// Unzips `file`, from a zip, to `to`, `UNZIP_SIZE` at a time, and returns its fingerprint. The zip
+/// reader checks the file's CRC as it reads it.
+fn unzip_to(file: &mut impl Read, to: &Path) -> Result<Fingerprint, CopyError> {
+    let mut unzipped = BufWriter::new(File::create(to).map_err(not_staged)?);
+    let mut fingerprinter = Fingerprinter::default();
+    let mut buffer = vec![0; UNZIP_SIZE];
+    loop {
+        let read = match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return Err(GameError::ZipUnreadable.into()),
+        };
+        let bytes = &buffer[..read];
+        unzipped.write_all(bytes).map_err(not_staged)?;
+        fingerprinter.add(bytes);
     }
-    let mut bytes = Vec::with_capacity(file.size() as usize);
-    file.read_to_end(&mut bytes)
-        .map_err(|_| GameError::ZipUnreadable)?;
-    Ok(bytes)
+    unzipped.flush().map_err(not_staged)?;
+    Ok(fingerprinter.finish())
 }
 
 #[cfg(test)]
@@ -359,10 +520,12 @@ mod tests {
     use super::*;
     use crate::card;
     use crate::choose::{Unpack, test_choice};
+    use crate::hash::md5;
     use crate::pocket_sync::FakePocketSync;
     use crate::romm::{base_url, test_sign_in};
     use std::fs;
-    use std::io::Write;
+    use std::io::Cursor;
+    use tempfile::TempDir;
     use zip::ZipWriter;
     use zip::write::SimpleFileOptions;
 
@@ -443,10 +606,57 @@ mod tests {
         }
     }
 
+    /// What a test copies with: RomM at `romm.example.com`, the card at its root, and `host/tmp/`
+    /// in a folder of its own.
+    struct Copying {
+        base: BaseUrl,
+        sign_in: SignIn,
+        staging: Staging,
+        card: Card,
+        host: TempDir,
+    }
+
+    impl Copying {
+        fn onto(root: &TempDir) -> Self {
+            let host = tempfile::tempdir().unwrap();
+            Copying {
+                base: base_url("https://romm.example.com").unwrap(),
+                sign_in: test_sign_in("rmm_secret"),
+                staging: Staging::new(host.path().join("tmp")),
+                card: Card::new(root.path()),
+                host,
+            }
+        }
+
+        fn copier(&self) -> Copier<'_> {
+            Copier {
+                base: &self.base,
+                sign_in: &self.sign_in,
+                staging: &self.staging,
+                card: &self.card,
+                progress: &progress,
+            }
+        }
+
+        /// What's left in `host/tmp/`.
+        fn staged(&self) -> Vec<String> {
+            let Ok(entries) = fs::read_dir(self.host.path().join("tmp")) else {
+                return Vec::new();
+            };
+            let names = entries.map(|entry| entry.unwrap().file_name());
+            names.map(|name| name.to_string_lossy().into()).collect()
+        }
+    }
+
+    /// The log line saying how much of a file is downloaded, as the tests' copier makes it.
+    fn progress(done: u64, size: u64) -> String {
+        format!("{done} of {size}")
+    }
+
     /// Copies Tetris, chosen as `choice`, onto the card at `root`, with RomM answering `url` with
     /// `status` and `body`.
     fn copy_onto(
-        root: &tempfile::TempDir,
+        root: &TempDir,
         choice: &Choice,
         url: &str,
         status: u16,
@@ -454,11 +664,10 @@ mod tests {
     ) -> Result<GameRecord, CopyError> {
         let mut pocket_sync = FakePocketSync::default();
         pocket_sync.respond("GET", url, status, body);
-        copy_game(
+        let copying = Copying::onto(root);
+        let copied = copy_game(
             &mut pocket_sync,
-            &base_url("https://romm.example.com").unwrap(),
-            &test_sign_in("rmm_secret"),
-            &Card::new(root.path()),
+            &copying.copier(),
             &tetris(),
             choice,
             &Destination {
@@ -466,21 +675,20 @@ mod tests {
                 platform: "gb",
                 added_at: "2026-12-05T09:30:15Z",
             },
-        )
+        );
+        assert_eq!(copying.staged(), Vec::<String>::new(), "{copied:?}");
+        copied
     }
 
-    /// Copies Tetris, chosen as `choice`, onto a new card, with RomM answering `url` with `body`.
-    fn copy(
-        choice: &Choice,
-        url: &str,
-        body: &[u8],
-    ) -> (Result<GameRecord, CopyError>, tempfile::TempDir) {
+    /// Copies Tetris, chosen as `choice`, onto a new card, with RomM sending `body` as the piece
+    /// asked for from `url`.
+    fn copy(choice: &Choice, url: &str, body: &[u8]) -> (Result<GameRecord, CopyError>, TempDir) {
         let root = card::test_card();
-        let copied = copy_onto(&root, choice, url, 200, body);
+        let copied = copy_onto(&root, choice, url, 206, body);
         (copied, root)
     }
 
-    fn game_on_card(root: &tempfile::TempDir) -> Option<Vec<u8>> {
+    fn game_on_card(root: &TempDir) -> Option<Vec<u8>> {
         fs::read(root.path().join(PATH)).ok()
     }
 
@@ -617,15 +825,6 @@ mod tests {
     }
 
     #[test]
-    fn a_file_in_a_zip_over_32_mib_is_never_unzipped() {
-        let big = vec![0; MAX_DOWNLOAD as usize + 1];
-        let zip = zip_with(&[("Tetris (World).gb", &big)]);
-        let (copied, root) = copy(&unlisted(&zip, &["gb"]), ZIPPED, &zip);
-        assert_eq!(copied, Err(GameError::TooBigInZip(MAX_DOWNLOAD + 1).into()));
-        assert_eq!(game_on_card(&root), None);
-    }
-
-    #[test]
     fn a_file_from_an_unlisted_zip_keeps_its_own_extension_and_never_replaces_anything() {
         let zip = zip_of(&["Tetris (World).gb"]);
         let choice = unlisted(&zip, &["gbc", "gb"]);
@@ -637,7 +836,7 @@ mod tests {
         let root = card::test_card();
         fs::create_dir_all(root.path().join("Assets/gb/common")).unwrap();
         fs::write(root.path().join(PATH), "the user's own").unwrap();
-        let copied = copy_onto(&root, &choice, ZIPPED, 200, &zip);
+        let copied = copy_onto(&root, &choice, ZIPPED, 206, &zip);
         assert_eq!(copied, Err(GameError::InTheWay(PATH.into()).into()));
         assert_eq!(
             fs::read_to_string(root.path().join(PATH)).unwrap(),
@@ -648,14 +847,15 @@ mod tests {
     #[test]
     fn an_update_is_written_over_the_managed_file_keeping_its_path_and_platform() {
         let root = card::test_card();
-        let card = Card::new(root.path());
-        card.write_game(PATH, b"the old game").unwrap();
+        let copying = Copying::onto(&root);
+        let card = &copying.card;
+        card.write_game(PATH, &b"the old game"[..], 12).unwrap();
         let over = AssetPath::new(PATH).unwrap();
         // Unzipped from a zip RomM didn't list, its file inside has another extension now.
         let zip = zip_of(&["Tetris (World).gbc"]);
         let choice = unlisted(&zip, &["gb", "gbc"]);
         let mut pocket_sync = FakePocketSync::default();
-        pocket_sync.respond("GET", ZIPPED, 200, &zip);
+        pocket_sync.respond("GET", ZIPPED, 206, &zip);
         let destination = Destination {
             over: Some(&over),
             platform: "gbc",
@@ -663,9 +863,7 @@ mod tests {
         };
         let copied = copy_game(
             &mut pocket_sync,
-            &base_url("https://romm.example.com").unwrap(),
-            &test_sign_in("rmm_secret"),
-            &card,
+            &copying.copier(),
             &tetris(),
             &choice,
             &destination,
@@ -703,7 +901,7 @@ mod tests {
         // A file where the game's folder should be.
         fs::create_dir_all(root.path().join("Assets/gb")).unwrap();
         fs::write(root.path().join("Assets/gb/common"), "").unwrap();
-        let copied = copy_onto(&root, &plain(None), TETRIS, 200, GAME);
+        let copied = copy_onto(&root, &plain(None), TETRIS, 206, GAME);
         assert!(
             matches!(copied, Err(CopyError::Game(GameError::NotWritten(_)))),
             "{copied:?}"
@@ -718,7 +916,7 @@ mod tests {
         let folder = root.path().join("Assets/gb/common");
         fs::create_dir_all(&folder).unwrap();
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
-        let copied = copy_onto(&root, &plain(None), TETRIS, 200, GAME);
+        let copied = copy_onto(&root, &plain(None), TETRIS, 206, GAME);
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
         let not_allowed = FileError::Io(IoProblem::NotAllowed);
         assert_eq!(copied, Err(CopyError::Stop(Stop::Card(not_allowed))));
@@ -747,7 +945,7 @@ mod tests {
         firmware: &Firmware,
         status: u16,
         body: &[u8],
-    ) -> (Result<BiosRecord, CopyError>, tempfile::TempDir) {
+    ) -> (Result<BiosRecord, CopyError>, TempDir) {
         let root = card::test_card();
         let mut pocket_sync = FakePocketSync::default();
         pocket_sync.respond("GET", BIOS_URL, status, body);
@@ -756,21 +954,15 @@ mod tests {
             name: "ngp.rom".into(),
             path: BIOS_PATH.into(),
         };
-        let copied = copy_bios_file(
-            &mut pocket_sync,
-            &base_url("https://romm.example.com").unwrap(),
-            &test_sign_in("rmm_secret"),
-            &Card::new(root.path()),
-            &bios,
-            firmware,
-            None,
-        );
+        let copying = Copying::onto(&root);
+        let copied = copy_bios_file(&mut pocket_sync, &copying.copier(), &bios, firmware, None);
+        assert_eq!(copying.staged(), Vec::<String>::new());
         (copied, root)
     }
 
     #[test]
     fn a_checked_bios_file_is_written_under_the_cores_name_and_recorded() {
-        let (copied, root) = copy_bios(&ngp_bios(Some(md5(BIOS))), 200, BIOS);
+        let (copied, root) = copy_bios(&ngp_bios(Some(md5(BIOS))), 206, BIOS);
         assert_eq!(fs::read(root.path().join(BIOS_PATH)).unwrap(), BIOS);
         let record = BiosRecord {
             size: BIOS.len() as u64,
@@ -785,10 +977,13 @@ mod tests {
     #[test]
     fn a_damaged_bios_file_is_copied_over_and_a_file_identical_to_romms_recorded_as_it_is() {
         let root = card::test_card();
-        let card = Card::new(root.path());
-        card.write_game(BIOS_PATH, b"a damaged BIOS").unwrap();
+        let copying = Copying::onto(&root);
+        copying
+            .card
+            .write_game(BIOS_PATH, &b"a damaged BIOS"[..], 14)
+            .unwrap();
         let mut pocket_sync = FakePocketSync::default();
-        pocket_sync.respond("GET", BIOS_URL, 200, BIOS);
+        pocket_sync.respond("GET", BIOS_URL, 206, BIOS);
         let bios = BiosFile {
             platform: "jtngp".into(),
             name: "ngp.rom".into(),
@@ -797,9 +992,7 @@ mod tests {
         let firmware = ngp_bios(Some(md5(BIOS).to_uppercase()));
         let copied = copy_bios_file(
             &mut pocket_sync,
-            &base_url("https://romm.example.com").unwrap(),
-            &test_sign_in("rmm_secret"),
-            &card,
+            &copying.copier(),
             &bios,
             &firmware,
             Some(&AssetPath::new(BIOS_PATH).unwrap()),
@@ -835,10 +1028,10 @@ mod tests {
 
     #[test]
     fn a_bios_file_that_doesnt_match_romm_isnt_written() {
-        let (copied, root) = copy_bios(&ngp_bios(Some(md5(b"another BIOS"))), 200, BIOS);
+        let (copied, root) = copy_bios(&ngp_bios(Some(md5(b"another BIOS"))), 206, BIOS);
         assert_eq!(copied, Err(GameError::WrongHash.into()));
         assert!(!root.path().join(BIOS_PATH).exists());
-        let (copied, _) = copy_bios(&ngp_bios(None), 200, b"a cut-off BIOS");
+        let (copied, _) = copy_bios(&ngp_bios(None), 206, b"a cut-off BIOS");
         let wrong_size = GameError::WrongSize {
             expected: BIOS.len() as u64,
             got: 14,
@@ -855,5 +1048,176 @@ mod tests {
             copied,
             Err(CopyError::Stop(Stop::Refused(ListError::Rejected)))
         );
+    }
+
+    /// Downloads Tetris's file, `size` bytes as RomM gives it, 4 bytes at a time, with RomM
+    /// answering each request with the next of `answers`, a status and a body, the last repeating.
+    /// Returns what it gave, the file downloaded, and Pocket Sync as the download left it.
+    fn download_by_fours(
+        size: u64,
+        answers: &[(u16, &[u8])],
+    ) -> (Result<Fingerprint, CopyError>, Vec<u8>, FakePocketSync) {
+        let mut pocket_sync = FakePocketSync::default();
+        for (status, body) in answers {
+            pocket_sync.respond("GET", TETRIS, *status, body);
+        }
+        let root = card::test_card();
+        let copying = Copying::onto(&root);
+        let copier = copying.copier();
+        let staged = copying.staging.folder("12").unwrap();
+        let to = staged.path(DOWNLOADED);
+        let download = romm::game_file(copier.base, copier.sign_in, 12, 31, "Tetris (World).gb");
+        let downloaded = download_in_pieces(&mut pocket_sync, &copier, &download, size, &to, 4);
+        let file = fs::read(&to).unwrap_or_default();
+        (downloaded, file, pocket_sync)
+    }
+
+    /// The `Range` each request asked for, in turn.
+    fn ranges(pocket_sync: &FakePocketSync) -> Vec<&str> {
+        pocket_sync
+            .sent
+            .iter()
+            .map(|request| {
+                let (_, range) = (request.headers.iter())
+                    .find(|(name, _)| *name == "Range")
+                    .expect("a piece is asked for with Range");
+                range.as_str()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_file_is_downloaded_a_piece_at_a_time_logging_how_much_is_downloaded() {
+        let pieces: [(u16, &[u8]); 4] = [
+            (206, b"a Ga"),
+            (206, b"me B"),
+            (206, b"oy g"),
+            (206, b"ame"),
+        ];
+        let (downloaded, file, pocket_sync) = download_by_fours(15, &pieces);
+        let fingerprint = Fingerprint {
+            size: 15,
+            md5: md5(GAME),
+        };
+        assert_eq!(downloaded, Ok(fingerprint));
+        assert_eq!(file, GAME);
+        assert_eq!(
+            ranges(&pocket_sync),
+            ["bytes=0-3", "bytes=4-7", "bytes=8-11", "bytes=12-15"]
+        );
+        assert_eq!(
+            pocket_sync.lines,
+            ["4 of 15", "8 of 15", "12 of 15", "15 of 15"]
+        );
+    }
+
+    #[test]
+    fn a_file_filling_its_last_piece_ends_without_asking_again() {
+        let pieces: [(u16, &[u8]); 2] = [(206, b"the "), (206, b"game")];
+        let (downloaded, file, pocket_sync) = download_by_fours(8, &pieces);
+        assert_eq!(downloaded.unwrap().size, 8);
+        assert_eq!(file, b"the game");
+        // The last piece asks for a byte past RomM's size.
+        assert_eq!(ranges(&pocket_sync), ["bytes=0-3", "bytes=4-8"]);
+    }
+
+    #[test]
+    fn a_file_shorter_than_romm_says_ends_where_romm_says_nothing_is_left() {
+        let pieces: [(u16, &[u8]); 3] = [(206, b"the "), (206, b"game"), (416, b"")];
+        let (downloaded, _, pocket_sync) = download_by_fours(12, &pieces);
+        assert_eq!(downloaded.unwrap().size, 8);
+        assert_eq!(
+            ranges(&pocket_sync),
+            ["bytes=0-3", "bytes=4-7", "bytes=8-12"]
+        );
+    }
+
+    #[test]
+    fn a_server_that_doesnt_serve_pieces_sends_the_whole_file_at_once() {
+        let (downloaded, file, pocket_sync) = download_by_fours(15, &[(200, GAME)]);
+        assert_eq!(downloaded.unwrap().md5, md5(GAME));
+        assert_eq!(file, GAME);
+        assert_eq!(pocket_sync.sent.len(), 1);
+        // A whole file after the first piece isn't the rest of it.
+        let pieces: [(u16, &[u8]); 2] = [(206, b"a Ga"), (200, GAME)];
+        let (downloaded, _, _) = download_by_fours(15, &pieces);
+        let unexpected = GameError::Download(RequestError::Unexpected(200));
+        assert_eq!(downloaded, Err(unexpected.into()));
+    }
+
+    #[test]
+    fn a_piece_is_asked_for_again_when_romm_has_a_problem_that_may_pass() {
+        let pieces: [(u16, &[u8]); 6] = [
+            (206, b"a Ga"),
+            (503, b""),
+            (429, b""),
+            (206, b"me B"),
+            (206, b"oy g"),
+            (206, b"ame"),
+        ];
+        let (downloaded, file, pocket_sync) = download_by_fours(15, &pieces);
+        assert_eq!(downloaded.unwrap().md5, md5(GAME));
+        assert_eq!(file, GAME);
+        assert_eq!(&ranges(&pocket_sync)[1..4], ["bytes=4-7"; 3]);
+        assert_eq!(pocket_sync.waited, RETRY_AFTER * 2);
+    }
+
+    #[test]
+    fn a_piece_still_failing_after_three_tries_fails_its_file() {
+        let pieces: [(u16, &[u8]); 2] = [(206, b"a Ga"), (500, b"")];
+        let (downloaded, _, pocket_sync) = download_by_fours(15, &pieces);
+        let unexpected = GameError::Download(RequestError::Unexpected(500));
+        assert_eq!(downloaded, Err(unexpected.into()));
+        assert_eq!(pocket_sync.sent.len(), 1 + 3);
+        // A problem that won't pass isn't asked about again.
+        let (downloaded, _, pocket_sync) = download_by_fours(15, &[(400, b"")]);
+        let unexpected = GameError::Download(RequestError::Unexpected(400));
+        assert_eq!(downloaded, Err(unexpected.into()));
+        assert_eq!(pocket_sync.sent.len(), 1);
+        assert_eq!(pocket_sync.waited, Duration::ZERO);
+    }
+
+    #[test]
+    fn a_file_longer_than_romm_says_stops_downloading_once_it_is() {
+        let pieces: [(u16, &[u8]); 2] = [(206, b"a Ga"), (206, b"me ")];
+        let (downloaded, _, pocket_sync) = download_by_fours(6, &pieces);
+        assert_eq!(downloaded.unwrap().size, 7);
+        assert_eq!(ranges(&pocket_sync), ["bytes=0-3", "bytes=4-6"]);
+    }
+
+    #[test]
+    fn a_download_is_deleted_from_the_computer_whether_its_copied_or_not() {
+        // `copy_onto` checks `host/tmp/` is empty after every copy.
+        let (copied, _) = copy(&plain(Some(md5(GAME))), TETRIS, GAME);
+        assert!(copied.is_ok());
+        let (copied, _) = copy(&plain(Some(md5(b"another game"))), TETRIS, GAME);
+        assert_eq!(copied, Err(GameError::WrongHash.into()));
+        let root = card::test_card();
+        let zip = zip_of_game();
+        let choice = zipped(&zip, member(GAME.len() as u64, Some(md5(GAME))));
+        assert!(copy_onto(&root, &choice, ZIPPED, 206, &zip).is_ok());
+    }
+
+    #[test]
+    fn a_download_that_cant_be_kept_on_the_computer_stops_copying() {
+        let root = card::test_card();
+        let copying = Copying::onto(&root);
+        // A file where `host/tmp/` should be.
+        fs::write(copying.host.path().join("tmp"), "").unwrap();
+        let mut pocket_sync = FakePocketSync::default();
+        let destination = Destination {
+            over: None,
+            platform: "gb",
+            added_at: "2026-12-05T09:30:15Z",
+        };
+        let choice = plain(None);
+        let copier = copying.copier();
+        let copied = copy_game(&mut pocket_sync, &copier, &tetris(), &choice, &destination);
+        assert!(
+            matches!(copied, Err(CopyError::Stop(Stop::Staging(_)))),
+            "{copied:?}"
+        );
+        // RomM wasn't asked for anything.
+        assert!(pocket_sync.sent.is_empty());
     }
 }

@@ -11,6 +11,7 @@ mod pocket_sync;
 mod removal;
 mod repair;
 mod romm;
+mod staging;
 mod transfer;
 mod ui;
 
@@ -21,10 +22,15 @@ use card::Card;
 use extism_pdk::*;
 use flow::Run;
 use pocket_sync::{PocketSync, Request, Response};
+use staging::Staging;
 use ui::{HostMessage, Key, PluginMessage, Strings};
 
 /// The card's root, as Pocket Sync gives it to the plugin.
 const POCKET: &str = "pocket";
+
+/// Where downloads are kept until they're copied to the card: `tmp/` in the plugin's private
+/// folder on the computer, `host/`, as Pocket Sync gives it to the plugin (Architecture §7.2).
+const STAGING: &str = "host/tmp";
 
 /// The language the plugin shows. Pocket Sync's `locale` config key is the system's language, even when
 /// its "Always use English (US)" box is ticked, so this stays fixed until Pocket Sync passes the
@@ -96,7 +102,8 @@ thread_local! {
 
 #[plugin_fn]
 pub fn start() -> FnResult<PluginMessage> {
-    let (run, question) = flow::start(LOCALE, Card::new(POCKET), &mut Extism);
+    let card = Card::new(POCKET);
+    let (run, question) = flow::start(LOCALE, card, Staging::new(STAGING), &mut Extism);
     // Replaces any earlier run.
     RUN.set(run);
     Ok(question)
@@ -134,7 +141,8 @@ mod tests {
     /// A run on a new Pocket card, waiting for the server's address.
     fn started(root: &tempfile::TempDir) -> Option<Run> {
         let card = Card::new(root.path());
-        flow::start("en-US", card, &mut FakePocketSync::default()).0
+        let staging = Staging::new(root.path().join("host/tmp"));
+        flow::start("en-US", card, staging, &mut FakePocketSync::default()).0
     }
 
     #[test]

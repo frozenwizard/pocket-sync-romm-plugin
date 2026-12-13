@@ -22,7 +22,8 @@ use crate::romm::{
     self, BaseUrl, Collection, ConnectError, CreateError, DeleteDeviceError, Firmware, Game,
     ListError, RequestError, SignIn, SignInCheck,
 };
-use crate::transfer::{self, CopyError, Destination, GameError, Stop};
+use crate::staging::Staging;
+use crate::transfer::{self, Copier, CopyError, Destination, GameError, Stop};
 use crate::ui::{
     self, BadServerChoice, CollectionChoice, ConfirmSyncChoice, ConnectChoice, HostMessage, Key,
     MenuChoice, NewDeviceChoice, OptionsChoice, PluginMessage, RepairChoice, SettingChoice,
@@ -66,6 +67,8 @@ const ANALOGUE_POCKET: &str = "Analogue Pocket";
 pub struct Run {
     strings: Strings,
     card: Card,
+    /// `host/tmp/` on the computer, where downloads are checked before they're copied to the card.
+    staging: Staging,
     /// The Pocket's ID, read when the run started.
     pocket_id: PocketId,
     /// The question waiting for its answer, asked again when an answer doesn't fit it.
@@ -194,8 +197,11 @@ impl NewDevice {
 pub fn start(
     locale: &str,
     card: Card,
+    staging: Staging,
     pocket_sync: &mut impl PocketSync,
 ) -> (Option<Run>, PluginMessage) {
+    // A run that was stopped may have left downloads behind.
+    staging.empty();
     let strings = Strings::new(locale);
     let Some(pocket_id) = check_card(&strings, &card, pocket_sync) else {
         return (None, PluginMessage::Exit);
@@ -203,6 +209,7 @@ pub fn start(
     let mut run = Run {
         strings,
         card,
+        staging,
         pocket_id,
         asked: PluginMessage::Exit,
         new_device: None,
@@ -1369,10 +1376,6 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
                 let values = [("game", name.as_str()), ("first", first)];
                 pocket_sync.log(&strings.fill(Key::SamePath, &values));
             }
-            Plan::TooBig => {
-                let size = size_text(strings, choice.file.size);
-                pocket_sync.log(&strings.fill(Key::TooBig, &[("game", &name), ("size", &size)]));
-            }
             Plan::Add => to_copy.push(ToCopy::new(game, choice, CopyKind::Add, platform)),
             Plan::ReAdd => to_copy.push(ToCopy::new(game, choice, CopyKind::ReAdd, platform)),
             Plan::Update(at) => {
@@ -1685,9 +1688,10 @@ impl PlannedSync {
 }
 
 /// Carries out `planned`: for Repair, cleans up after stopped syncs; removes the games the
-/// collection no longer has, renames those RomM renamed, records the files Repair adopts, then copies the BIOS files, then the games, updated
-/// ones included (Architecture §5.2, step 6). The manifest is saved once, when the sync finishes:
-/// a sync stopped partway saves nothing, and Repair records what it copied. Ends with the menu, or
+/// collection no longer has, renames those RomM renamed, records the files Repair adopts, then
+/// copies the BIOS files, then the games, updated ones included (Architecture §5.2, step 6), through
+/// `host/tmp/`, which is emptied at the end. The manifest is saved once, when the sync finishes: a
+/// sync stopped partway saves nothing, and Repair records what it copied. Ends with the menu, or
 /// with the question a stopped sync ends with.
 fn transfer(run: &Run, planned: PlannedSync, pocket_sync: &mut impl PocketSync) -> PluginMessage {
     let PlannedSync {
@@ -1715,16 +1719,22 @@ fn transfer(run: &Run, planned: PlannedSync, pocket_sync: &mut impl PocketSync) 
         rename_games(run, &mut manifest, &renames, pocket_sync);
     }
     record_adopted(run, &mut manifest, adopts, bios_adopts, pocket_sync);
-    let copying = Copying {
-        host: &host,
+    let progress = |done: u64, size: u64| downloaded_line(&run.strings, done, size);
+    let copier = Copier {
         base: &base,
         sign_in: &sign_in,
+        staging: &run.staging,
+        card: &run.card,
+        progress: &progress,
     };
     // Before any game, so a core has its BIOS file however far the games get (Architecture §9.5).
-    let stopped = match copy_bios_files(run, &copying, &mut manifest, &bios_files, pocket_sync) {
+    let bios_copied = copy_bios_files(run, &host, &copier, &mut manifest, &bios_files, pocket_sync);
+    let stopped = match bios_copied {
         Some(end) => Some(end),
-        None => copy_games(run, &copying, &mut manifest, &games, pocket_sync),
+        None => copy_games(run, &host, &copier, &mut manifest, &games, pocket_sync),
     };
+    // Each file's download is deleted once it's copied; this catches any that couldn't be.
+    run.staging.empty();
     if let Some(end) = stopped {
         pocket_sync.log(run.strings.get(Key::SyncNotRecorded));
         return end;
@@ -2076,12 +2086,6 @@ fn match_bios_files(
                 continue;
             }
         };
-        if file.file_size_bytes > plan::MAX_DOWNLOAD {
-            let size = size_text(strings, file.file_size_bytes);
-            let values = [("path", path), ("file", &file.file_name), ("size", &size)];
-            pocket_sync.log(&strings.fill(Key::BiosTooBig, &values));
-            continue;
-        }
         planned.to_copy.push(BiosToCopy {
             bios: bios.clone(),
             kind,
@@ -2100,12 +2104,14 @@ fn match_bios_files(
     Ok(planned)
 }
 
-/// Copies each BIOS file of `to_copy` from RomM's firmware, and records it in `manifest`. `None` to
-/// go on to the games, as when a BIOS file can't be copied; otherwise the question the sync ends
-/// with, stopped, when RomM stops accepting the sign-in or the card can't be written.
+/// Copies each BIOS file of `to_copy` from RomM's firmware at `host` with `copier`, and records it
+/// in `manifest`. `None` to go on to the games, as when a BIOS file can't be copied; otherwise the
+/// question the sync ends with, stopped, when RomM stops accepting the sign-in, or the card or the
+/// computer can't keep a file.
 fn copy_bios_files(
     run: &Run,
-    copying: &Copying,
+    host: &str,
+    copier: &Copier,
     manifest: &mut Manifest,
     to_copy: &[BiosToCopy],
     pocket_sync: &mut impl PocketSync,
@@ -2114,7 +2120,6 @@ fn copy_bios_files(
         return None;
     }
     let strings = &run.strings;
-    let (host, base, sign_in) = (copying.host, copying.base, copying.sign_in);
     let mut copied = 0;
     // The question the sync ends with, once the summary is logged.
     let mut end = None;
@@ -2140,8 +2145,7 @@ fn copy_bios_files(
         if over.is_none() {
             pocket_sync.log(&strings.fill(Key::CopyingBios, &values));
         }
-        let card = &run.card;
-        match transfer::copy_bios_file(pocket_sync, base, sign_in, card, bios, file, over) {
+        match transfer::copy_bios_file(pocket_sync, copier, bios, file, over) {
             Ok(record) => {
                 manifest.record_bios_file(path, record);
                 copied += 1;
@@ -2150,24 +2154,39 @@ fn copy_bios_files(
                 pocket_sync.log(&strings.fill(Key::BiosNotCopied, &[("path", path)]));
                 pocket_sync.log(&copy_error_reason(strings, host, "", error));
             }
-            Err(CopyError::Stop(Stop::Refused(ListError::NotAllowed))) => {
-                log_bios_off(strings, pocket_sync);
-                break;
-            }
-            Err(CopyError::Stop(Stop::Refused(refused))) => {
-                end = Some(list_failed(strings, host, refused, pocket_sync));
-                break;
-            }
-            Err(CopyError::Stop(Stop::Card(error))) => {
-                let headline = strings.get(Key::BiosCardStopped);
-                log_file_error(strings, headline, &error, pocket_sync);
-                end = Some(ui::menu(strings));
+            Err(CopyError::Stop(stop)) => {
+                match stop_reason(strings, stop) {
+                    Err(ListError::NotAllowed) => log_bios_off(strings, pocket_sync),
+                    Err(refused) => end = Some(list_failed(strings, host, refused, pocket_sync)),
+                    Ok(reason) => {
+                        pocket_sync.log(strings.get(Key::BiosCopyingStopped));
+                        pocket_sync.log(&reason);
+                        end = Some(ui::menu(strings));
+                    }
+                }
                 break;
             }
         }
     }
     log_copied(strings, Key::BiosCopied, copied, to_copy.len(), pocket_sync);
     end
+}
+
+/// Why copying stopped, for the line after the one saying so: the card's problem, or the
+/// computer's with a download. A sign-in RomM refused is given back, for the caller to say as it
+/// says a refused request.
+fn stop_reason(strings: &Strings, stop: Stop) -> Result<String, ListError> {
+    match stop {
+        Stop::Refused(refused) => Err(refused),
+        Stop::Card(error) => Ok(ui::file_error(strings, &error)),
+        Stop::Staging(problem) => Ok(ui::staging_problem(strings, problem)),
+    }
+}
+
+/// The log line saying `done` bytes of a file of `size` bytes are downloaded.
+fn downloaded_line(strings: &Strings, done: u64, size: u64) -> String {
+    let (done, size) = (size_text(strings, done), size_text(strings, size));
+    strings.fill(Key::Downloaded, &[("done", &done), ("size", &size)])
 }
 
 /// Logs `key`'s line saying `copied` of `total` files were copied.
@@ -2207,12 +2226,14 @@ fn log_bios_off(strings: &Strings, pocket_sync: &mut impl PocketSync) {
     pocket_sync.log(&strings.fill(Key::BiosOff, &[("permissions", &needs)]));
 }
 
-/// Copies each game of `to_copy` onto the Pocket and records it in `manifest`. `None` once each
-/// has been tried, some perhaps failing; otherwise the question the sync ends with, stopped: the
-/// menu when the card can't be written, or Connect when RomM rejected the sign-in.
+/// Copies each game of `to_copy` from RomM at `host` onto the Pocket with `copier`, and records it
+/// in `manifest`. `None` once each has been tried, some perhaps failing; otherwise the question the
+/// sync ends with, stopped: the menu when the card or the computer can't keep a file, or Connect
+/// when RomM rejected the sign-in.
 fn copy_games(
     run: &Run,
-    copying: &Copying,
+    host: &str,
+    copier: &Copier,
     manifest: &mut Manifest,
     to_copy: &[ToCopy],
     pocket_sync: &mut impl PocketSync,
@@ -2270,15 +2291,7 @@ fn copy_games(
             platform,
             added_at: &added_at,
         };
-        let copied_game = transfer::copy_game(
-            pocket_sync,
-            copying.base,
-            copying.sign_in,
-            &run.card,
-            game,
-            choice,
-            &destination,
-        );
+        let copied_game = transfer::copy_game(pocket_sync, copier, game, choice, &destination);
         match copied_game {
             Ok(record) => {
                 // Only now is it known where a game from a zip RomM didn't list went.
@@ -2299,26 +2312,19 @@ fn copy_games(
                     true => Key::GameNotUpdated,
                     false => Key::GameNotCopied,
                 };
-                log_copy_error(
-                    strings,
-                    copying.host,
-                    key,
-                    &name,
-                    choice,
-                    error,
-                    pocket_sync,
-                );
+                log_copy_error(strings, host, key, &name, choice, error, pocket_sync);
             }
-            Err(CopyError::Stop(Stop::Refused(refused))) => {
-                return Some(list_failed(strings, copying.host, refused, pocket_sync));
-            }
-            Err(CopyError::Stop(Stop::Card(error))) => {
+            Err(CopyError::Stop(stop)) => {
+                let reason = match stop_reason(strings, stop) {
+                    Ok(reason) => reason,
+                    Err(refused) => return Some(list_failed(strings, host, refused, pocket_sync)),
+                };
                 let left = &to_copy[index..];
                 let count = left.len().to_string();
                 let size = size_text(strings, total_size(left));
-                let headline =
-                    strings.fill(Key::CardStopped, &[("count", &count), ("size", &size)]);
-                log_file_error(strings, &headline, &error, pocket_sync);
+                let values = [("count", count.as_str()), ("size", size.as_str())];
+                pocket_sync.log(&strings.fill(Key::CopyingStopped, &values));
+                pocket_sync.log(&reason);
                 return Some(ui::menu(strings));
             }
         }
@@ -2417,10 +2423,6 @@ fn copy_error_reason(strings: &Strings, host: &str, member: &str, error: GameErr
         }
         GameError::SeveralInZip(names) => {
             strings.fill(Key::SeveralInZip, &[("files", &names.join(", "))])
-        }
-        GameError::TooBigInZip(size) => {
-            let size = size_text(strings, size);
-            strings.fill(Key::TooBigInZip, &[("size", &size)])
         }
         GameError::InTheWay(path) => strings.fill(Key::FileInTheWay, &[("path", &path)]),
         GameError::NotWritten(error) => ui::file_error(strings, &error),
@@ -2822,10 +2824,17 @@ mod tests {
         }
     }
 
+    /// `host/tmp/` for a run on the card at `root`: in the test's folder, beside the card's own
+    /// folders.
+    fn staging(root: &TempDir) -> Staging {
+        Staging::new(root.path().join("host/tmp"))
+    }
+
     /// Starts a run on the card at `root`, then gives each answer in turn to the question waiting.
     /// Returns the last question.
     fn play(root: &TempDir, pocket_sync: &mut FakePocketSync, answers: &[&str]) -> PluginMessage {
-        let (mut run, mut question) = start("en-US", Card::new(root.path()), pocket_sync);
+        let (mut run, mut question) =
+            start("en-US", Card::new(root.path()), staging(root), pocket_sync);
         for value in answers {
             let run = run.as_mut().expect("a run is going");
             let name = question.name().expect("a question is waiting");
@@ -2836,7 +2845,7 @@ mod tests {
 
     /// A run started on the card at `root`, waiting for its first answer.
     fn started(root: &TempDir, pocket_sync: &mut FakePocketSync) -> Run {
-        let (run, _) = start("en-US", Card::new(root.path()), pocket_sync);
+        let (run, _) = start("en-US", Card::new(root.path()), staging(root), pocket_sync);
         run.expect("a run is going")
     }
 
@@ -2858,6 +2867,16 @@ mod tests {
         fs::write(&part, "{").unwrap();
         play(&root, &mut FakePocketSync::default(), &[]);
         assert!(!part.exists());
+    }
+
+    #[test]
+    fn a_run_starts_by_emptying_the_downloads_a_stopped_run_left_on_the_computer() {
+        let root = card_with_server();
+        let left = root.path().join("host/tmp/12");
+        fs::create_dir_all(&left).unwrap();
+        fs::write(left.join("download"), "half a game").unwrap();
+        play(&root, &mut FakePocketSync::default(), &[]);
+        assert!(!root.path().join("host/tmp").exists());
     }
 
     #[test]
@@ -3283,6 +3302,7 @@ mod tests {
             asked: asked.clone(),
             strings,
             card: Card::new("unused"),
+            staging: Staging::new("unused"),
             pocket_id: PocketId::parse("6f1c5d0e-2b7a-4c1e-9a3d-0e5f8b2c4d71").unwrap(),
             new_device: None,
             collections: None,
@@ -3721,6 +3741,7 @@ mod tests {
             asked: ui::menu(&strings),
             strings,
             card: Card::new("unused"),
+            staging: Staging::new("unused"),
             pocket_id: PocketId::parse("6f1c5d0e-2b7a-4c1e-9a3d-0e5f8b2c4d71").unwrap(),
             new_device: None,
             collections: None,
@@ -3772,7 +3793,7 @@ mod tests {
     fn romm_with_collection() -> FakePocketSync {
         let mut pocket_sync = romm_listing();
         pocket_sync.respond("GET", CONFIG, 200, REGION_CONFIG);
-        pocket_sync.respond("GET", TETRIS_FILE, 200, TETRIS_BYTES);
+        pocket_sync.respond("GET", TETRIS_FILE, 206, TETRIS_BYTES);
         pocket_sync
     }
 
@@ -4162,7 +4183,7 @@ mod tests {
         install_core(&root, "gb", &["gb"]);
         let mut pocket_sync = romm_listing();
         pocket_sync.respond("GET", CONFIG, 500, "oops");
-        pocket_sync.respond("GET", TETRIS_FILE, 200, TETRIS_BYTES);
+        pocket_sync.respond("GET", TETRIS_FILE, 206, TETRIS_BYTES);
         play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
         let order = ("order", "us, wor, ss, eu, jp");
         let unread = english().fill(Key::RegionOrderUnread, &[order]);
@@ -4201,6 +4222,33 @@ mod tests {
         let lines = &pocket_sync.lines;
         assert_logged(lines, &to_copy);
         assert_logged(lines, &copied);
+        // Downloaded in `host/tmp/`, which the sync leaves empty.
+        assert!(!root.path().join("host/tmp").exists());
+    }
+
+    #[test]
+    fn sync_now_stops_copying_when_the_computer_cant_keep_downloads() {
+        let root = signed_in_card();
+        install_core(&root, "gb", &["gb"]);
+        // A file where `host/tmp/` should be.
+        fs::create_dir_all(root.path().join("host")).unwrap();
+        fs::write(root.path().join("host/tmp"), "").unwrap();
+        let (question, pocket_sync) = sync_now_on(&root);
+        assert_eq!(question, ui::menu(&english()));
+        let lines = &pocket_sync.lines;
+        let stopped = english().fill(Key::CopyingStopped, &[("count", "1"), ("size", "1 KB")]);
+        assert_logged(lines, &stopped);
+        let not_recorded = english().get(Key::SyncNotRecorded).to_string();
+        assert_eq!(lines.last(), Some(&not_recorded));
+        assert!(!root.path().join(TETRIS_PATH).exists());
+        // Nothing was downloaded.
+        assert!(pocket_sync.sent.iter().all(|sent| sent.url != TETRIS_FILE));
+    }
+
+    #[test]
+    fn how_much_of_a_file_is_downloaded_is_logged_in_megabytes() {
+        let line = downloaded_line(&english(), 32 * 1024 * 1024, 70_000_000);
+        assert_eq!(line, "34 MB of 70 MB downloaded");
     }
 
     #[test]

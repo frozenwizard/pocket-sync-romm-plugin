@@ -325,7 +325,7 @@ Range: bytes=1048576-
 
 What comes back depends on how many files are selected (`roms/__init__.py:1829-1855`):
 
-- **One file**, which includes any request with a single ID in `file_ids`: nginx serves the file itself, so `Range` works and the answer is `206`. A range past the end gets `416`.
+- **One file**, which includes any request with a single ID in `file_ids`: nginx serves the file itself, so `Range` works and the answer is `206`. A range starting past the end gets `416`; one ending past it is served to the file's end (RFC 9110, §14.1.2).
 - **Several files, with a `Range` header:** a cached ZIP, which can be resumed.
 - **Several files, without `Range`:** a ZIP streamed by nginx's mod_zip, which can't be resumed.
 
@@ -343,6 +343,8 @@ RomP downloads one file at a time with its own `file_ids`, resuming with `Range`
 - **`is_verified`** is true when the file matches `backend/models/fixtures/known_bios_files.json`, keyed `<system>:<file name>`: by that key with size and a hash, or else by size and MD5 or SHA-1 under any name (`models/firmware.py`, `verify_file_hashes`). Only uploads set it, not scans. The list has no Neo Geo Pocket entry.
 
 `GET /api/firmware/{id}/content/{file_name}` → the file's bytes. The `{file_name}` segment isn't checked against the file; the download is named after RomM's. A file missing on disk is a `404`. It needs `firmware.read`, or nothing when the server sets `DISABLE_DOWNLOAD_ENDPOINT_AUTH`. There's no endpoint that downloads several firmware files at once.
+
+- **Pieces:** it's served by Starlette's `FileResponse` (`get_firmware_content` in `endpoints/firmware.py`), not nginx. Starlette 1.10.0, the version in RomM's `uv.lock`, answers one `Range` with `206`, serves a range ending past the file to its end, and answers a range starting at or past the end with `416` (`starlette/responses.py`, `_parse_range_header`). Checked against RomM `master` on 2026-12-13.
 
 ### Collections
 

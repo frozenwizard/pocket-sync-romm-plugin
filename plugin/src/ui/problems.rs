@@ -1,4 +1,5 @@
-//! Problems with files on the card, put into words in the user's language.
+//! Problems with files on the card, and with downloads kept on the computer, put into words in the
+//! user's language.
 
 use crate::card::{FileError, FormatProblem, IoProblem};
 
@@ -38,10 +39,29 @@ fn io_problem(strings: &Strings, problem: IoProblem) -> String {
         IoProblem::Full => Key::CardFull,
         IoProblem::ReadOnly => Key::CardReadOnly,
         IoProblem::Exists => Key::Exists,
+        IoProblem::WrongSize => Key::WrongSizeWritten,
         IoProblem::Other(Some(code)) => {
             return strings.fill(Key::SystemError, &[("code", &code.to_string())]);
         }
         IoProblem::Other(None) => Key::UnknownError,
+    };
+    strings.get(key).into()
+}
+
+/// Why a download can't be kept in `host/tmp/` on the computer, in words. The card's own words,
+/// such as `the card is full`, would point at the wrong disk.
+pub fn staging_problem(strings: &Strings, problem: IoProblem) -> String {
+    let key = match problem {
+        IoProblem::Full => Key::ComputerFull,
+        IoProblem::NotAllowed => Key::ComputerNotAllowed,
+        IoProblem::Other(Some(code)) => {
+            return strings.fill(Key::ComputerError, &[("code", &code.to_string())]);
+        }
+        IoProblem::NotFound
+        | IoProblem::ReadOnly
+        | IoProblem::Exists
+        | IoProblem::WrongSize
+        | IoProblem::Other(None) => Key::ComputerUnknownError,
     };
     strings.get(key).into()
 }
@@ -96,6 +116,10 @@ mod tests {
                 "the card is read-only: if it's in an SD adapter, check the adapter's lock switch",
             ),
             (
+                FileError::Io(IoProblem::WrongSize),
+                "the copy on the card isn't the size it should be, so it wasn't kept",
+            ),
+            (
                 FileError::Io(IoProblem::Other(Some(5))),
                 "error 5 reading or writing the card",
             ),
@@ -105,6 +129,31 @@ mod tests {
             ),
         ] {
             assert_eq!(file_error(&english, &error), words, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn a_problem_keeping_a_download_says_its_the_computers() {
+        let english = Strings::new("en");
+        for (problem, words) in [
+            (
+                IoProblem::Full,
+                "this computer's disk is full, so RomM Sync can't keep downloads on it",
+            ),
+            (
+                IoProblem::NotAllowed,
+                "RomM Sync isn't allowed to keep downloads in its folder on this computer",
+            ),
+            (
+                IoProblem::Other(Some(28)),
+                "error 28 keeping a download on this computer",
+            ),
+            (
+                IoProblem::NotFound,
+                "an error keeping a download on this computer",
+            ),
+        ] {
+            assert_eq!(staging_problem(&english, problem), words, "{problem:?}");
         }
     }
 }
