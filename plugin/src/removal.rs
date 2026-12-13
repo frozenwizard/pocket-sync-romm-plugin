@@ -115,7 +115,10 @@ mod tests {
 
     /// Writes `bytes` to `path` on the card at `root`, and returns the manifest's record of it.
     fn put(root: &TempDir, path: &str, bytes: &[u8]) -> FileRecord {
-        Card::new(root.path()).write_game(path, bytes).unwrap();
+        let size = bytes.len() as u64;
+        Card::new(root.path())
+            .write_game(path, bytes, size)
+            .unwrap();
         FileRecord {
             path: path.into(),
             size: bytes.len() as u64,

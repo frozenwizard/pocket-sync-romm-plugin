@@ -84,7 +84,7 @@ A plugin is Rust compiled to WebAssembly (`wasm32-wasip1`) with [Extism](https:/
 | `host/` | `<Pocket Sync app data>/<owner>-<repo>/host`: created at install, kept across plugin updates, deleted at uninstall, never cleaned otherwise | The plugin cleans its own temp files. On Windows it's in the roaming profile, so no big permanent cache. |
 | Network | HTTP through Extism, only to hosts in `plugin.json`'s `allowed_hosts` (patterns matched against the host name, port excluded) | `"allowed_hosts": ["*"]`, since every user's RomM is at a different address |
 | Network failures | A request that gets no response (refused connection, unknown server, bad certificate, invalid URL, or a host not in `allowed_hosts`) ends the plugin's call: Extism returns the error from its host function, which traps, so the plugin can't catch it. No timeout is set, so a server that accepts the connection but never answers holds the call until Stop | The address must start with `http://` or `https://`; the plugin can't try one and fall back to the other. "Connecting to …" is logged before the first request, so the log names the server when a run ends this way. The first screen offers Options before connecting, so a bad address can be changed on the next run |
-| Response size | 50 MB per HTTP response (Extism's default; Pocket Sync doesn't change it) | Large files are downloaded in pieces with `Range` |
+| Response size | 50 MB per HTTP response (Extism's default; Pocket Sync doesn't change it). The plugin doesn't read response headers, which Extism passes on only when the host allows it | Files are downloaded in pieces of 32 MiB with `Range` ([9.4](#94-transfer-pipeline)). Without `Content-Range`, a file's end is where a piece comes back shorter than asked for, or RomM answers `416` |
 | Other | `open_url` opens the browser, and ends the plugin's call when the browser can't be opened; config key `locale` gives the system's language, even when Pocket Sync's "Always use English (US)" is ticked (`demo_host` doesn't set it); one thread; `std::thread::sleep` works; no time or memory limits set | Pairing logs RomM's approval link and code before opening the page, then polls; no WebSockets; no free-space query |
 | Install and update | The user adds the GitHub repo link; Pocket Sync fetches the latest release's `plugin.wasm` and `plugin.json` | Releases are the distribution channel ([section 17](#17-build-and-release)) |
 
@@ -157,10 +157,10 @@ The same Pocket on a second computer needs no setup: the card carries the addres
 3. **Plan games:** fetch the Pocket collection's games with their files and compare them with the manifest, the card and the installed cores. This gives add, update, rename, remove, re-add and skip lists ([9.3](#93-planning)), and the BIOS files the games need ([9.5](#95-bios-files)). Games skipped because something is already where they go are counted in one line, which points to **Repair** in Settings ([5.5](#55-options-and-settings)): it records those a stopped sync copied.
 4. **Saves:** sync the saves of games in the manifest, including games about to be removed. Ask about each save conflict ([5.4](#54-save-conflicts)). A game to be removed whose conflict is skipped stays on the card for now.
 5. **Confirm, when removing games:** a sync that removes games asks first, saying how many it removes and what it copies: "The Analogue Pocket collection no longer has some of the games RomM Sync put on this Pocket, so this sync removes them from the Pocket (games: 3). Their saves stay on the Pocket. It also makes the other changes RomM asks for (new games: 12, updated: 1, renamed: 1, BIOS files: 2, 180 MB to download). Show details lists them in the log. **Sync / Show details / Cancel**". **Show details** writes the lists to the log and asks again; **Cancel** changes nothing and goes back to the menu. A sync that removes nothing doesn't ask: it logs how many games and BIOS files it copies, and how big, and goes on.
-6. **Transfer:** removals first (frees space), then renames, then BIOS files ([9.5](#95-bios-files)), then updates and additions, staged in `host/tmp/` ([9.4](#94-transfer-pipeline)). BIOS files come before any game download, and are copied even when there are no games to copy. Until downloads come in pieces, each game is held and checked in memory instead.
+6. **Transfer:** removals first (frees space), then renames, then BIOS files ([9.5](#95-bios-files)), then updates and additions, staged in `host/tmp/` ([9.4](#94-transfer-pipeline)). BIOS files come before any game download, and are copied even when there are no games to copy.
 7. **Saves for new games:** run the save decisions ([10.3](#103-decisions)) for games added in this run, asking about any conflict as in step 4. A game re-added because its file went missing keeps its save record and was handled in step 4.
 8. **(M6) Report install requests:** `done`, `already_installed` or `failed` with a reason.
-9. **Finish:** write the manifest, when the sync changed it, set `last_synced_at` in `device.json`, empty `host/tmp/`, log a summary, and return to the menu. A sync that stops partway (card full, sign-in rejected, Stop, card pulled out) writes no manifest, and the log says Repair records what it copied ([13](#13-safety-rules), rule 3). `last_synced_at` isn't written yet ([19](#19-open-questions), question 8).
+9. **Finish:** write the manifest, when the sync changed it, set `last_synced_at` in `device.json`, empty `host/tmp/`, log a summary, and return to the menu. A sync that stops partway (card full, sign-in rejected, Stop, card pulled out) writes no manifest, and the log says Repair records what it copied ([13](#13-safety-rules), rule 3). It still empties `host/tmp/`, unless Pocket Sync's Stop, or a request that got no response, ended the call: then the next run empties it. `last_synced_at` isn't written yet ([19](#19-open-questions), question 8).
 
 ### 5.3 Removing games
 
@@ -238,11 +238,12 @@ The plugin is one Rust crate with modules split along these lines. Logic that do
 | `repair` | What Repair corrects in the manifest before it plans: records with a bad path, several games at one path |
 | `removal` | Removing the games and BIOS files the plugin put on the Pocket, by the paths the manifest records: the games a sync removes, and everything for Unpair |
 | `bios` | The BIOS files the Pocket's games need, whether each is on the Pocket, and which of RomM's firmware files each is, from the table of known BIOS files ([9.5](#95-bios-files)) |
-| `transfer` | Staging downloads in `host/tmp/` (for now, holding them in memory), unzipping, verifying hashes, copying games and BIOS files to the card, `.part` then rename |
+| `transfer` | Downloading games and BIOS files in pieces into `host/tmp/`, verifying hashes, unzipping, copying them to the card, `.part` then rename |
+| `staging` | `host/tmp/`: a folder for each file being copied, deleted once it's copied or fails, and the whole of it emptied when a run starts and when a sync finishes |
 | `clock` | The time now, as RFC 3339, for the plugin's files |
 | `saves` | Decisions, upload, download, conflicts, backups |
 | `installs` | (M6) Claiming, adding to the collection, reporting outcomes |
-| `store` | The plugin's files in `host/`: backups, temp |
+| `store` | (M4) Save backups in `host/backups/` |
 
 ## 7. Data and storage
 
@@ -354,7 +355,7 @@ Nothing in `host/` is needed to sync. It holds working files and backups only.
 
 | Path | Holds | Notes |
 |---|---|---|
-| `host/tmp/` | Downloads in progress, unzipped files, staged saves | Emptied at the start and end of every run |
+| `host/tmp/` | Downloads in progress and the files unzipped from them, in `host/tmp/<rom_id>/` or `host/tmp/bios-<firmware_id>/`; (M4) staged saves | Each file's folder is deleted once the file is copied or fails. The whole folder is emptied when a run starts, which clears what a stopped run left, and when a sync finishes |
 | `host/backups/saves/<pocket_id>/<platform>/<game>/<timestamp>.sav` | Every save the plugin replaced or lost in a conflict on the card | Newest 10 per game kept |
 | `host/log/` | A copy of the last few runs' logs (optional) | For bug reports; no tokens in logs |
 
@@ -394,7 +395,7 @@ Permissions requested when pairing, covering every planned milestone so nobody h
 | (M6) Report an install request | `PUT /api/devices/{device_id}/installs/{request_id}` `{status, reason}` (only the device's own token) | `devices.write` |
 | Firmware files, for BIOS files | `GET /api/firmware` (every system, no `platform_id`) | `firmware.read` |
 | RomM's system for each firmware file, to match BIOS files by name | `GET /api/platforms` | `platforms.read` |
-| Download a BIOS file | `GET /api/firmware/{id}/content/{file_name}` | `firmware.read` |
+| Download a BIOS file | `GET /api/firmware/{id}/content/{file_name}` with `Range: bytes=…` | `firmware.read` |
 
 ### 8.1 Pairing
 
@@ -491,7 +492,7 @@ Repair reads each file back from the card to hash it: a managed file at its reco
 
 What changed in RomM is told from RomM's file details against what the manifest recorded; the card's files are never read for it ([7.3](#73-rules)). A game already on the Pocket stays in its folder ([9.2](#92-choosing-what-to-copy), step 6), and a rename or a new file for it goes there too.
 
-Built so far: everything above except **Hold** (M4). A file over 32 MiB, the biggest Game Boy Advance cartridge, is skipped with a reason until downloads come in pieces ([9.4](#94-transfer-pipeline)).
+Built so far: everything above except **Hold** (M4).
 
 (Later) For speed on later runs, `GET /api/collections/{id}` gives `rom_ids` and `updated_at`. If neither changed since the last run, only games with `updated_after` the last sync need fetching. Planning also depends on what RomM's `updated_at` doesn't see (the cores installed, Settings, files deleted by hand), so this waits until a sync is measured slow.
 
@@ -501,18 +502,19 @@ The plugin can't see the card's free space. The confirmation shows the total to 
 
 For each game to add or update:
 
-1. **Download** into `host/tmp/<rom_id>/`, in pieces of up to 32 MB with `Range`, appending to one file and logging progress. A piece that fails is retried a few times before the game is marked failed. Until pieces come (M3), each file is downloaded in one request, files over 32 MiB are skipped ([9.3](#93-planning)), and a game is held and checked in memory, then written to the card in one go, with no staging in `host/`. A game that fails is logged with the reason and the run carries on with the next; the next sync tries it again.
+1. **Download** into `host/tmp/<rom_id>/`, in pieces of 32 MiB with `Range`, appending each to one file and hashing it as it comes, so only one piece is ever held in memory. A file bigger than one piece logs how much is downloaded after each piece. The last piece asks for one byte more than RomM's size leaves, so the file ends where a piece comes back shorter than asked for, without asking again, or where RomM answers `416` ([3.2](#32-the-plugin-host-pocket-sync)), and a file longer than RomM says shows up: downloading stops once there's more than RomM's size. A server that doesn't serve pieces sends the whole file to the first request: it's taken as it is, and one over 50 MB ends the call, as a request with no response does ([3.2](#32-the-plugin-host-pocket-sync)). A piece RomM answers with a `5xx` or `429` is asked for again, 2 seconds later, up to three times in all, before the game fails. So is one that fails without a response in the rare way that doesn't end the call; a connection refused or cut off ends it, and the next sync starts that game again. A game that fails is logged with the reason and the run carries on with the next; the next sync tries it again.
 2. **Check** size, and the hash when RomM has one, against RomM's file details. A zip is checked by size only: RomM's hash for a zip is over the files inside it, not the zip ([research](research/romm-api.md#game-files)), so each unpacked file is checked against its own hash in step 3.
-3. **Unpack** if needed, and check the unpacked file against `archive_members`. A file from a zip RomM didn't list is checked by the zip's own CRC. A file over 32 MiB inside a zip is skipped, so it's never held in memory.
-4. **Copy to the card** as `<name>.part`, in large sequential writes, then rename to the final name. A game's own `.part` is named `<name>.romm-sync.part`, so it can never be a file of the user's, and a leftover one is known to be the plugin's.
+3. **Unpack** if needed, into `host/tmp/<rom_id>/` beside the zip, a piece at a time, and check the unpacked file against `archive_members`. A file from a zip RomM didn't list is checked by the zip's own CRC.
+4. **Copy to the card** from `host/tmp/` as `<name>.part`, in large sequential writes (1 MiB at a time), then rename to the final name. A game's own `.part` is named `<name>.romm-sync.part`, so it can never be a file of the user's, and a leftover one is known to be the plugin's.
 5. **Record** the file in the manifest (in memory; written when the sync finishes, [7.1](#71-on-the-card)).
-6. **Delete** the game's staged files from `host/tmp/`.
+6. **Delete** `host/tmp/<rom_id>/`, whether the game was copied or not.
 
 Rules:
 
 - No downloading or unpacking on the card, and no hashing there except by Repair.
-- No reading files back from the card to check them. They were verified in `host/` first, so the size after copying is enough.
+- No reading files back from the card to check them. They were verified in `host/` first, so the size after copying is enough: a `.part` that isn't the size checked isn't renamed into place.
 - Removals run before additions to free space.
+- A download that can't be kept in `host/tmp/`, as when the computer's disk is full, stops copying as a full card does: the log says how many games weren't copied and why, and the manifest isn't written ([13](#13-safety-rules), rule 7).
 
 Plugins run on one thread, so downloading and copying take turns rather than overlapping.
 
@@ -528,7 +530,7 @@ Some cores won't play a game without a BIOS file, such as jotego's Neo Geo Pocke
    - **A BIOS file the plugin knows** (`KNOWN` in `plugin/src/bios.rs`: platform, file name and the SHA-1s of the dumps it takes) takes the RomM file with one of those SHA-1s, whatever its name or system; of several, they're the same dump, so the lowest ID. A RomM file with its name but another SHA-1 isn't used: the log names it and says the core isn't known to take it.
    - **A BIOS file the plugin doesn't know** takes the RomM file with the same name, ignoring case, on a RomM system that maps to its platform ([9.1](#91-systems)), read with `GET /api/platforms`. One such file is taken, with or without an MD5. Several with different MD5s skip it with a reason rather than guessing; several identical ones give the lowest ID. When RomM's systems can't be read, the log lists these BIOS files as not copied, and the ones the plugin knows are still copied.
    - **None:** one log line lists every BIOS file RomM has no copy of.
-6. **Copy:** every missing BIOS file is matched to RomM's first, so the log says what RomM lacks, and how many will be copied and how big, before anything is downloaded. Then each is copied as a game is ([9.4](#94-transfer-pipeline)): downloaded whole, checked against RomM's size and MD5, written as `<filename>.romm-sync.part` and renamed into place, then recorded in the manifest's `bios_files` ([7.1](#71-on-the-card)). One over 32 MiB is skipped with a reason. One that fails is logged and the next is copied; a rejected sign-in or a card problem stops the run, before any game is copied. Either way, the log ends the step with how many were copied.
+6. **Copy:** every missing BIOS file is matched to RomM's first, so the log says what RomM lacks, and how many will be copied and how big, before anything is downloaded. Then each is copied as a game is ([9.4](#94-transfer-pipeline)): downloaded into `host/tmp/bios-<firmware_id>/`, checked against RomM's size and MD5, written as `<filename>.romm-sync.part` and renamed into place, then recorded in the manifest's `bios_files` ([7.1](#71-on-the-card)). One that fails is logged and the next is copied; a rejected sign-in, a card problem or a download the computer can't keep stops the run, before any game is copied. Either way, the log ends the step with how many were copied.
 7. **When:** before the first game download ([5.2](#52-sync-now), step 6), even when there are no games to copy. The question asked before removing games counts them with the games, and **Show details** lists them.
 8. **Never removed by a sync:** not when RomM no longer has the file, the core is uninstalled or `copy_bios_files` turns `false`, since a core may still need it. Only Unpair removes the BIOS files the plugin put on the Pocket, and its question counts them ([5.5](#55-options-and-settings)). Pair as new device clears their records ([13](#13-safety-rules), rule 8). Nor does a sync update them: a core takes only the dumps of a BIOS file the plugin knows, whatever RomM's file is called, and RomM's firmware is read only when one is missing. Repair ([5.5](#55-options-and-settings)), unless `copy_bios_files` is `false`, reads back each BIOS file the games need that the plugin put on the Pocket: one whose MD5 isn't the manifest's `md5` is copied again from RomM's file for it (step 5), over the old one, unless it's identical to that file already, which is then recorded. Something the manifest doesn't record at a BIOS file's path counts as on the Pocket, as in step 4, and is recorded when its size and MD5 match RomM's file. Otherwise it's left, as a sync leaves it, with a log line when RomM has a different file for it or no hash of it. RomM's firmware is read whenever one of these needs it. A BIOS file no core needs now isn't checked.
 9. **Permissions:** `firmware.read`, and `platforms.read` for the name match. When RomM refuses the firmware list, the log says copying BIOS files is off, and the games sync as usual.
@@ -703,7 +705,7 @@ Menu ──Exit──► Exit
 ## 14. Performance
 
 - Card writes happen once per game, as large sequential writes. No downloading or unpacking on the card, and no reading back except by Repair.
-- Downloads are pieces of up to 32 MB (under Extism's 50 MB limit), appended to one file in `host/tmp/`. Until pieces come (M3), each file is one request held in memory, and files over 32 MiB are skipped.
+- Downloads are pieces of 32 MiB (under Extism's 50 MB limit), appended to one file in `host/tmp/` and hashed as they come, so a file of any size is copied with at most one piece in memory.
 - The manifest is written once per sync, when it finishes, not per file, and (M4) after each save change.
 - Later syncs fetch only a changed collection and changed games.
 - Saves are hashed on the card, since they're small. Games and BIOS files are hashed on the card only by Repair.

@@ -11,10 +11,6 @@ use crate::choose::{Choice, Unpack};
 use crate::hash::{Fingerprint, same_md5};
 use crate::manifest::{FileRecord, GameRecord, Manifest};
 
-/// The biggest file the plugin downloads, until downloads come in pieces: the biggest Game Boy
-/// Advance cartridge, 32 MiB.
-pub const MAX_DOWNLOAD: u64 = 32 * 1024 * 1024;
-
 /// What to do with a chosen game.
 #[derive(Debug, PartialEq)]
 pub enum Plan {
@@ -40,8 +36,6 @@ pub enum Plan {
     InTheWay,
     /// Skip it: the plugin put this game, which stays on the Pocket, at its path.
     SamePath(u64),
-    /// Skip it: its file is too big to download in one go.
-    TooBig,
     /// Leave it: the manifest records it at this path, outside `Assets/`, which the plugin never
     /// changes (`card::in_assets`).
     NotInAssets(String),
@@ -190,12 +184,8 @@ pub fn plan(
         return changes(game_id, record, choice, manifest, removing, card);
     }
     let taken = taken(game_id, &choice.path, manifest, removing, card);
-    // Adopting copies nothing, so a file too big to download can still be adopted.
     if taken == Some(Plan::InTheWay) && card.reads_back() {
         return adopt(choice, card);
-    }
-    if choice.file.size > MAX_DOWNLOAD {
-        return Plan::TooBig;
     }
     if let Some(skip) = taken {
         return skip;
@@ -227,10 +217,7 @@ fn read_back(file: &FileRecord, choice: &Choice, card: &impl OnCard) -> Option<P
     let Some(at) = AssetPath::new(&file.path) else {
         return Some(Plan::NotInAssets(file.path.clone()));
     };
-    match choice.file.size > MAX_DOWNLOAD {
-        true => Some(Plan::TooBig),
-        false => Some(Plan::Damaged(at)),
-    }
+    Some(Plan::Damaged(at))
 }
 
 /// Repair, finding something the manifest doesn't record at `choice`'s path: whether it's the file
@@ -292,7 +279,6 @@ fn changes(
         return Plan::NotInAssets(file.path.clone());
     };
     match change {
-        Change::Update if romm.size > MAX_DOWNLOAD => Plan::TooBig,
         Change::Update => Plan::Update(at),
         Change::Replace => match taken(game_id, &choice.path, manifest, removing, card) {
             // A replace stopped after copying the new file, before deleting the old one, leaves
@@ -302,7 +288,6 @@ fn changes(
                 not_adopted => not_adopted,
             },
             Some(skip) => skip,
-            None if romm.size > MAX_DOWNLOAD => Plan::TooBig,
             None => Plan::Replace(at),
         },
         Change::Rename => {
@@ -534,8 +519,6 @@ mod tests {
             Plan::Update(at(PATH))
         );
         assert_eq!(plan_on_pocket(&choice(32768), &manifest), Plan::OnPocket);
-        let huge = choice(MAX_DOWNLOAD + 1);
-        assert_eq!(plan_on_pocket(&huge, &manifest), Plan::TooBig);
     }
 
     #[test]
@@ -670,9 +653,9 @@ mod tests {
     }
 
     #[test]
-    fn repair_adopts_a_file_from_a_zip_by_what_romm_listed_in_it_however_big_the_zip() {
+    fn repair_adopts_a_file_from_a_zip_by_what_romm_listed_in_it() {
         let manifest = Manifest::new("c1a2");
-        let mut zipped = test_choice("Tetris (World).zip", MAX_DOWNLOAD + 1, None);
+        let mut zipped = test_choice("Tetris (World).zip", 64 * 1024 * 1024, None);
         zipped.path = PATH.into();
         zipped.unpack = Unpack::Listed(ArchiveMember {
             name: "Tetris (World).gb".into(),
@@ -682,8 +665,8 @@ mod tests {
         let card = FakeCard::with(&[(PATH, GAME)]);
         let plan_with = |card: &FakeCard| plan(12, &zipped, &manifest, &BTreeSet::new(), card);
         assert_eq!(plan_with(&card), Plan::Adopt(PATH.into()));
-        // Nothing to adopt, and too big to copy.
-        assert_eq!(plan_with(&FakeCard::with(&[])), Plan::TooBig);
+        // Nothing to adopt, so it's copied.
+        assert_eq!(plan_with(&FakeCard::with(&[])), Plan::Add);
     }
 
     #[test]
@@ -750,13 +733,5 @@ mod tests {
             plan_with(&FakeCard::with(&[(PATH, GAME)])),
             Plan::Replace(at(PATH))
         );
-    }
-
-    #[test]
-    fn a_file_over_32_mib_is_too_big_for_now() {
-        let manifest = Manifest::new("c1a2");
-        let plan_for = |size| plan_tetris(&choice(size), &manifest, |_| false);
-        assert_eq!(plan_for(MAX_DOWNLOAD), Plan::Add);
-        assert_eq!(plan_for(MAX_DOWNLOAD + 1), Plan::TooBig);
     }
 }

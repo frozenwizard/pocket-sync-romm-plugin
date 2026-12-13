@@ -3,7 +3,7 @@
 
 use std::fmt;
 use std::fs;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, BufWriter, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use extism_pdk::json::error::Category;
@@ -43,6 +43,10 @@ const SERVER_FILE: &str = "server.json";
 
 /// What's added to a game's or BIOS file's name on the card while it's being written.
 const GAME_PART: &str = ".romm-sync.part";
+
+/// How much is written to the card at a time: large sequential writes are what cards are fastest
+/// at (Architecture §14).
+const WRITE_SIZE: usize = 1024 * 1024;
 
 /// The characters FAT32 and exFAT cards can't hold in a file name. Control characters can't be held
 /// either.
@@ -179,6 +183,10 @@ pub enum IoProblem {
     /// Something is already at the path, and RomM Sync never replaces it (Architecture §13, rule
     /// 1).
     Exists,
+    /// What was written isn't the size it should be, as when the file it was copied from changed
+    /// meanwhile, so it wasn't put in place. Checking the size is enough: what it was copied from
+    /// was checked first (Architecture §9.4).
+    WrongSize,
     /// Anything else, with the system's error number when there is one. Inside Pocket Sync the
     /// plugin runs on WASI, so the number is WASI's (29 is an I/O error), not the computer's.
     Other(Option<i32>),
@@ -197,16 +205,21 @@ pub enum FormatProblem {
     BadValue(String),
 }
 
-impl From<io::Error> for FileError {
+impl From<io::Error> for IoProblem {
     fn from(error: io::Error) -> Self {
-        let problem = match error.kind() {
+        match error.kind() {
             ErrorKind::NotFound => IoProblem::NotFound,
             ErrorKind::PermissionDenied => IoProblem::NotAllowed,
             ErrorKind::StorageFull => IoProblem::Full,
             ErrorKind::ReadOnlyFilesystem => IoProblem::ReadOnly,
             _ => IoProblem::Other(error.raw_os_error()),
-        };
-        FileError::Io(problem)
+        }
+    }
+}
+
+impl From<io::Error> for FileError {
+    fn from(error: io::Error) -> Self {
+        FileError::Io(error.into())
     }
 }
 
@@ -484,10 +497,10 @@ impl Card {
     /// Writes `file` as the JSON file `name` in the plugin's folder.
     fn write(&self, name: &str, file: &impl Serialize) -> Result<(), FileError> {
         let path = self.path(name);
-        write_then(&path, ".part", &to_json(file), |part| {
+        let json = to_json(file);
+        write_then(&path, ".part", json.as_slice(), json.len() as u64, |part| {
             fs::rename(part, &path)
-        })?;
-        Ok(())
+        })
     }
 
     /// The JSON file `name` in the plugin's folder, or its backup, `<name>.bak`, when the file is
@@ -522,13 +535,19 @@ impl Card {
     ) -> Result<(), FileError> {
         let path = self.path(name);
         let keep_old = matches!(self.read::<T>(name), Ok(Some(_)));
-        write_then(&path, ".tmp", &to_json(file), |temporary| {
-            if keep_old {
-                fs::rename(&path, self.path(&backup_name(name)))?;
-            }
-            fs::rename(temporary, &path)
-        })?;
-        Ok(())
+        let json = to_json(file);
+        write_then(
+            &path,
+            ".tmp",
+            json.as_slice(),
+            json.len() as u64,
+            |temporary| {
+                if keep_old {
+                    fs::rename(&path, self.path(&backup_name(name)))?;
+                }
+                fs::rename(temporary, &path)
+            },
+        )
     }
 
     /// Deletes the JSON file `name` in the plugin's folder, its backup, `<name>.bak`, and the
@@ -561,12 +580,13 @@ impl Card {
         }
     }
 
-    /// Writes `bytes` as the game or BIOS file at `path`, from the card's root, creating its folder.
-    /// It goes to `<path>.romm-sync.part` first, then is renamed, so a card pulled out mid-write
-    /// never holds half a game. The name is RomM Sync's own, so a file of the user's is never truncated or
+    /// Writes `contents`, such as a game checked in `host/tmp/`, as the game or BIOS file at `path`,
+    /// from the card's root, creating its folder. It goes to `<path>.romm-sync.part` first, and is
+    /// renamed only once all `size` bytes are written, so a card pulled out mid-write never holds
+    /// half a game. The name is RomM Sync's own, so a file of the user's is never truncated or
     /// deleted for it, and a leftover one is known to be the plugin's. Anything already at `path`,
     /// even another game the plugin put there, is never replaced: that's `IoProblem::Exists`.
-    pub fn write_game(&self, path: &str, bytes: &[u8]) -> Result<(), FileError> {
+    pub fn write_game(&self, path: &str, contents: impl Read, size: u64) -> Result<(), FileError> {
         let path = self.root.join(path);
         let exists = FileError::Io(IoProblem::Exists);
         // Checked before writing, so nothing is written in vain, and again before the rename,
@@ -575,7 +595,7 @@ impl Card {
             return Err(exists);
         }
         let mut taken = false;
-        let written = write_then(&path, GAME_PART, bytes, |part| {
+        let written = write_then(&path, GAME_PART, contents, size, |part| {
             taken = is_there(&path);
             match taken {
                 true => Err(ErrorKind::AlreadyExists.into()),
@@ -584,17 +604,24 @@ impl Card {
         });
         match written {
             Err(_) if taken => Err(exists),
-            written => Ok(written?),
+            written => written,
         }
     }
 
-    /// Writes `bytes` over the managed game at `path`, whose file in RomM changed. It goes to
-    /// `<path>.romm-sync.part` first, then is renamed over the old file, so a card pulled out
-    /// mid-write never holds half a game. The error says why it can't be written.
-    pub fn update_managed(&self, path: &AssetPath, bytes: &[u8]) -> Result<(), FileError> {
+    /// Writes `contents` over the managed game at `path`, whose file in RomM changed. It goes to
+    /// `<path>.romm-sync.part` first, and is renamed over the old file only once all `size` bytes
+    /// are written, so a card pulled out mid-write never holds half a game. The error says why it
+    /// can't be written.
+    pub fn update_managed(
+        &self,
+        path: &AssetPath,
+        contents: impl Read,
+        size: u64,
+    ) -> Result<(), FileError> {
         let path = self.root.join(path.as_str());
-        write_then(&path, GAME_PART, bytes, |part| fs::rename(part, &path))?;
-        Ok(())
+        write_then(&path, GAME_PART, contents, size, |part| {
+            fs::rename(part, &path)
+        })
     }
 
     /// Renames the managed game at `from` to `to`, its file's new name in RomM, never replacing
@@ -805,20 +832,26 @@ fn backup_name(name: &str) -> String {
     format!("{name}.bak")
 }
 
-/// Writes `bytes` beside `path`, under its name with `suffix` added, creating the folder, then has
-/// `place` put that file in place, so a card pulled out mid-write never holds half a file under the
-/// real name. When either step fails, the file written is deleted.
+/// Writes `contents`, which should be `size` bytes, beside `path`, under its name with `suffix`
+/// added, creating the folder, then has `place` put that file in place, so a card pulled out
+/// mid-write never holds half a file under the real name. A file of another size isn't put in
+/// place: that's `IoProblem::WrongSize`. When any step fails, the file written is deleted.
 fn write_then(
     path: &Path,
     suffix: &str,
-    bytes: &[u8],
+    contents: impl Read,
+    size: u64,
     place: impl FnOnce(&Path) -> io::Result<()>,
-) -> io::Result<()> {
+) -> Result<(), FileError> {
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder)?;
     }
     let written_to = with_suffix(path, suffix);
-    let written = write_and_sync(&written_to, bytes).and_then(|()| place(&written_to));
+    let written = match write_and_sync(&written_to, contents) {
+        Ok(written) if written == size => place(&written_to).map_err(FileError::from),
+        Ok(_) => Err(FileError::Io(IoProblem::WrongSize)),
+        Err(error) => Err(error.into()),
+    };
     if written.is_err() {
         // Best effort. One left behind is deleted when the next run starts, or replaced by the
         // next write.
@@ -834,10 +867,14 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     name.into()
 }
 
-fn write_and_sync(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = fs::File::create(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
+/// Writes all of `contents` to a new file at `path`, `WRITE_SIZE` at a time, waits until it's on
+/// the disk or card, and returns how many bytes it wrote.
+fn write_and_sync(path: &Path, mut contents: impl Read) -> io::Result<u64> {
+    let mut file = BufWriter::with_capacity(WRITE_SIZE, fs::File::create(path)?);
+    let written = io::copy(&mut contents, &mut file)?;
+    let file = file.into_inner().map_err(|error| error.into_error())?;
+    file.sync_all()?;
+    Ok(written)
 }
 
 /// An empty folder set up like a Pocket's card, deleted when dropped.
@@ -1258,7 +1295,7 @@ mod tests {
         let card = Card::new(root.path());
         let path = "Assets/gb/common/Tetris (World).gb";
         assert!(!card.has(path));
-        card.write_game(path, b"the game").unwrap();
+        card.write_game(path, &b"the game"[..], 8).unwrap();
         assert!(card.has(path));
         assert_eq!(fs::read(root.path().join(path)).unwrap(), b"the game");
         assert!(!card.has("Assets/gb/common/Tetris (World).gb.romm-sync.part"));
@@ -1268,16 +1305,31 @@ mod tests {
     const TETRIS: &str = "Assets/gb/common/Tetris (World).gb";
 
     #[test]
+    fn a_game_that_isnt_the_size_it_should_be_isnt_put_in_place() {
+        let root = test_card();
+        let card = Card::new(root.path());
+        let wrong_size = Err(FileError::Io(IoProblem::WrongSize));
+        assert_eq!(card.write_game(TETRIS, &b"the game"[..], 9), wrong_size);
+        assert!(!card.has(TETRIS));
+        assert!(!card.has(&format!("{TETRIS}{GAME_PART}")));
+        card.write_game(TETRIS, &b"the game"[..], 8).unwrap();
+        let tetris = AssetPath::new(TETRIS).unwrap();
+        let cut_off = card.update_managed(&tetris, &b"the fixed"[..], 14);
+        assert_eq!(cut_off, wrong_size);
+        assert_eq!(fs::read(root.path().join(TETRIS)).unwrap(), b"the game");
+    }
+
+    #[test]
     fn a_game_never_replaces_anything_at_its_path() {
         let root = test_card();
         let card = Card::new(root.path());
         test_json::write_text(&root.path().join(TETRIS), "the user's own");
         let exists = Err(FileError::Io(IoProblem::Exists));
-        assert_eq!(card.write_game(TETRIS, b"the game"), exists);
+        assert_eq!(card.write_game(TETRIS, &b"the game"[..], 8), exists);
         // Not even a game the plugin put there itself.
         let other = "Assets/gb/common/Other.gb";
-        card.write_game(other, b"one game").unwrap();
-        assert_eq!(card.write_game(other, b"another game"), exists);
+        card.write_game(other, &b"one game"[..], 8).unwrap();
+        assert_eq!(card.write_game(other, &b"another game"[..], 12), exists);
         assert_eq!(fs::read(root.path().join(other)).unwrap(), b"one game");
         let part = format!("{other}{GAME_PART}");
         assert!(!card.has(&part));
@@ -1349,9 +1401,10 @@ mod tests {
     fn an_updated_game_replaces_its_old_file_whole() {
         let root = test_card();
         let card = Card::new(root.path());
-        card.write_game(TETRIS, b"the game").unwrap();
+        card.write_game(TETRIS, &b"the game"[..], 8).unwrap();
         let tetris = AssetPath::new(TETRIS).unwrap();
-        card.update_managed(&tetris, b"the fixed game").unwrap();
+        card.update_managed(&tetris, &b"the fixed game"[..], 14)
+            .unwrap();
         assert_eq!(
             fs::read(root.path().join(TETRIS)).unwrap(),
             b"the fixed game"
@@ -1363,7 +1416,7 @@ mod tests {
     fn a_renamed_game_never_replaces_anything_and_its_saves_follow_it() {
         let root = test_card();
         let card = Card::new(root.path());
-        card.write_game(TETRIS, b"the game").unwrap();
+        card.write_game(TETRIS, &b"the game"[..], 8).unwrap();
         let (from, to) = (
             AssetPath::new(TETRIS).unwrap(),
             AssetPath::new("Assets/gb/common/Tetris (World) (Rev 1).gb").unwrap(),
@@ -1406,7 +1459,7 @@ mod tests {
     fn a_managed_file_is_deleted_by_its_path_whatever_it_holds_now() {
         let root = test_card();
         let card = Card::new(root.path());
-        card.write_game(TETRIS, b"the game").unwrap();
+        card.write_game(TETRIS, &b"the game"[..], 8).unwrap();
         fs::write(root.path().join(TETRIS), b"a patched game").unwrap();
         assert_eq!(card.delete_managed(TETRIS), Ok(Deletion::Deleted));
         assert!(!card.has(TETRIS));
@@ -1440,7 +1493,7 @@ mod tests {
     fn a_file_is_read_back_for_its_md5_only_when_its_size_matches() {
         let root = test_card();
         let card = Card::new(root.path());
-        card.write_game(TETRIS, b"the game").unwrap();
+        card.write_game(TETRIS, &b"the game"[..], 8).unwrap();
         let md5 = card.md5_if_size(TETRIS, 8).unwrap();
         assert_eq!(md5, Some(hash::md5(b"the game")));
         assert_eq!(card.md5_if_size(TETRIS, 9), Ok(None));
@@ -1455,7 +1508,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let root = test_card();
         let card = Card::new(root.path());
-        card.write_game(TETRIS, b"the game").unwrap();
+        card.write_game(TETRIS, &b"the game"[..], 8).unwrap();
         let folder = root.path().join("Assets/gb/common");
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
         let deleted = card.delete_managed(TETRIS);

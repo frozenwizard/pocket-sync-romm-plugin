@@ -541,27 +541,26 @@ pub fn collection_games(
     }
 }
 
-/// File `file_id` of game `game_id`, named `file_name`, whole, or `None` when RomM has no such
-/// file, as when it changed after the game list was read. It must fit in one response, which
-/// Extism limits to 50 MB.
-pub fn download_file(
-    pocket_sync: &mut impl PocketSync,
+/// A file to download from RomM in pieces: one of a game's files, or a firmware file. Made by
+/// `game_file` and `firmware_file`, downloaded with `download_piece`.
+pub struct Download(Request);
+
+/// File `file_id` of game `game_id`, named `file_name`. Asked for with its own ID alone, RomM's
+/// nginx serves the file itself, so `Range` works (docs/research/romm-api.md, Game files).
+pub fn game_file(
     base: &BaseUrl,
     sign_in: &SignIn,
     game_id: u64,
     file_id: u64,
     file_name: &str,
-) -> Result<Option<Vec<u8>>, ListError> {
+) -> Download {
     let game_id = game_id.to_string();
     let file_ids = file_id.to_string();
     let url = base.api_with_query(
         &["roms", &game_id, "content", file_name],
         &[("file_ids", &file_ids)],
     );
-    download(
-        pocket_sync,
-        &Request::get(url).with_bearer(sign_in.api_key()),
-    )
+    Download(Request::get(url).with_bearer(sign_in.api_key()))
 }
 
 /// Every firmware file in RomM that `sign_in`'s user can see, on every system.
@@ -584,33 +583,49 @@ pub fn systems(
     get_list(pocket_sync, &request)
 }
 
-/// Firmware file `firmware`, whole, or `None` when RomM no longer has it. It must fit in one
-/// response, which Extism limits to 50 MB.
-pub fn download_firmware(
-    pocket_sync: &mut impl PocketSync,
-    base: &BaseUrl,
-    sign_in: &SignIn,
-    firmware: &Firmware,
-) -> Result<Option<Vec<u8>>, ListError> {
+/// Firmware file `firmware`.
+pub fn firmware_file(base: &BaseUrl, sign_in: &SignIn, firmware: &Firmware) -> Download {
     let id = firmware.id.to_string();
     let url = base.api(&["firmware", &id, "content", &firmware.file_name]);
-    download(
-        pocket_sync,
-        &Request::get(url).with_bearer(sign_in.api_key()),
-    )
+    Download(Request::get(url).with_bearer(sign_in.api_key()))
 }
 
-/// The file `request` downloads, whole, or `None` when RomM has no such file.
-fn download(
+/// What RomM sent for a piece of a file.
+#[derive(Debug, PartialEq)]
+pub enum Piece {
+    /// The bytes asked for, or fewer when the file ends first: `206`.
+    Part(Vec<u8>),
+    /// The whole file, from a server that doesn't serve pieces: `200`.
+    Whole(Vec<u8>),
+    /// Nothing: the file ends before the first byte asked for: `416`.
+    PastEnd,
+    /// RomM has no such file, as when it changed after the game list was read: `404`.
+    Gone,
+}
+
+/// The `length` bytes, at least 1, of `download`'s file from byte `start`, asked for with `Range`.
+/// Extism limits a response to 50 MB, so `length` must be under that. A server that doesn't serve
+/// pieces sends the whole file, which must be under it too, or the call ends.
+pub fn download_piece(
     pocket_sync: &mut impl PocketSync,
-    request: &Request,
-) -> Result<Option<Vec<u8>>, ListError> {
-    let response = send(pocket_sync, request)?;
+    download: &Download,
+    start: u64,
+    length: u64,
+) -> Result<Piece, ListError> {
+    let mut request = download.0.clone();
+    // `Range` counts bytes from 0, and names the last one.
+    let last = start + length - 1;
+    request
+        .headers
+        .push(("Range", format!("bytes={start}-{last}")));
+    let response = send(pocket_sync, &request)?;
     match response.status {
-        200 => Ok(Some(response.body)),
+        206 => Ok(Piece::Part(response.body)),
+        200 => Ok(Piece::Whole(response.body)),
         401 => Err(ListError::Rejected),
         403 => Err(ListError::NotAllowed),
-        404 => Ok(None),
+        404 => Ok(Piece::Gone),
+        416 => Ok(Piece::PastEnd),
         status => Err(RequestError::Unexpected(status).into()),
     }
 }
@@ -1048,39 +1063,45 @@ mod tests {
     const TETRIS_FILE: &str =
         "https://romm.example.com/api/roms/12/content/Tetris%20(World)%23%3F.gb?file_ids=31";
 
-    fn download(status: u16, body: &str) -> (Result<Option<Vec<u8>>, ListError>, FakePocketSync) {
+    /// Asks RomM, answering with `status` and `body`, for bytes 4 to 7 of Tetris's file.
+    fn piece(status: u16, body: &str) -> (Result<Piece, ListError>, FakePocketSync) {
         let mut pocket_sync = FakePocketSync::default();
         pocket_sync.respond("GET", TETRIS_FILE, status, body);
-        let downloaded = download_file(
-            &mut pocket_sync,
+        let download = game_file(
             &base("https://romm.example.com"),
             &test_sign_in("rmm_secret"),
             12,
             31,
             "Tetris (World)#?.gb",
         );
-        (downloaded, pocket_sync)
+        let piece = download_piece(&mut pocket_sync, &download, 4, 4);
+        (piece, pocket_sync)
     }
 
     #[test]
-    fn a_games_file_is_downloaded_whole_with_the_sign_in() {
-        let (downloaded, pocket_sync) = download(200, "the game");
-        assert_eq!(downloaded, Ok(Some(b"the game".to_vec())));
+    fn a_piece_of_a_games_file_is_asked_for_with_range_and_the_sign_in() {
+        let (piece, pocket_sync) = piece(206, "me B");
+        assert_eq!(piece, Ok(Piece::Part(b"me B".to_vec())));
         assert_eq!(
             pocket_sync.sent[0].headers,
-            [("Authorization", "Bearer rmm_secret".to_string())]
+            [
+                ("Authorization", "Bearer rmm_secret".to_string()),
+                ("Range", "bytes=4-7".to_string())
+            ]
         );
     }
 
     #[test]
-    fn romm_may_refuse_a_download() {
+    fn romm_may_send_the_whole_file_or_refuse_a_piece() {
         for (status, answer) in [
+            (200, Ok(Piece::Whole(b"{}".to_vec()))),
             (401, Err(ListError::Rejected)),
             (403, Err(ListError::NotAllowed)),
-            (404, Ok(None)),
+            (404, Ok(Piece::Gone)),
+            (416, Ok(Piece::PastEnd)),
             (500, Err(ListError::Request(RequestError::Unexpected(500)))),
         ] {
-            assert_eq!(download(status, "{}").0, answer, "{status}");
+            assert_eq!(piece(status, "{}").0, answer, "{status}");
         }
     }
 
@@ -1138,12 +1159,11 @@ mod tests {
     }
 
     #[test]
-    fn a_firmware_file_is_downloaded_whole_under_its_escaped_name() {
+    fn a_firmware_file_is_downloaded_under_its_escaped_name() {
         let mut pocket_sync = FakePocketSync::default();
         // `[` and `]` are allowed in a path segment, so they aren't escaped.
         let url = "https://romm.example.com/api/firmware/9/content/[BIOS]%20NGP%20%23%3F.bin";
-        pocket_sync.respond("GET", url, 200, "the BIOS");
-        pocket_sync.respond("GET", url, 404, "{}");
+        pocket_sync.respond("GET", url, 206, "the BIOS");
         let file = Firmware {
             id: 9,
             platform_id: 3,
@@ -1154,11 +1174,16 @@ mod tests {
             missing_from_fs: false,
         };
         let base = base("https://romm.example.com");
-        let sign_in = test_sign_in("rmm_secret");
-        let downloaded = download_firmware(&mut pocket_sync, &base, &sign_in, &file);
-        assert_eq!(downloaded, Ok(Some(b"the BIOS".to_vec())));
-        let downloaded = download_firmware(&mut pocket_sync, &base, &sign_in, &file);
-        assert_eq!(downloaded, Ok(None));
+        let download = firmware_file(&base, &test_sign_in("rmm_secret"), &file);
+        let piece = download_piece(&mut pocket_sync, &download, 0, 32);
+        assert_eq!(piece, Ok(Piece::Part(b"the BIOS".to_vec())));
+        assert_eq!(
+            pocket_sync.sent[0].headers,
+            [
+                ("Authorization", "Bearer rmm_secret".to_string()),
+                ("Range", "bytes=0-31".to_string())
+            ]
+        );
     }
 
     #[test]
