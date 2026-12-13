@@ -100,6 +100,23 @@ pub struct RommFile {
     pub md5: Option<String>,
 }
 
+impl Choice {
+    /// The same choice, going to `folder` instead: the folder a game already on the Pocket is in.
+    /// A game stays there even when a core that comes first for its system was installed since,
+    /// which would put it in another platform's folder now (Architecture §9.5, step 1).
+    pub fn in_folder(mut self, folder: &str) -> Choice {
+        let moved = |path: &str| {
+            let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
+            format!("{folder}/{name}")
+        };
+        self.path = moved(&self.path);
+        if let Unpack::Unlisted { stem, .. } = &mut self.unpack {
+            *stem = moved(stem);
+        }
+        self
+    }
+}
+
 impl RommFile {
     /// Whether it's a zip, whose hash in RomM isn't the zip's own.
     pub fn is_zip(&self) -> bool {
@@ -153,19 +170,23 @@ enum Origin<'a> {
 
 /// Each game's file and where it goes on the Pocket, or why it's skipped, in the order of `games`.
 /// `region_order` is RomM's, most wanted first. With `unzip_unlisted`, a zip RomM didn't list the
-/// contents of is chosen too, to look inside once downloaded. Of two games that would go to the same
-/// path, the first keeps it: the card doesn't tell capitals from small letters, so neither does the
-/// check.
+/// contents of is chosen too, to look inside once downloaded. `recorded` gives the RomM file the
+/// manifest records for a game already on the Pocket: while it's still one the game could use,
+/// it's kept, so a better region added to RomM doesn't replace it (Architecture §9.3). Of two games
+/// that would go to the same path, the first keeps it: the card doesn't tell capitals from small
+/// letters, so neither does the check.
 pub fn choose(
     games: &[Game],
     platforms: &Platforms,
     region_order: &[String],
     unzip_unlisted: bool,
+    recorded: impl Fn(u64) -> Option<u64>,
 ) -> Vec<Result<Choice, Skip>> {
     let mut claimed = HashMap::<String, String>::new();
     let mut chosen = Vec::new();
     for game in games {
-        let chosen_one = choose_one(game, platforms, region_order, unzip_unlisted);
+        let recorded = recorded(game.id);
+        let chosen_one = choose_one(game, platforms, region_order, unzip_unlisted, recorded);
         let choice = chosen_one.and_then(|choice| match claimed.get(&choice.path.to_lowercase()) {
             Some(first) => Err(Skip::SamePath(first.clone())),
             None => {
@@ -178,12 +199,14 @@ pub fn choose(
     chosen
 }
 
-/// `game`'s file and where it goes, or why it's skipped.
+/// `game`'s file and where it goes, or why it's skipped. `recorded` is the RomM file the manifest
+/// records for it, kept while it's one of the candidates.
 fn choose_one(
     game: &Game,
     platforms: &Platforms,
     region_order: &[String],
     unzip_unlisted: bool,
+    recorded: Option<u64>,
 ) -> Result<Choice, Skip> {
     if game.is_physical {
         return Err(Skip::Physical);
@@ -237,6 +260,13 @@ fn choose_one(
                 }
             }
         }
+    }
+    if let Some(recorded) = recorded
+        && candidates
+            .iter()
+            .any(|candidate| candidate.file.id == recorded)
+    {
+        candidates.retain(|candidate| candidate.file.id == recorded);
     }
     let candidate = match candidates.len() {
         0 if unlisted_zip => return Err(Skip::ZipNotListed),
@@ -517,7 +547,7 @@ mod tests {
     }
 
     fn choose_for(game: Game) -> Result<Choice, Skip> {
-        choose(&[game], &platforms(), &region_order(), false).remove(0)
+        choose(&[game], &platforms(), &region_order(), false, |_| None).remove(0)
     }
 
     fn path(chosen: Result<Choice, Skip>) -> Result<String, Skip> {
@@ -582,7 +612,7 @@ mod tests {
     fn a_zip_without_its_contents_listed_is_chosen_to_look_inside_when_the_setting_says_so() {
         let zip = file(5, "Metroid Fusion (USA).zip");
         let metroid = game("Metroid", "gba", vec![zip]);
-        let chosen = choose(&[metroid], &platforms(), &region_order(), true).remove(0);
+        let chosen = choose(&[metroid], &platforms(), &region_order(), true, |_| None).remove(0);
         let chosen = chosen.unwrap();
         assert_eq!(chosen.path, "Assets/gba/common/Metroid Fusion (USA).gba");
         let unpack = Unpack::Unlisted {
@@ -655,7 +685,13 @@ mod tests {
     fn of_two_games_with_the_same_path_the_first_keeps_it() {
         let first = game("Tetris", "gb", vec![file(1, "Tetris.gb")]);
         let second = game("Tetris DX", "gb", vec![file(2, "TETRIS.GB")]);
-        let chosen = choose(&[first, second], &platforms(), &region_order(), false);
+        let chosen = choose(
+            &[first, second],
+            &platforms(),
+            &region_order(),
+            false,
+            |_| None,
+        );
         assert!(chosen[0].is_ok());
         assert_eq!(chosen[1], Err(Skip::SamePath("Tetris".into())));
     }
@@ -703,8 +739,35 @@ mod tests {
     fn the_region_order_is_read_whatever_its_capitals() {
         let files = vec![file(1, "Tetris (Europe).gb"), file(2, "Tetris (USA).gb")];
         let order = ["EU".to_string(), "US".into()];
-        let chosen = choose(&[game("Tetris", "gb", files)], &platforms(), &order, false).remove(0);
-        assert_eq!(chosen.unwrap().file.id, 1);
+        let chosen = choose(
+            &[game("Tetris", "gb", files)],
+            &platforms(),
+            &order,
+            false,
+            |_| None,
+        );
+        assert_eq!(chosen[0].as_ref().unwrap().file.id, 1);
+    }
+
+    #[test]
+    fn the_file_a_game_on_the_pocket_was_copied_from_is_kept_while_it_can_be() {
+        let chosen_with = |recorded: Option<u64>| {
+            let files = vec![file(1, "Tetris (Europe).gb"), file(2, "Tetris (USA).gb")];
+            let tetris = game("Tetris", "gb", files);
+            let recorded = move |_| recorded;
+            choose(&[tetris], &platforms(), &region_order(), false, recorded).remove(0)
+        };
+        assert_eq!(chosen_with(None).unwrap().file.id, 2);
+        assert_eq!(chosen_with(Some(1)).unwrap().file.id, 1);
+        // RomM no longer has it, or the game's cores no longer take it.
+        assert_eq!(chosen_with(Some(9)).unwrap().file.id, 2);
+    }
+
+    #[test]
+    fn a_choice_can_go_to_the_folder_its_game_is_already_in() {
+        let tetris = game("Tetris", "gb", vec![file(31, "Tetris (World).gb")]);
+        let moved = choose_for(tetris).unwrap().in_folder("Assets/gbc/common");
+        assert_eq!(moved.path, "Assets/gbc/common/Tetris (World).gb");
     }
 
     #[test]

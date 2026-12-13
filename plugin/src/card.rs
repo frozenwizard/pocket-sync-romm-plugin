@@ -18,6 +18,9 @@ mod cores;
 
 pub use cores::{BiosFile, Core, Extensions, UnreadableCore};
 
+/// The folder the Pocket's cores write saves to, mirroring `Assets/`.
+const SAVES: &str = "Saves";
+
 /// The Pocket's folder of cores.
 const CORES: &str = "Cores";
 
@@ -234,6 +237,54 @@ pub enum Deletion {
     /// Nothing was touched: the path isn't in `Assets/`, so it can't be one of the plugin's files,
     /// whatever a damaged or hand-edited manifest says (`in_assets`).
     NotInAssets,
+}
+
+/// What `Card::move_save` found.
+#[derive(Debug, PartialEq)]
+pub enum SaveMove {
+    /// The save, now under the game's new name.
+    Moved,
+    /// Nothing to move: the game hasn't been played, its core keeps saves elsewhere, or the save's
+    /// name doesn't change, as when only the game's extension does.
+    NothingToMove,
+    /// Something is already at the save's new name, so the save stays where it was. Nothing is
+    /// ever replaced.
+    InTheWay,
+}
+
+/// A path from the card's root in `Assets/`, where the plugin puts games and BIOS files, checked
+/// with `in_assets`. Only a managed file at one is replaced or renamed, so a damaged or
+/// hand-edited manifest can't make the plugin change a file anywhere else.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AssetPath(String);
+
+impl AssetPath {
+    /// `path`, or `None` when it isn't in `Assets/` or climbs out of it.
+    pub fn new(path: &str) -> Option<Self> {
+        in_assets(path).then(|| AssetPath(path.into()))
+    }
+
+    /// The path, from the card's root.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The folder it's in, such as `Assets/gb/common`.
+    pub fn folder(&self) -> &str {
+        self.0.rsplit_once('/').map_or("", |(folder, _)| folder)
+    }
+
+    /// Where the Pocket's cores keep this game's save with `extension`, such as `sav`: the same
+    /// place in `Saves/`, named after the game without its extension (Architecture §10.1).
+    pub fn save(&self, extension: &str) -> String {
+        let in_assets = &self.0[ASSETS.len() + 1..];
+        let (folder, name) = in_assets.rsplit_once('/').unwrap_or(("", in_assets));
+        let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+        match folder {
+            "" => format!("{SAVES}/{stem}.{extension}"),
+            folder => format!("{SAVES}/{folder}/{stem}.{extension}"),
+        }
+    }
 }
 
 /// Why `Card::read_with_backup` read neither a file nor its backup, naming the one to fix.
@@ -536,6 +587,52 @@ impl Card {
         }
     }
 
+    /// Writes `bytes` over the managed game at `path`, whose file in RomM changed. It goes to
+    /// `<path>.romm-sync.part` first, then is renamed over the old file, so a card pulled out
+    /// mid-write never holds half a game. The error says why it can't be written.
+    pub fn update_managed(&self, path: &AssetPath, bytes: &[u8]) -> Result<(), FileError> {
+        let path = self.root.join(path.as_str());
+        write_then(&path, GAME_PART, bytes, |part| fs::rename(part, &path))?;
+        Ok(())
+    }
+
+    /// Renames the managed game at `from` to `to`, its file's new name in RomM, never replacing
+    /// anything at `to`: that's `IoProblem::Exists`. The error says why it can't be renamed.
+    pub fn rename_managed(&self, from: &AssetPath, to: &AssetPath) -> Result<(), FileError> {
+        let to = self.root.join(to.as_str());
+        if is_there(&to) {
+            return Err(FileError::Io(IoProblem::Exists));
+        }
+        fs::rename(self.root.join(from.as_str()), to)?;
+        Ok(())
+    }
+
+    /// Moves the save with `extension` of the game renamed from `from` to `to`, so the Pocket's core
+    /// still finds it (Architecture §9.3). The save is the core's, not the plugin's: it's moved
+    /// only when nothing is at its new name, and never replaced or deleted (§13, rules 1 and 6).
+    /// The error says why it can't be moved.
+    pub fn move_save(
+        &self,
+        from: &AssetPath,
+        to: &AssetPath,
+        extension: &str,
+    ) -> Result<SaveMove, FileError> {
+        let (from, to) = (from.save(extension), to.save(extension));
+        // Otherwise the save itself would be in the way of its own new name.
+        if same_path(&from, &to) {
+            return Ok(SaveMove::NothingToMove);
+        }
+        let (from, to) = (self.root.join(from), self.root.join(to));
+        if !is_there(&from) {
+            return Ok(SaveMove::NothingToMove);
+        }
+        if is_there(&to) {
+            return Ok(SaveMove::InTheWay);
+        }
+        fs::rename(from, to)?;
+        Ok(SaveMove::Moved)
+    }
+
     /// Whether anything is at `path`, from the card's root, such as `Assets/gb/common/Tetris.gb`.
     pub fn has(&self, path: &str) -> bool {
         is_there(&self.root.join(path))
@@ -585,6 +682,16 @@ pub fn in_assets(path: &str) -> bool {
         && !path.contains('\\')
         && path.len() > ASSETS.len() + 1
         && parts.all(|part| !matches!(part, "" | "." | ".."))
+}
+
+/// Whether paths `a` and `b` name the same file on the card. FAT32 and exFAT don't tell capitals
+/// from small letters: they compare names upper-cased, a character at a time, so a word-final `ς`
+/// and `σ` match as well. Compared without allocating, since Sync now does it for every game.
+pub fn same_path(a: &str, b: &str) -> bool {
+    fn folded(text: &str) -> impl Iterator<Item = char> + '_ {
+        text.chars().flat_map(char::to_uppercase)
+    }
+    folded(a).eq(folded(b))
 }
 
 /// Whether anything is at `path`, a link included, without following it.
@@ -1192,6 +1299,86 @@ mod tests {
             assert_eq!(card.delete_managed(path), Ok(Deletion::NotInAssets));
         }
         assert!(card.path(DEVICE_FILE).is_file());
+    }
+
+    #[test]
+    fn a_games_save_is_beside_it_in_saves_named_after_it() {
+        let tetris = AssetPath::new(TETRIS).unwrap();
+        assert_eq!(tetris.save("sav"), "Saves/gb/common/Tetris (World).sav");
+        assert_eq!(tetris.folder(), "Assets/gb/common");
+        let dotted = AssetPath::new("Assets/gba/common/Mr. Driller 2 (Japan).gba").unwrap();
+        assert_eq!(
+            dotted.save("rtc"),
+            "Saves/gba/common/Mr. Driller 2 (Japan).rtc"
+        );
+        assert_eq!(AssetPath::new("romm-sync/device.json"), None);
+    }
+
+    #[test]
+    fn paths_are_compared_as_the_card_compares_names() {
+        assert!(same_path(TETRIS, "assets/GB/common/TETRIS (world).GB"));
+        assert!(same_path(
+            "Assets/gba/common/ΟΔΥΣΣΕΥΣ.gba",
+            "Assets/gba/common/οδυσσευς.gba"
+        ));
+        assert!(!same_path(TETRIS, "Assets/gb/common/Tetris (World).gbc"));
+    }
+
+    #[test]
+    fn an_updated_game_replaces_its_old_file_whole() {
+        let root = test_card();
+        let card = Card::new(root.path());
+        card.write_game(TETRIS, b"the game").unwrap();
+        let tetris = AssetPath::new(TETRIS).unwrap();
+        card.update_managed(&tetris, b"the fixed game").unwrap();
+        assert_eq!(
+            fs::read(root.path().join(TETRIS)).unwrap(),
+            b"the fixed game"
+        );
+        assert!(!card.has(&format!("{TETRIS}{GAME_PART}")));
+    }
+
+    #[test]
+    fn a_renamed_game_never_replaces_anything_and_its_saves_follow_it() {
+        let root = test_card();
+        let card = Card::new(root.path());
+        card.write_game(TETRIS, b"the game").unwrap();
+        let (from, to) = (
+            AssetPath::new(TETRIS).unwrap(),
+            AssetPath::new("Assets/gb/common/Tetris (World) (Rev 1).gb").unwrap(),
+        );
+        test_json::write_text(&root.path().join(to.as_str()), "the user's own");
+        let exists = Err(FileError::Io(IoProblem::Exists));
+        assert_eq!(card.rename_managed(&from, &to), exists);
+        assert!(card.has(TETRIS));
+        fs::remove_file(root.path().join(to.as_str())).unwrap();
+        card.rename_managed(&from, &to).unwrap();
+        assert!(!card.has(TETRIS));
+        assert_eq!(
+            fs::read(root.path().join(to.as_str())).unwrap(),
+            b"the game"
+        );
+
+        let (back, saved) = (to, from);
+        test_json::write_text(&root.path().join(back.save("sav")), "progress");
+        assert_eq!(
+            card.move_save(&back, &saved, "rtc"),
+            Ok(SaveMove::NothingToMove)
+        );
+        test_json::write_text(&root.path().join(saved.save("sav")), "other progress");
+        assert_eq!(card.move_save(&back, &saved, "sav"), Ok(SaveMove::InTheWay));
+        fs::remove_file(root.path().join(saved.save("sav"))).unwrap();
+        assert_eq!(card.move_save(&back, &saved, "sav"), Ok(SaveMove::Moved));
+        let moved = fs::read_to_string(root.path().join(saved.save("sav"))).unwrap();
+        assert_eq!(moved, "progress");
+        assert!(!card.has(&back.save("sav")));
+        // Only the game's extension changes, so its save keeps its name.
+        let gbc = AssetPath::new("Assets/gb/common/Tetris (World).gbc").unwrap();
+        assert_eq!(
+            card.move_save(&saved, &gbc, "sav"),
+            Ok(SaveMove::NothingToMove)
+        );
+        assert!(card.has(&saved.save("sav")));
     }
 
     #[test]

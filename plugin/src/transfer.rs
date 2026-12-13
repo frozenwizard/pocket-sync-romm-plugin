@@ -7,7 +7,7 @@ use std::io::{Cursor, Read};
 use zip::ZipArchive;
 use zip::result::ZipError;
 
-use crate::card::{BiosFile, Card, FileError, IoProblem};
+use crate::card::{AssetPath, BiosFile, Card, FileError, IoProblem};
 use crate::choose::{self, Choice, Unpack};
 use crate::hash::{md5, same_md5};
 use crate::manifest::{BiosRecord, FileRecord, GameRecord, Source};
@@ -71,9 +71,20 @@ impl From<GameError> for CopyError {
     }
 }
 
-/// Copies `game`, chosen as `choice`, onto the Pocket, and returns its record for the manifest.
-/// `added_at` is when it was first put on the Pocket. Nothing is written to the card until the
-/// file is checked.
+/// Where `copy_game` puts a game's copy, and what it records it as.
+pub struct Destination<'a> {
+    /// The managed file it's written over, keeping that file's path: an update. `None` for a new
+    /// copy at the choice's path, where nothing may be.
+    pub over: Option<&'a AssetPath>,
+    /// The Pocket platform it's recorded for: the one whose folder it's in, which for a game already
+    /// on the Pocket may not be the choice's (Architecture §9.5, step 1).
+    pub platform: &'a str,
+    /// When it was first put on the Pocket, as RFC 3339.
+    pub added_at: &'a str,
+}
+
+/// Copies `game`, chosen as `choice`, onto the Pocket as `destination` says, and returns its record
+/// for the manifest. Nothing is written to the card until the file is checked.
 pub fn copy_game(
     pocket_sync: &mut impl PocketSync,
     base: &BaseUrl,
@@ -81,7 +92,7 @@ pub fn copy_game(
     card: &Card,
     game: &Game,
     choice: &Choice,
-    added_at: &str,
+    destination: &Destination,
 ) -> Result<GameRecord, CopyError> {
     let file = &choice.file;
     let download = romm::download_file(pocket_sync, base, sign_in, game.id, file.id, &file.name);
@@ -105,7 +116,17 @@ pub fn copy_game(
             (bytes, Source::ZipMember, format!("{stem}.{extension}"))
         }
     };
-    write(card, &path, &bytes)?;
+    let path = match destination.over {
+        Some(over) => {
+            card.update_managed(over, &bytes)
+                .map_err(|error| not_written(error, over.as_str()))?;
+            over.as_str().to_string()
+        }
+        None => {
+            write(card, &path, &bytes)?;
+            path
+        }
+    };
     let record = FileRecord {
         path,
         size: bytes.len() as u64,
@@ -118,9 +139,9 @@ pub fn copy_game(
     };
     Ok(GameRecord {
         name: game.log_name(),
-        platform: choice.platform.into(),
+        platform: destination.platform.into(),
         files: vec![record],
-        added_at: added_at.into(),
+        added_at: destination.added_at.into(),
     })
 }
 
@@ -180,13 +201,20 @@ fn check_download(
 /// already there. A full, read-only or forbidden card stops copying; any other problem may be this
 /// file's alone.
 fn write(card: &Card, path: &str, bytes: &[u8]) -> Result<(), CopyError> {
-    card.write_game(path, bytes).map_err(|error| match error {
+    card.write_game(path, bytes)
+        .map_err(|error| not_written(error, path))
+}
+
+/// Why the game or BIOS file at `path` wasn't written to the card: `error`. A full, read-only or
+/// forbidden card stops copying.
+fn not_written(error: FileError, path: &str) -> CopyError {
+    match error {
         FileError::Io(IoProblem::Exists) => GameError::InTheWay(path.into()).into(),
         FileError::Io(IoProblem::Full | IoProblem::ReadOnly | IoProblem::NotAllowed) => {
             CopyError::Stop(Stop::Card(error))
         }
         _ => GameError::NotWritten(error).into(),
-    })
+    }
 }
 
 /// `member` of zip `zip`, checked against its size and MD5 in RomM's listing.
@@ -380,7 +408,11 @@ mod tests {
             &Card::new(root.path()),
             &tetris(),
             choice,
-            "2026-12-05T09:30:15Z",
+            &Destination {
+                over: None,
+                platform: "gb",
+                added_at: "2026-12-05T09:30:15Z",
+            },
         )
     }
 
@@ -558,6 +590,41 @@ mod tests {
             fs::read_to_string(root.path().join(PATH)).unwrap(),
             "the user's own"
         );
+    }
+
+    #[test]
+    fn an_update_is_written_over_the_managed_file_keeping_its_path_and_platform() {
+        let root = card::test_card();
+        let card = Card::new(root.path());
+        card.write_game(PATH, b"the old game").unwrap();
+        let over = AssetPath::new(PATH).unwrap();
+        // Unzipped from a zip RomM didn't list, its file inside has another extension now.
+        let zip = zip_of(&["Tetris (World).gbc"]);
+        let choice = unlisted(&zip, &["gb", "gbc"]);
+        let mut pocket_sync = FakePocketSync::default();
+        pocket_sync.respond("GET", ZIPPED, 200, &zip);
+        let destination = Destination {
+            over: Some(&over),
+            platform: "gbc",
+            added_at: "2026-11-18T09:05:00Z",
+        };
+        let copied = copy_game(
+            &mut pocket_sync,
+            &base_url("https://romm.example.com").unwrap(),
+            &test_sign_in("rmm_secret"),
+            &card,
+            &tetris(),
+            &choice,
+            &destination,
+        )
+        .unwrap();
+        assert_eq!(copied.files[0].path, PATH);
+        assert_eq!(
+            (copied.platform.as_str(), copied.added_at.as_str()),
+            ("gbc", "2026-11-18T09:05:00Z")
+        );
+        assert_eq!(game_on_card(&root), Some(GAME.to_vec()));
+        assert!(!card.has("Assets/gb/common/Tetris (World).gbc"));
     }
 
     #[test]
