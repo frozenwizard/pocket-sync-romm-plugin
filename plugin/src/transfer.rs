@@ -73,8 +73,8 @@ impl From<GameError> for CopyError {
 
 /// Where `copy_game` puts a game's copy, and what it records it as.
 pub struct Destination<'a> {
-    /// The managed file it's written over, keeping that file's path: an update. `None` for a new
-    /// copy at the choice's path, where nothing may be.
+    /// The managed file it's written over, keeping that file's path: an update, or Repair copying a
+    /// damaged file again. `None` for a new copy at the choice's path, where nothing may be.
     pub over: Option<&'a AssetPath>,
     /// The Pocket platform it's recorded for: the one whose folder it's in, which for a game already
     /// on the Pocket may not be the choice's (Architecture §9.5, step 1).
@@ -146,8 +146,9 @@ pub fn copy_game(
 }
 
 /// Copies BIOS file `bios`, which is RomM's firmware file `firmware`, onto the Pocket as it is, and
-/// returns its record for the manifest. Nothing is written to the card until the file is checked
-/// against RomM's size and MD5.
+/// returns its record for the manifest. It's written where nothing is, or over the plugin's own
+/// damaged copy at `over`: Repair. Nothing is written to the card until the file is checked against
+/// RomM's size and MD5.
 pub fn copy_bios_file(
     pocket_sync: &mut impl PocketSync,
     base: &BaseUrl,
@@ -155,14 +156,66 @@ pub fn copy_bios_file(
     card: &Card,
     bios: &BiosFile,
     firmware: &Firmware,
+    over: Option<&AssetPath>,
 ) -> Result<BiosRecord, CopyError> {
     let download = romm::download_firmware(pocket_sync, base, sign_in, firmware);
     let expected_md5 = firmware.md5_hash.as_deref();
     let downloaded = check_download(download, firmware.file_size_bytes, expected_md5)?;
-    write(card, &bios.path, &downloaded)?;
+    match over {
+        Some(over) => card
+            .update_managed(over, &downloaded)
+            .map_err(|error| not_written(error, over.as_str()))?,
+        None => write(card, &bios.path, &downloaded)?,
+    }
     Ok(BiosRecord {
         size: downloaded.len() as u64,
         md5: md5(&downloaded),
+        romm_firmware_id: firmware.id,
+        romm_file_name: firmware.file_name.clone(),
+        romm_file_md5: firmware.md5_hash.clone(),
+    })
+}
+
+/// The record of `game`, chosen as `choice`, whose file is at `path` on the card already, identical
+/// to the one RomM's file makes: Repair adopts it, as `destination` says, without copying it. `None`
+/// when RomM gives no size and MD5 to record it by (`Choice::fingerprint`).
+pub fn adopted(
+    game: &Game,
+    choice: &Choice,
+    path: &str,
+    destination: &Destination,
+) -> Option<GameRecord> {
+    let romms = choice.fingerprint()?;
+    let file = &choice.file;
+    let source = match choice.unpack {
+        Unpack::No => Source::File,
+        _ => Source::ZipMember,
+    };
+    let record = FileRecord {
+        path: path.into(),
+        size: romms.size,
+        md5: romms.md5.to_ascii_lowercase(),
+        romm_file_id: file.id,
+        romm_file_name: file.name.clone(),
+        romm_file_size: file.size,
+        romm_file_md5: file.md5.clone(),
+        source,
+    };
+    Some(GameRecord {
+        name: game.log_name(),
+        platform: destination.platform.into(),
+        files: vec![record],
+        added_at: destination.added_at.into(),
+    })
+}
+
+/// The record of a BIOS file on the card already, identical to RomM's firmware file `firmware`:
+/// Repair adopts it without copying it. `None` when RomM has no MD5 for it.
+pub fn adopted_bios_file(firmware: &Firmware) -> Option<BiosRecord> {
+    let romms = firmware.fingerprint()?;
+    Some(BiosRecord {
+        size: romms.size,
+        md5: romms.md5.to_ascii_lowercase(),
         romm_firmware_id: firmware.id,
         romm_file_name: firmware.file_name.clone(),
         romm_file_md5: firmware.md5_hash.clone(),
@@ -710,6 +763,7 @@ mod tests {
             &Card::new(root.path()),
             &bios,
             firmware,
+            None,
         );
         (copied, root)
     }
@@ -726,6 +780,57 @@ mod tests {
             romm_file_md5: Some(md5(BIOS)),
         };
         assert_eq!(copied, Ok(record));
+    }
+
+    #[test]
+    fn a_damaged_bios_file_is_copied_over_and_a_file_identical_to_romms_recorded_as_it_is() {
+        let root = card::test_card();
+        let card = Card::new(root.path());
+        card.write_game(BIOS_PATH, b"a damaged BIOS").unwrap();
+        let mut pocket_sync = FakePocketSync::default();
+        pocket_sync.respond("GET", BIOS_URL, 200, BIOS);
+        let bios = BiosFile {
+            platform: "jtngp".into(),
+            name: "ngp.rom".into(),
+            path: BIOS_PATH.into(),
+        };
+        let firmware = ngp_bios(Some(md5(BIOS).to_uppercase()));
+        let copied = copy_bios_file(
+            &mut pocket_sync,
+            &base_url("https://romm.example.com").unwrap(),
+            &test_sign_in("rmm_secret"),
+            &card,
+            &bios,
+            &firmware,
+            Some(&AssetPath::new(BIOS_PATH).unwrap()),
+        );
+        assert_eq!(fs::read(root.path().join(BIOS_PATH)).unwrap(), BIOS);
+        let adopted = adopted_bios_file(&firmware).unwrap();
+        assert_eq!(adopted.md5, md5(BIOS));
+        assert_eq!(copied.unwrap().md5, adopted.md5);
+        assert_eq!(adopted_bios_file(&ngp_bios(None)), None);
+    }
+
+    #[test]
+    fn a_game_file_identical_to_romms_is_recorded_as_a_copy_would_be() {
+        let destination = Destination {
+            over: None,
+            platform: "gb",
+            added_at: "2026-12-12T09:00:00Z",
+        };
+        let choice = plain(Some(md5(GAME).to_uppercase()));
+        let record = adopted(&tetris(), &choice, PATH, &destination).unwrap();
+        let file = record.file().unwrap();
+        assert_eq!((file.path.as_str(), file.size), (PATH, GAME.len() as u64));
+        assert_eq!(file.md5, md5(GAME));
+        assert_eq!(file.source, Source::File);
+        let zip = zip_of_game();
+        let zipped = zipped(&zip, member(GAME.len() as u64, Some(md5(GAME))));
+        let record = adopted(&tetris(), &zipped, PATH, &destination).unwrap();
+        assert_eq!(record.file().unwrap().source, Source::ZipMember);
+        assert_eq!(record.file().unwrap().romm_file_size, zip.len() as u64);
+        // Without RomM's MD5 there's nothing to show it's the same file.
+        assert_eq!(adopted(&tetris(), &plain(None), PATH, &destination), None);
     }
 
     #[test]

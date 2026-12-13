@@ -6,12 +6,13 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::card::{self, Card, FileError, Recovered, Unreadable};
+use crate::hash::Fingerprint;
 
 /// The manifest's file in the plugin's folder.
 const FILE: &str = "manifest.json";
 
 /// `romm-sync/manifest.json`.
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
     #[serde(default = "card::schema")]
     schema: u32,
@@ -31,7 +32,7 @@ pub struct Manifest {
 }
 
 /// A game the plugin put on the Pocket.
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GameRecord {
     /// RomM's name for it, for logs, renames and recovery.
     pub name: String,
@@ -68,7 +69,7 @@ impl GameRecord {
 
 /// A file the plugin put on the Pocket, and RomM's file it came from. The two differ when the game
 /// was unzipped.
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FileRecord {
     /// Where it is on the card, from the card's root: `Assets/gba/common/Metroid Fusion (USA).gba`.
     pub path: String,
@@ -85,8 +86,19 @@ pub struct FileRecord {
     pub source: Source,
 }
 
+impl FileRecord {
+    /// The size and MD5 of the file as the plugin wrote it.
+    pub fn fingerprint(&self) -> Fingerprint {
+        let md5 = self.md5.clone();
+        Fingerprint {
+            size: self.size,
+            md5,
+        }
+    }
+}
+
 /// A BIOS file the plugin put on the Pocket, and RomM's firmware file it was copied from as it is.
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BiosRecord {
     /// Its size as written to the card.
     pub size: u64,
@@ -97,6 +109,17 @@ pub struct BiosRecord {
     pub romm_file_name: String,
     /// `None` when RomM has no hash for its firmware file.
     pub romm_file_md5: Option<String>,
+}
+
+impl BiosRecord {
+    /// The size and MD5 of the file as the plugin wrote it.
+    pub fn fingerprint(&self) -> Fingerprint {
+        let md5 = self.md5.clone();
+        Fingerprint {
+            size: self.size,
+            md5,
+        }
+    }
 }
 
 /// How a file on the Pocket was made from RomM's.
@@ -189,6 +212,12 @@ impl Manifest {
     /// Records the BIOS file at `path` on the card as `record`, replacing any record of it.
     pub fn record_bios_file(&mut self, path: &str, record: BiosRecord) {
         self.bios_files.insert(path.into(), record);
+    }
+
+    /// Forgets the BIOS file at `path`: Repair, dropping a record whose path can't be one of the
+    /// plugin's files.
+    pub fn forget_bios_file(&mut self, path: &str) {
+        self.bios_files.remove(path);
     }
 
     /// Whether it records no games and no BIOS files.

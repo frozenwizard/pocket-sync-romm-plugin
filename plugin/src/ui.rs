@@ -64,6 +64,7 @@ pub const UNLISTED_ZIPS: &str = "unlisted-zips";
 pub const BIOS_FILES: &str = "bios-files";
 pub const COLLECTION: &str = "collection";
 pub const CONFIRM_SYNC: &str = "confirm-sync";
+pub const REPAIR: &str = "repair";
 
 /// The buttons of a `Choice` question.
 pub trait Choices: Copy + 'static {
@@ -525,22 +526,26 @@ pub enum SettingsChoice {
     ChangeCollection,
     /// Asks for this setting's value.
     Change(Setting),
+    /// Asks before checking every game and BIOS file on the Pocket.
+    Repair,
     Unpair,
     Back,
 }
 
 impl Choices for SettingsChoice {
-    // Change collection, a button for each setting in `Setting::ALL`'s order, then Unpair and Back.
+    // Change collection, a button for each setting in `Setting::ALL`'s order, then Repair, Unpair
+    // and Back.
     const ALL: &'static [Self] = &{
         let settings = Setting::ALL;
-        let mut all = [SettingsChoice::Back; Setting::ALL.len() + 3];
+        let mut all = [SettingsChoice::Back; Setting::ALL.len() + 4];
         all[0] = SettingsChoice::ChangeCollection;
         let mut index = 0;
         while index < settings.len() {
             all[index + 1] = SettingsChoice::Change(settings[index]);
             index += 1;
         }
-        all[settings.len() + 1] = SettingsChoice::Unpair;
+        all[settings.len() + 1] = SettingsChoice::Repair;
+        all[settings.len() + 2] = SettingsChoice::Unpair;
         all
     };
 
@@ -548,6 +553,7 @@ impl Choices for SettingsChoice {
         match self {
             SettingsChoice::ChangeCollection => Key::ChangeCollection,
             SettingsChoice::Change(setting) => setting_name(setting),
+            SettingsChoice::Repair => Key::Repair,
             SettingsChoice::Unpair => Key::Unpair,
             SettingsChoice::Back => Key::Back,
         }
@@ -698,6 +704,30 @@ pub fn unpair_from_settings(strings: &Strings, on_pocket: Option<OnPocket>) -> P
     unpair_question(strings, UNPAIR_FROM_SETTINGS, on_pocket)
 }
 
+/// A button on the question asked before Repair.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RepairChoice {
+    Repair,
+    Back,
+}
+
+impl Choices for RepairChoice {
+    const ALL: &'static [Self] = &[RepairChoice::Repair, RepairChoice::Back];
+
+    fn label(self) -> Key {
+        match self {
+            RepairChoice::Repair => Key::Repair,
+            RepairChoice::Back => Key::Back,
+        }
+    }
+}
+
+/// Asks before Repair, which reads every game and BIOS file on the Pocket back from the card, and
+/// says what it does (Architecture §5.5).
+pub fn repair(strings: &Strings) -> PluginMessage {
+    choice::<RepairChoice>(strings, REPAIR, strings.get(Key::RepairQuery).into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -768,6 +798,7 @@ mod tests {
         labels_find_their_choice::<MenuChoice>();
         labels_find_their_choice::<SettingsChoice>();
         labels_find_their_choice::<ConfirmSyncChoice>();
+        labels_find_their_choice::<RepairChoice>();
         let english = Strings::new("en-US");
         for setting in Setting::ALL {
             for (choice, label) in setting_choices(setting) {
@@ -938,6 +969,7 @@ mod tests {
             labels::<MenuChoice>(),
             labels::<SettingsChoice>(),
             labels::<ConfirmSyncChoice>(),
+            labels::<RepairChoice>(),
         ];
         let questions = questions.into_iter().chain(Setting::ALL.map(|setting| {
             setting_choices(setting)

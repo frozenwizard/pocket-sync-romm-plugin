@@ -4,8 +4,9 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use crate::card::BiosFile;
+use crate::card::{BiosFile, FileError};
 use crate::manifest::Manifest;
+use crate::plan::OnCard;
 use crate::platforms;
 use crate::romm::Firmware;
 
@@ -48,15 +49,24 @@ const KNOWN: &[(&str, &str, &[&str])] = &[
 ];
 
 /// What to do with a BIOS file the Pocket's games need.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum Plan {
     /// Copy it: it isn't on the Pocket.
     Add,
     /// Copy it again: the plugin put it on the Pocket, but it's gone.
     ReAdd,
     /// Nothing: something is at its path, whether the plugin put it there or not. Something the
-    /// plugin didn't put there is never replaced (Architecture §13, rule 1).
+    /// plugin didn't put there is never replaced (Architecture §13, rule 1). Repair says so only
+    /// of the plugin's own file, read back and found to be the one it wrote.
     OnPocket,
+    /// Repair: the plugin put it on the Pocket, but it isn't the file it wrote. RomM's copy replaces
+    /// it, unless it's identical to RomM's copy already.
+    Damaged,
+    /// Repair: something the manifest doesn't record is at its path. It's adopted when it's
+    /// identical to RomM's copy, and otherwise left alone.
+    Unrecorded,
+    /// Repair: the plugin put it on the Pocket, but it can't be read back to check it.
+    NotReadBack(FileError),
 }
 
 /// Why none of RomM's firmware files is copied as a BIOS file.
@@ -83,15 +93,26 @@ pub fn needed<'a>(bios_files: &'a [BiosFile], platforms: &BTreeSet<String>) -> V
         .collect()
 }
 
-/// What to do with the BIOS file at `path`. `on_card` says whether anything is at a path on the
-/// card.
-pub fn plan(path: &str, manifest: &Manifest, on_card: impl Fn(&str) -> bool) -> Plan {
-    if on_card(path) {
-        Plan::OnPocket
-    } else if manifest.bios_file(path).is_some() {
-        Plan::ReAdd
-    } else {
-        Plan::Add
+/// What to do with the BIOS file at `path`. `card` says what's on the card, and for Repair, reads
+/// the plugin's own BIOS file back to check it.
+pub fn plan(path: &str, manifest: &Manifest, card: &impl OnCard) -> Plan {
+    let recorded = manifest.bios_file(path);
+    if !card.has(path) {
+        return match recorded {
+            Some(_) => Plan::ReAdd,
+            None => Plan::Add,
+        };
+    }
+    if !card.reads_back() {
+        return Plan::OnPocket;
+    }
+    let Some(record) = recorded else {
+        return Plan::Unrecorded;
+    };
+    match card.holds(path, &record.fingerprint()) {
+        Ok(true) => Plan::OnPocket,
+        Ok(false) => Plan::Damaged,
+        Err(error) => Plan::NotReadBack(error),
     }
 }
 
@@ -171,7 +192,9 @@ pub fn find<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hash::md5;
     use crate::manifest::BiosRecord;
+    use crate::plan::FakeCard;
 
     const DMG_BOOT: &str = "4ed31ec6b0b175bb109c0eb5fd3d193da823339f";
 
@@ -238,9 +261,9 @@ mod tests {
     fn a_bios_file_is_copied_unless_something_is_at_its_path() {
         let path = "Assets/gb/common/dmg_bios.bin";
         let mut manifest = Manifest::new("c1a2");
-        assert_eq!(plan(path, &manifest, |_| false), Plan::Add);
+        assert_eq!(plan(path, &manifest, &|_: &str| false), Plan::Add);
         // The user's own file, or the plugin's.
-        assert_eq!(plan(path, &manifest, |_| true), Plan::OnPocket);
+        assert_eq!(plan(path, &manifest, &|_: &str| true), Plan::OnPocket);
         let record = BiosRecord {
             size: 256,
             md5: "32fbbd84168d3482956eb3c5051637f5".into(),
@@ -249,8 +272,31 @@ mod tests {
             romm_file_md5: None,
         };
         manifest.record_bios_file(path, record);
-        assert_eq!(plan(path, &manifest, |_| true), Plan::OnPocket);
-        assert_eq!(plan(path, &manifest, |_| false), Plan::ReAdd);
+        assert_eq!(plan(path, &manifest, &|_: &str| true), Plan::OnPocket);
+        assert_eq!(plan(path, &manifest, &|_: &str| false), Plan::ReAdd);
+    }
+
+    #[test]
+    fn repair_reads_back_the_plugins_own_bios_file_and_spots_one_it_doesnt_record() {
+        let path = "Assets/gb/common/dmg_bios.bin";
+        let mut manifest = Manifest::new("c1a2");
+        let written: &[(&str, &[u8])] = &[(path, b"the BIOS")];
+        let card = FakeCard::with(written);
+        assert_eq!(plan(path, &manifest, &card), Plan::Unrecorded);
+        let record = BiosRecord {
+            size: 8,
+            md5: md5(b"the BIOS"),
+            romm_firmware_id: 6,
+            romm_file_name: "dmg_boot.bin".into(),
+            romm_file_md5: None,
+        };
+        manifest.record_bios_file(path, record);
+        assert_eq!(plan(path, &manifest, &card), Plan::OnPocket);
+        let damaged = [(path, b"the BIOT" as &[u8])];
+        let damaged = FakeCard::with(&damaged);
+        assert_eq!(plan(path, &manifest, &damaged), Plan::Damaged);
+        let unread = plan(path, &manifest, &FakeCard::unreadable(written));
+        assert_eq!(unread, Plan::NotReadBack(FakeCard::error()));
     }
 
     #[test]

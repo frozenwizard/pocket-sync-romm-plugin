@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use crate::card::NOT_ON_CARD;
+use crate::hash::Fingerprint;
 use crate::platforms::{NoTarget, Platforms};
 use crate::romm::{ArchiveMember, Game, GameFile};
 
@@ -101,6 +102,19 @@ pub struct RommFile {
 }
 
 impl Choice {
+    /// The size and MD5 of the file it puts on the card, when RomM gives them: RomM's file's own,
+    /// or those of the file RomM listed inside its zip. A zip copied as it is has none, since
+    /// RomM's hash for a zip is over the files inside, and so does a zip RomM didn't list.
+    pub fn fingerprint(&self) -> Option<Fingerprint> {
+        let (size, md5) = match &self.unpack {
+            Unpack::No if !self.file.is_zip() => (self.file.size, self.file.md5.as_ref()?),
+            Unpack::Listed(member) => (member.size, member.md5_hash.as_ref()?),
+            _ => return None,
+        };
+        let md5 = md5.clone();
+        Some(Fingerprint { size, md5 })
+    }
+
     /// The same choice, going to `folder` instead: the folder a game already on the Pocket is in.
     /// A game stays there even when a core that comes first for its system was installed since,
     /// which would put it in another platform's folder now (Architecture §9.5, step 1).
