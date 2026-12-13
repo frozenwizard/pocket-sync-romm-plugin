@@ -42,6 +42,30 @@ pub struct GameRecord {
     pub added_at: String,
 }
 
+impl GameRecord {
+    /// Its file. The plugin records one for each game, so `None` comes only from a manifest edited
+    /// by hand.
+    pub fn file(&self) -> Option<&FileRecord> {
+        match self.files.as_slice() {
+            [file] => Some(file),
+            _ => None,
+        }
+    }
+
+    /// Its file, to change, as `file` gives it.
+    pub fn file_mut(&mut self) -> Option<&mut FileRecord> {
+        match self.files.as_mut_slice() {
+            [file] => Some(file),
+            _ => None,
+        }
+    }
+
+    /// Whether all its files are on the card, as `on_card` says of each path.
+    pub fn is_on_card(&self, on_card: impl Fn(&str) -> bool) -> bool {
+        self.files.iter().all(|file| on_card(&file.path))
+    }
+}
+
 /// A file the plugin put on the Pocket, and RomM's file it came from. The two differ when the game
 /// was unzipped.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -123,20 +147,21 @@ impl Manifest {
         self.games.iter().map(|(&id, record)| (id, record))
     }
 
-    /// The games with a file recorded at `path`, with their IDs, compared without regard to
-    /// capitals as the card does. A manifest from before the plugin stopped writing over files can
+    /// The games with a file recorded at `path`, with their IDs, compared as the card compares
+    /// names (`card::same_path`). A manifest from before the plugin stopped writing over files can
     /// record two games at one path.
     pub fn games_at<'a>(&'a self, path: &'a str) -> impl Iterator<Item = (u64, &'a GameRecord)> {
-        // Upper-cased a character at a time, as FAT32 and exFAT compare names, so a word-final
-        // `ς` and `σ` match as they do on the card. Both sides alike, and without allocating:
-        // Sync now asks this for every game.
-        let folded = |text: &'a str| text.chars().flat_map(char::to_uppercase);
         self.games_by_id().filter(move |(_, record)| {
             record
                 .files
                 .iter()
-                .any(|file| folded(&file.path).eq(folded(path)))
+                .any(|file| card::same_path(&file.path, path))
         })
+    }
+
+    /// The record of game `game_id`, to refresh what RomM changed about it.
+    pub fn game_mut(&mut self, game_id: u64) -> Option<&mut GameRecord> {
+        self.games.get_mut(&game_id)
     }
 
     /// Records game `game_id` as `record`, replacing any record of it.

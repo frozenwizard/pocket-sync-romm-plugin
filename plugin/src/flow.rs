@@ -6,12 +6,12 @@ use std::time::Duration;
 
 use crate::bios::{self, NotFound};
 use crate::card::{
-    BiosFile, Card, FileError, PocketCollection, PocketId, PocketIdError, Recovered, Setting,
-    Unreadable, UnreadableCore,
+    AssetPath, BiosFile, Card, FileError, IoProblem, PocketCollection, PocketId, PocketIdError,
+    Recovered, SaveMove, Setting, Unreadable, UnreadableCore,
 };
 use crate::choose::{self, Choice, ROMM_REGION_ORDER, Skip, Unpack};
 use crate::clock;
-use crate::manifest::{self, DeviceMatch, Manifest};
+use crate::manifest::{self, DeviceMatch, GameRecord, Manifest};
 use crate::plan::{self, Plan};
 use crate::platforms::{self, Platforms};
 use crate::pocket_sync::PocketSync;
@@ -21,7 +21,7 @@ use crate::romm::{
     self, BaseUrl, Collection, ConnectError, CreateError, DeleteDeviceError, Firmware, Game,
     ListError, RequestError, SignIn, SignInCheck,
 };
-use crate::transfer::{self, CopyError, GameError, Stop};
+use crate::transfer::{self, CopyError, Destination, GameError, Stop};
 use crate::ui::{
     self, BadServerChoice, CollectionChoice, ConfirmSyncChoice, ConnectChoice, HostMessage, Key,
     MenuChoice, NewDeviceChoice, OptionsChoice, PluginMessage, SettingChoice, SettingsChoice,
@@ -1142,7 +1142,7 @@ fn sync_now(run: &mut Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
         Err(end) => return end,
     };
     // The card's files come first (Architecture §5.2, step 1). Planning reads the manifest.
-    let manifest = match open_manifest(run, &host, &sign_in, pocket_sync) {
+    let mut manifest = match open_manifest(run, &host, &sign_in, pocket_sync) {
         Ok(manifest) => manifest,
         Err(question) => return question,
     };
@@ -1225,11 +1225,21 @@ fn sync_now(run: &mut Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
         pocket_sync.log(&request_error(strings, &host, error));
         ROMM_REGION_ORDER.map(String::from).to_vec()
     });
-    let chosen = choose::choose(&games, &platforms, &region_order, unzip_unlisted);
+    let recorded_file = |id| Some(manifest.game(id)?.file()?.romm_file_id);
+    let chosen = choose::choose(
+        &games,
+        &platforms,
+        &region_order,
+        unzip_unlisted,
+        recorded_file,
+    );
     let in_collection = games.iter().map(|game| game.id).collect();
-    // Removed before anything is copied, which frees their paths.
+    // Removed before anything is copied or renamed, which frees their paths.
     let removing = plan::removals(&manifest, &in_collection);
     let mut to_copy = Vec::new();
+    let mut renames = Vec::new();
+    // Whether the manifest's records of games changed in RomM without changing on the card.
+    let mut refreshed = false;
     let mut on_pocket = 0;
     // The platforms of the games on the Pocket once this sync is done, whose BIOS files it needs.
     // Games it removes don't count (Architecture §9.5, step 1).
@@ -1243,15 +1253,59 @@ fn sync_now(run: &mut Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
             }
         };
         let name = game.log_name();
+        // A game already on the Pocket stays in its folder, and keeps the platform it's recorded
+        // for, which isn't the one it would go to now if a core that comes first was installed.
+        let recorded = manifest.game(game.id).and_then(|record| {
+            let at = AssetPath::new(&record.file()?.path)?;
+            Some((at.folder().to_string(), record.platform.clone()))
+        });
+        let (choice, platform) = match recorded {
+            Some((folder, platform)) => (choice.in_folder(&folder), platform),
+            None => {
+                let platform = choice.platform.to_string();
+                (choice, platform)
+            }
+        };
+        if let Some(record) = manifest.game_mut(game.id)
+            && record.name != name
+        {
+            record.name = name.clone();
+            refreshed = true;
+        }
+        let stays = manifest
+            .game(game.id)
+            .is_some_and(|record| record.is_on_card(|path| run.card.has(path)));
         let on_card = |path: &str| run.card.has(path);
-        match plan::plan(game.id, &choice, &manifest, &removing, on_card) {
+        let plan = plan::plan(game.id, &choice, &manifest, &removing, on_card);
+        if stays || matches!(plan, Plan::Add | Plan::ReAdd) {
+            games_platforms.insert(platform.clone());
+        }
+        match plan {
             Plan::OnPocket => {
                 on_pocket += 1;
-                // Where its file is, which isn't where it would go now if another core came first.
-                let recorded = manifest
-                    .game(game.id)
-                    .map(|record| record.platform.as_str());
-                games_platforms.insert(recorded.unwrap_or(choice.platform).to_string());
+                // Renamed in RomM without changing its name on the card, as a zip is when the file
+                // inside keeps its name.
+                if let Some(file) = manifest.game_mut(game.id).and_then(GameRecord::file_mut)
+                    && file.romm_file_id == choice.file.id
+                    && file.romm_file_name != choice.file.name
+                {
+                    file.romm_file_name = choice.file.name.clone();
+                    refreshed = true;
+                }
+            }
+            Plan::Rename { from, to } => renames.push(ToRename {
+                game_id: game.id,
+                name,
+                from,
+                to,
+                romm_file_name: choice.file.name,
+            }),
+            Plan::RenameBlocked(path) => {
+                let values = [("game", name.as_str()), ("path", path.as_str())];
+                pocket_sync.log(&strings.fill(Key::RenameBlocked, &values));
+            }
+            Plan::NotInAssets(path) => {
+                pocket_sync.log(&strings.fill(Key::NotInAssets, &[("path", &path)]));
             }
             Plan::InTheWay => {
                 let values = [("game", name.as_str()), ("path", choice.path.as_str())];
@@ -1268,9 +1322,13 @@ fn sync_now(run: &mut Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
                 let size = size_text(strings, choice.file.size);
                 pocket_sync.log(&strings.fill(Key::TooBig, &[("game", &name), ("size", &size)]));
             }
-            plan => {
-                games_platforms.insert(choice.platform.to_string());
-                to_copy.push(ToCopy { game, choice, plan });
+            Plan::Add => to_copy.push(ToCopy::new(game, choice, CopyKind::Add, platform)),
+            Plan::ReAdd => to_copy.push(ToCopy::new(game, choice, CopyKind::ReAdd, platform)),
+            Plan::Update(at) => {
+                to_copy.push(ToCopy::new(game, choice, CopyKind::Update(at), platform));
+            }
+            Plan::Replace(old) => {
+                to_copy.push(ToCopy::new(game, choice, CopyKind::Replace(old), platform));
             }
         }
     }
@@ -1298,7 +1356,9 @@ fn sync_now(run: &mut Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
         base,
         sign_in,
         manifest,
+        refreshed,
         removing,
+        renames,
         bios_files: bios_to_copy,
         games: to_copy,
     };
@@ -1311,24 +1371,72 @@ fn sync_now(run: &mut Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
     question
 }
 
-/// A sync Sync now planned: what it removes from the Pocket and what it copies, and where from.
-/// Kept in `Run` while the question asked before removing games waits.
+/// A sync Sync now planned: what it removes, renames and copies, and where from. Kept in `Run`
+/// while the question asked before removing games waits.
 struct PlannedSync {
     host: String,
     base: BaseUrl,
     sign_in: SignIn,
+    /// The manifest, with what RomM changed about games without changing them on the card already
+    /// refreshed in it.
     manifest: Manifest,
+    /// Whether anything was refreshed in the manifest, which then needs saving.
+    refreshed: bool,
     /// The games the manifest records that the collection no longer has.
     removing: BTreeSet<u64>,
+    renames: Vec<ToRename>,
     bios_files: Vec<BiosToCopy>,
     games: Vec<ToCopy>,
 }
 
-/// A game to copy onto the Pocket, chosen as `choice`: `Plan::Add` or `Plan::ReAdd`.
+/// A game to copy onto the Pocket, chosen as `choice`, copied as `kind` says.
 struct ToCopy {
     game: Game,
     choice: Choice,
-    plan: Plan,
+    kind: CopyKind,
+    /// The Pocket platform it's recorded for.
+    platform: String,
+}
+
+/// How a game is copied onto the Pocket.
+enum CopyKind {
+    /// A first copy: `Plan::Add`.
+    Add,
+    /// A copy again of a game whose file is gone: `Plan::ReAdd`.
+    ReAdd,
+    /// Over the managed file at this path, keeping its name: `Plan::Update`.
+    Update(AssetPath),
+    /// A copy under its own name, then the managed file at this path, its old one, deleted:
+    /// `Plan::Replace`.
+    Replace(AssetPath),
+}
+
+impl ToCopy {
+    fn new(game: Game, choice: Choice, kind: CopyKind, platform: String) -> Self {
+        ToCopy {
+            game,
+            choice,
+            kind,
+            platform,
+        }
+    }
+
+    /// Whether it replaces a file already on the Pocket.
+    fn updates(&self) -> bool {
+        matches!(self.kind, CopyKind::Update(_) | CopyKind::Replace(_))
+    }
+}
+
+/// A game RomM renamed, to rename on the Pocket with its saves: `Plan::Rename`.
+struct ToRename {
+    game_id: u64,
+    /// The game's name, for the log.
+    name: String,
+    /// Its path on the card now, and the one it's renamed to.
+    from: AssetPath,
+    to: AssetPath,
+    /// RomM's new name for its file, for the manifest.
+    romm_file_name: String,
 }
 
 /// A BIOS file to copy onto the Pocket, from RomM's firmware file `firmware`: `bios::Plan::Add`
@@ -1343,10 +1451,17 @@ impl PlannedSync {
     /// What it does, for the question asked before it removes games. `collection` is the Pocket
     /// collection's name.
     fn summary<'a>(&self, strings: &Strings, collection: &'a str) -> SyncSummary<'a> {
+        let updates = self
+            .games
+            .iter()
+            .filter(|to_copy| to_copy.updates())
+            .count();
         SyncSummary {
             collection,
             removing: self.removing.len(),
-            games: self.games.len(),
+            games: self.games.len() - updates,
+            updates,
+            renames: self.renames.len(),
             bios_files: self.bios_files.len(),
             size: size_text(
                 strings,
@@ -1365,15 +1480,24 @@ impl PlannedSync {
             .collect();
         let game_names = removing.join(", ");
         pocket_sync.log(&strings.fill(Key::DetailsRemoving, &[("game_names", &game_names)]));
-        if !self.games.is_empty() {
-            let names: Vec<String> = self
-                .games
+        let mut log_names = |key, names: Vec<String>| {
+            if !names.is_empty() {
+                let game_names = names.join(", ");
+                pocket_sync.log(&strings.fill(key, &[("game_names", &game_names)]));
+            }
+        };
+        let renaming = self.renames.iter().map(|to_rename| to_rename.name.clone());
+        log_names(Key::DetailsRenaming, renaming.collect());
+        let (updating, copying): (Vec<&ToCopy>, _) =
+            self.games.iter().partition(|to_copy| to_copy.updates());
+        let names = |games: Vec<&ToCopy>| {
+            games
                 .iter()
                 .map(|to_copy| to_copy.game.log_name())
-                .collect();
-            let game_names = names.join(", ");
-            pocket_sync.log(&strings.fill(Key::DetailsCopying, &[("game_names", &game_names)]));
-        }
+                .collect()
+        };
+        log_names(Key::DetailsUpdating, names(updating));
+        log_names(Key::DetailsCopying, names(copying));
         if !self.bios_files.is_empty() {
             let paths: Vec<&str> = self
                 .bios_files
@@ -1386,20 +1510,30 @@ impl PlannedSync {
     }
 }
 
-/// Carries out `planned`: removes the games the collection no longer has, then copies the BIOS
-/// files, then the games (Architecture §5.2, step 6). Ends with the menu, or with the question a
-/// stopped sync ends with.
+/// Carries out `planned`: removes the games the collection no longer has, renames those RomM
+/// renamed, then copies the BIOS files, then the games, updated ones included (Architecture §5.2,
+/// step 6). Ends with the menu, or with the question a stopped sync ends with.
 fn transfer(run: &Run, planned: PlannedSync, pocket_sync: &mut impl PocketSync) -> PluginMessage {
     let PlannedSync {
         host,
         base,
         sign_in,
         mut manifest,
+        refreshed,
         removing,
+        renames,
         bios_files,
         games,
     } = planned;
-    if !removing.is_empty() && !remove_games(run, &mut manifest, &removing, pocket_sync) {
+    if !removing.is_empty() {
+        remove_games(run, &mut manifest, &removing, pocket_sync);
+    }
+    if !renames.is_empty() {
+        rename_games(run, &mut manifest, &renames, pocket_sync);
+    }
+    let changed = refreshed || !removing.is_empty() || !renames.is_empty();
+    let key = Key::ManifestNotSavedBeforeCopying;
+    if changed && !save_manifest(run, &mut manifest, key, pocket_sync) {
         return ui::menu(&run.strings);
     }
     let copying = Copying {
@@ -1414,14 +1548,13 @@ fn transfer(run: &Run, planned: PlannedSync, pocket_sync: &mut impl PocketSync) 
     copy_games(run, &copying, &mut manifest, &games, pocket_sync)
 }
 
-/// Removes the games of `removing` from the Pocket and from `manifest`, then saves it. Whether it
-/// was saved: when it wasn't, the log says so, and Sync now stops before copying anything.
+/// Removes the games of `removing` from the Pocket and from `manifest`.
 fn remove_games(
     run: &Run,
     manifest: &mut Manifest,
     removing: &BTreeSet<u64>,
     pocket_sync: &mut impl PocketSync,
-) -> bool {
+) {
     let strings = &run.strings;
     let mut removed = 0;
     for &id in removing {
@@ -1440,12 +1573,81 @@ fn remove_games(
     let (removed, total) = (removed.to_string(), removing.len().to_string());
     let values = [("removed", removed.as_str()), ("total", total.as_str())];
     pocket_sync.log(&strings.fill(Key::GamesRemovedOf, &values));
-    save_manifest(
-        run,
-        manifest,
-        Key::ManifestNotSavedAfterRemoving,
-        pocket_sync,
-    )
+}
+
+/// Renames the games of `renames` on the Pocket, with their saves, and in `manifest`. Nothing at a
+/// new name is ever replaced: that game keeps its old name, and the next sync tries again.
+fn rename_games(
+    run: &Run,
+    manifest: &mut Manifest,
+    renames: &[ToRename],
+    pocket_sync: &mut impl PocketSync,
+) {
+    let strings = &run.strings;
+    let mut renamed = 0;
+    for to_rename in renames {
+        let (name, to) = (to_rename.name.as_str(), to_rename.to.as_str());
+        pocket_sync.log(&strings.fill(Key::RenamingGame, &[("game", name), ("path", to)]));
+        match run.card.rename_managed(&to_rename.from, &to_rename.to) {
+            Ok(()) => {
+                let file = manifest
+                    .game_mut(to_rename.game_id)
+                    .and_then(GameRecord::file_mut);
+                if let Some(file) = file {
+                    file.path = to.into();
+                    file.romm_file_name = to_rename.romm_file_name.clone();
+                }
+                move_saves(
+                    run,
+                    &to_rename.name,
+                    &to_rename.from,
+                    &to_rename.to,
+                    pocket_sync,
+                );
+                renamed += 1;
+            }
+            Err(FileError::Io(IoProblem::Exists)) => {
+                let values = [("game", name), ("path", to)];
+                pocket_sync.log(&strings.fill(Key::RenameBlocked, &values));
+            }
+            Err(error) => {
+                let headline = strings.fill(Key::GameNotRenamed, &[("game", name)]);
+                log_file_error(strings, &headline, &error, pocket_sync);
+            }
+        }
+    }
+    let (renamed, total) = (renamed.to_string(), renames.len().to_string());
+    let values = [("renamed", renamed.as_str()), ("total", total.as_str())];
+    pocket_sync.log(&strings.fill(Key::GamesRenamed, &values));
+}
+
+/// The kinds of save the Pocket's cores keep beside a game: its save, and a Game Boy Advance
+/// cartridge's clock.
+const SAVE_EXTENSIONS: [&str; 2] = ["sav", "rtc"];
+
+/// Moves the saves of game `name`, renamed on the Pocket from `from` to `to`, so its core still
+/// finds them. A save that can't be moved stays, and the log says so.
+fn move_saves(
+    run: &Run,
+    name: &str,
+    from: &AssetPath,
+    to: &AssetPath,
+    pocket_sync: &mut impl PocketSync,
+) {
+    let strings = &run.strings;
+    for extension in SAVE_EXTENSIONS {
+        let (old_save, new_save) = (from.save(extension), to.save(extension));
+        let values = [("game", name), ("from", &old_save), ("path", &new_save)];
+        match run.card.move_save(from, to, extension) {
+            Ok(SaveMove::Moved) => pocket_sync.log(&strings.fill(Key::SaveMoved, &values)),
+            Ok(SaveMove::NothingToMove) => {}
+            Ok(SaveMove::InTheWay) => pocket_sync.log(&strings.fill(Key::SaveInTheWay, &values)),
+            Err(error) => {
+                let headline = strings.fill(Key::SaveNotMoved, &values);
+                log_file_error(strings, &headline, &error, pocket_sync);
+            }
+        }
+    }
 }
 
 /// Says each of `paths`, which the manifest records outside `Assets/`, is left alone.
@@ -1704,14 +1906,45 @@ fn copy_games(
     let size = size_text(strings, total_size(to_copy));
     pocket_sync.log(&strings.fill(Key::GamesToCopy, &[("count", &count), ("size", &size)]));
     let mut copied = 0;
-    for (index, ToCopy { game, choice, plan }) in to_copy.iter().enumerate() {
+    for (index, game_to_copy) in to_copy.iter().enumerate() {
+        let ToCopy {
+            game,
+            choice,
+            kind,
+            platform,
+        } = game_to_copy;
         let name = game.log_name();
-        if *plan == Plan::ReAdd {
-            pocket_sync.log(&strings.fill(Key::ReAdding, &[("game", &name)]));
+        let over = match kind {
+            CopyKind::Add => None,
+            CopyKind::ReAdd => {
+                pocket_sync.log(&strings.fill(Key::ReAdding, &[("game", &name)]));
+                None
+            }
+            CopyKind::Update(at) => {
+                let values = [("game", name.as_str()), ("path", at.as_str())];
+                pocket_sync.log(&strings.fill(Key::Updating, &values));
+                Some(at)
+            }
+            CopyKind::Replace(old) => {
+                let values = [
+                    ("game", name.as_str()),
+                    ("file", choice.file.name.as_str()),
+                    ("path", old.as_str()),
+                ];
+                pocket_sync.log(&strings.fill(Key::Replacing, &values));
+                None
+            }
+        };
+        if over.is_none() {
+            pocket_sync.log(&copying_line(strings, &name, choice));
         }
-        pocket_sync.log(&copying_line(strings, &name, choice));
         let first_added = manifest.game(game.id).map(|record| record.added_at.clone());
         let added_at = first_added.unwrap_or_else(clock::now);
+        let destination = Destination {
+            over,
+            platform,
+            added_at: &added_at,
+        };
         let copied_game = transfer::copy_game(
             pocket_sync,
             copying.base,
@@ -1719,16 +1952,19 @@ fn copy_games(
             &run.card,
             game,
             choice,
-            &added_at,
+            &destination,
         );
         match copied_game {
             Ok(record) => {
                 // Only now is it known where a game from a zip RomM didn't list went.
-                if let (Unpack::Unlisted { .. }, Some(file)) =
-                    (&choice.unpack, record.files.first())
+                if let (Unpack::Unlisted { .. }, None, Some(file)) =
+                    (&choice.unpack, over, record.file())
                 {
                     let values = [("game", name.as_str()), ("path", file.path.as_str())];
                     pocket_sync.log(&strings.fill(Key::UnzippedTo, &values));
+                }
+                if let (CopyKind::Replace(old), Some(new)) = (kind, record.file()) {
+                    replaced(run, &name, old, &new.path, pocket_sync);
                 }
                 manifest.record(game.id, record);
                 let saved = save_manifest(
@@ -1743,7 +1979,19 @@ fn copy_games(
                 copied += 1;
             }
             Err(CopyError::Game(error)) => {
-                log_copy_error(strings, copying.host, &name, choice, error, pocket_sync);
+                let key = match game_to_copy.updates() {
+                    true => Key::GameNotUpdated,
+                    false => Key::GameNotCopied,
+                };
+                log_copy_error(
+                    strings,
+                    copying.host,
+                    key,
+                    &name,
+                    choice,
+                    error,
+                    pocket_sync,
+                );
             }
             Err(CopyError::Stop(Stop::Refused(refused))) => {
                 return list_failed(strings, copying.host, refused, pocket_sync);
@@ -1767,6 +2015,23 @@ fn copy_games(
         pocket_sync,
     );
     ui::menu(strings)
+}
+
+/// Finishes replacing game `name`'s old file at `old` with its new one at `new`, copied already:
+/// deletes the old one and moves its saves to the new one's name. An old file that can't be
+/// deleted stays, and the log says so.
+fn replaced(run: &Run, name: &str, old: &AssetPath, new: &str, pocket_sync: &mut impl PocketSync) {
+    let strings = &run.strings;
+    if let Err(error) = run.card.delete_managed(old.as_str()) {
+        let headline = strings.fill(
+            Key::OldFileNotRemoved,
+            &[("game", name), ("path", old.as_str())],
+        );
+        log_file_error(strings, &headline, &error, pocket_sync);
+    }
+    if let Some(new) = AssetPath::new(new) {
+        move_saves(run, name, old, &new, pocket_sync);
+    }
 }
 
 /// How much the games of `to_copy` download.
@@ -1796,10 +2061,11 @@ fn save_manifest(
     false
 }
 
-/// Says why game `name`, chosen as `choice`, wasn't copied.
+/// Says why game `name`, chosen as `choice`, wasn't copied or updated: `key`'s line, then why.
 fn log_copy_error(
     strings: &Strings,
     host: &str,
+    key: Key,
     name: &str,
     choice: &Choice,
     error: GameError,
@@ -1810,7 +2076,7 @@ fn log_copy_error(
         _ => "",
     };
     let reason = copy_error_reason(strings, host, member, error);
-    pocket_sync.log(&strings.fill(Key::GameNotCopied, &[("game", name)]));
+    pocket_sync.log(&strings.fill(key, &[("game", name)]));
     pocket_sync.log(&reason);
 }
 
@@ -4539,6 +4805,8 @@ mod tests {
             collection: "Analogue Pocket",
             removing: 1,
             games: 1,
+            updates: 0,
+            renames: 0,
             bios_files: 0,
             size: "1 KB".into(),
         }
@@ -4564,9 +4832,9 @@ mod tests {
         assert_eq!(
             query,
             "The Analogue Pocket collection no longer has some of the games RomM Sync put on this \
-             Pocket, so this sync removes them from the Pocket (games: 1), then copies what's new \
-             (games: 1, BIOS files: 0, 1 KB). Their saves stay on the Pocket. Show details lists \
-             them in the log."
+             Pocket, so this sync removes them from the Pocket (games: 1). Their saves stay on the \
+             Pocket. It also makes the other changes RomM asks for (new games: 1, updated: 0, \
+             renamed: 0, BIOS files: 0, 1 KB to download). Show details lists them in the log."
         );
         // Nothing is downloaded before the answer.
         assert!(pocket_sync.sent.iter().all(|sent| sent.url != TETRIS_FILE));
@@ -4662,5 +4930,189 @@ mod tests {
         let kept = fs::read_to_string(root.path().join(TETRIS_PATH)).unwrap();
         assert_eq!(kept, "Tetris DX");
         assert!(pocket_sync.sent.iter().all(|sent| sent.url != TETRIS_FILE));
+    }
+
+    /// What Sync now leaves on the Pocket as Tetris when it's already there.
+    const TETRIS_ON_POCKET: &[u8] = b"the Tetris on the Pocket";
+
+    /// Puts Tetris on the card at `root`, with a Game Boy core, as RomM Sync copied it from RomM's
+    /// file 31, recorded in a manifest for device `c1a2` as `change` leaves the record of it.
+    fn card_with_tetris_recorded(change: impl FnOnce(&mut extism_pdk::json::Value)) -> TempDir {
+        let root = signed_in_card();
+        install_core(&root, "gb", &["gb"]);
+        let md5 = crate::hash::md5(TETRIS_BYTES);
+        let mut game = json!({
+            "name": "Tetris", "platform": "gb", "added_at": "2026-11-18T09:05:00Z",
+            "files": [{
+                "path": TETRIS_PATH, "size": 15, "md5": md5, "romm_file_id": 31,
+                "romm_file_name": "Tetris (World).gb", "romm_file_size": 15, "romm_file_md5": md5,
+                "source": "file"
+            }]
+        });
+        change(&mut game);
+        let file = root.path().join(game["files"][0]["path"].as_str().unwrap());
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, TETRIS_ON_POCKET).unwrap();
+        let manifest = json!({"schema": 1, "romm_device_id": "c1a2", "games": {"12": game}});
+        test_json::write(&manifest_file(&root, ""), &manifest);
+        root
+    }
+
+    /// Syncs the card at `root` with Tetris in the Pocket collection, ending at the menu, and
+    /// returns what Pocket Sync saw.
+    fn synced(root: &TempDir) -> FakePocketSync {
+        let mut pocket_sync = romm_with_collection();
+        let question = play(root, &mut pocket_sync, &["Connect", "Sync now"]);
+        assert_eq!(question, ui::menu(&english()), "{:#?}", pocket_sync.lines);
+        pocket_sync
+    }
+
+    /// The manifest's record of Tetris on the card at `root`.
+    fn tetris_record(root: &TempDir) -> extism_pdk::json::Value {
+        test_json::read(&manifest_file(root, ""))["games"]["12"].clone()
+    }
+
+    fn downloaded_tetris(pocket_sync: &FakePocketSync) -> bool {
+        pocket_sync.sent.iter().any(|sent| sent.url == TETRIS_FILE)
+    }
+
+    #[test]
+    fn a_game_whose_file_changed_in_romm_is_updated_in_place() {
+        let root = card_with_tetris_recorded(|game| {
+            game["files"][0]["romm_file_md5"] = json!("0".repeat(32));
+        });
+        let pocket_sync = synced(&root);
+        assert_eq!(
+            fs::read(root.path().join(TETRIS_PATH)).unwrap(),
+            TETRIS_BYTES
+        );
+        let tetris = tetris_record(&root);
+        let md5 = crate::hash::md5(TETRIS_BYTES);
+        assert_eq!(tetris["files"][0]["romm_file_md5"], md5.as_str());
+        assert_eq!(tetris["added_at"], "2026-11-18T09:05:00Z");
+        let updating = [("game", "Tetris"), ("path", TETRIS_PATH)];
+        assert_logged(
+            &pocket_sync.lines,
+            &english().fill(Key::Updating, &updating),
+        );
+    }
+
+    const OLD_TETRIS: &str = "Assets/gb/common/Tetris.gb";
+
+    /// A card with Tetris on it as `OLD_TETRIS`, copied from RomM's file 31 when it had that name,
+    /// and its save.
+    fn card_with_tetris_under_its_old_name() -> TempDir {
+        let root = card_with_tetris_recorded(|game| {
+            game["files"][0]["path"] = json!(OLD_TETRIS);
+            game["files"][0]["romm_file_name"] = json!("Tetris.gb");
+        });
+        test_json::write_text(&root.path().join("Saves/gb/common/Tetris.sav"), "progress");
+        root
+    }
+
+    #[test]
+    fn a_file_renamed_in_romm_is_renamed_on_the_pocket_with_its_save() {
+        let root = card_with_tetris_under_its_old_name();
+        let pocket_sync = synced(&root);
+        assert!(!root.path().join(OLD_TETRIS).exists());
+        assert_eq!(
+            fs::read(root.path().join(TETRIS_PATH)).unwrap(),
+            TETRIS_ON_POCKET
+        );
+        let save = root.path().join("Saves/gb/common/Tetris (World).sav");
+        assert_eq!(fs::read_to_string(save).unwrap(), "progress");
+        assert!(!root.path().join("Saves/gb/common/Tetris.sav").exists());
+        let file = &tetris_record(&root)["files"][0];
+        assert_eq!(file["path"], TETRIS_PATH);
+        assert_eq!(file["romm_file_name"], "Tetris (World).gb");
+        assert!(!downloaded_tetris(&pocket_sync));
+        let renamed = [("renamed", "1"), ("total", "1")];
+        assert_logged(
+            &pocket_sync.lines,
+            &english().fill(Key::GamesRenamed, &renamed),
+        );
+    }
+
+    #[test]
+    fn a_rename_never_replaces_what_is_at_the_new_name() {
+        let root = card_with_tetris_under_its_old_name();
+        test_json::write_text(&root.path().join(TETRIS_PATH), "the user's own");
+        let pocket_sync = synced(&root);
+        assert!(root.path().join(OLD_TETRIS).exists());
+        let kept = fs::read_to_string(root.path().join(TETRIS_PATH)).unwrap();
+        assert_eq!(kept, "the user's own");
+        let file = &tetris_record(&root)["files"][0];
+        assert_eq!(
+            (&file["path"], &file["romm_file_name"]),
+            (&json!(OLD_TETRIS), &json!("Tetris.gb"))
+        );
+        let blocked = [("game", "Tetris"), ("path", TETRIS_PATH)];
+        assert_logged(
+            &pocket_sync.lines,
+            &english().fill(Key::RenameBlocked, &blocked),
+        );
+    }
+
+    #[test]
+    fn another_file_in_romm_for_a_game_replaces_its_old_one_and_its_save_follows() {
+        const BETA: &str = "Assets/gb/common/Tetris (Beta).gb";
+        let root = card_with_tetris_recorded(|game| {
+            game["files"][0]["path"] = json!(BETA);
+            game["files"][0]["romm_file_id"] = json!(30);
+            game["files"][0]["romm_file_name"] = json!("Tetris (Beta).gb");
+        });
+        test_json::write_text(
+            &root.path().join("Saves/gb/common/Tetris (Beta).sav"),
+            "progress",
+        );
+        synced(&root);
+        assert_eq!(
+            fs::read(root.path().join(TETRIS_PATH)).unwrap(),
+            TETRIS_BYTES
+        );
+        assert!(!root.path().join(BETA).exists());
+        let save = root.path().join("Saves/gb/common/Tetris (World).sav");
+        assert_eq!(fs::read_to_string(save).unwrap(), "progress");
+        let file = &tetris_record(&root)["files"][0];
+        assert_eq!(
+            (&file["path"], &file["romm_file_id"]),
+            (&json!(TETRIS_PATH), &json!(31))
+        );
+    }
+
+    #[test]
+    fn a_game_renamed_in_romm_has_its_record_refreshed_without_touching_the_card() {
+        let root = card_with_tetris_recorded(|game| game["name"] = json!("Tetris (old name)"));
+        let pocket_sync = synced(&root);
+        let manifest = test_json::read(&manifest_file(&root, ""));
+        assert_eq!(manifest["games"]["12"]["name"], "Tetris");
+        assert_eq!(manifest["revision"], 1);
+        assert_eq!(
+            fs::read(root.path().join(TETRIS_PATH)).unwrap(),
+            TETRIS_ON_POCKET
+        );
+        assert!(!downloaded_tetris(&pocket_sync));
+    }
+
+    #[test]
+    fn a_game_stays_in_the_folder_it_was_copied_to() {
+        // Copied for the Game Boy Color's platform, before the Game Boy core came first.
+        const GBC_TETRIS: &str = "Assets/gbc/common/Tetris (World).gb";
+        let root = card_with_tetris_recorded(|game| {
+            game["platform"] = json!("gbc");
+            game["files"][0]["path"] = json!(GBC_TETRIS);
+            game["files"][0]["romm_file_md5"] = json!("0".repeat(32));
+        });
+        synced(&root);
+        assert_eq!(
+            fs::read(root.path().join(GBC_TETRIS)).unwrap(),
+            TETRIS_BYTES
+        );
+        assert!(!root.path().join(TETRIS_PATH).exists());
+        let tetris = tetris_record(&root);
+        assert_eq!(
+            (&tetris["platform"], &tetris["files"][0]["path"]),
+            (&json!("gbc"), &json!(GBC_TETRIS))
+        );
     }
 }

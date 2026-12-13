@@ -364,9 +364,15 @@ pub struct SyncSummary<'a> {
     pub collection: &'a str,
     /// How many games it removes.
     pub removing: usize,
-    /// How many games and BIOS files it copies, and how much they download, in words.
+    /// How many new games it copies.
     pub games: usize,
+    /// How many games it updates, a new file replacing the old one.
+    pub updates: usize,
+    /// How many games it renames, as RomM renamed their files.
+    pub renames: usize,
+    /// How many BIOS files it copies.
     pub bios_files: usize,
+    /// How much it downloads, in words.
     pub size: String,
 }
 
@@ -375,16 +381,19 @@ pub struct SyncSummary<'a> {
 pub fn confirm_sync(strings: &Strings, summary: &SyncSummary) -> PluginMessage {
     let removing = summary.removing.to_string();
     let (games, bios_files) = (summary.games.to_string(), summary.bios_files.to_string());
+    let (updates, renames) = (summary.updates.to_string(), summary.renames.to_string());
     let values = [
         ("collection", summary.collection),
         ("count", &removing),
         ("games", &games),
+        ("updates", &updates),
+        ("renames", &renames),
         ("bios_files", &bios_files),
         ("size", &summary.size),
     ];
-    let key = match summary.games + summary.bios_files {
+    let key = match summary.games + summary.updates + summary.renames + summary.bios_files {
         0 => Key::ConfirmSyncQuery,
-        _ => Key::ConfirmSyncQueryWithCopies,
+        _ => Key::ConfirmSyncQueryWithChanges,
     };
     choice::<ConfirmSyncChoice>(strings, CONFIRM_SYNC, strings.fill(key, &values))
 }
