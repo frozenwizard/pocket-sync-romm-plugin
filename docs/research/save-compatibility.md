@@ -1,6 +1,6 @@
 # Pocket and libretro save compatibility
 
-**Status:** research notes, 2026-11-18. Everything here was read from core source code and docs. Nothing has been tested on a Pocket or in RetroArch yet. Feeds [ADR 0001](../adr/0001-pocket-saves-stay-separate.md) and Q31 of the design review.
+**Status:** research notes, 2026-11-18. Everything here was read from core source code and docs. Nothing has been tested on a Pocket or in RetroArch yet. Feeds [ADR 0001](../adr/0001-pocket-saves-stay-separate.md) and Q31 of the design review. Updated by [save-conversion.md](save-conversion.md) (2026-12-13): RomM 5.5 shipped save conversion, which replaces the sections "RomM's own save conversion (unreleased)" and "Converters and reports" below.
 
 ## Summary
 
