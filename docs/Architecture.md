@@ -1,6 +1,6 @@
 # Architecture: RomM Sync, a Pocket Sync plugin
 
-**Status:** draft, revised 2026-11-18 after a design review, on 2026-11-23 to keep the server address and sign-in on the card, in `romm-sync/server.json`, and on 2026-12-06 to copy BIOS files in M2. Terms follow [GLOSSARY.md](../GLOSSARY.md). Decisions with lasting trade-offs are in [docs/adr/](adr/). [Open questions](#19-open-questions) lists what is still undecided.
+**Status:** draft, revised 2026-11-18 after a design review, on 2026-11-23 to keep the server address and sign-in on the card, in `romm-sync/server.json`, on 2026-12-06 to copy BIOS files in M2, and on 2026-12-15 to require RomM 5.5 and sync saves through its channels and snapshots. Terms follow [GLOSSARY.md](../GLOSSARY.md). Decisions with lasting trade-offs are in [docs/adr/](adr/). [Open questions](#19-open-questions) lists what is still undecided.
 
 ## 1. Purpose
 
@@ -17,7 +17,7 @@ No tool does this today. Pocket Sync manages cores, firmware and save backups, b
 
 1. Sign in to RomM by pairing each Pocket as its own RomM device.
 2. Mirror one regular RomM collection onto the Pocket: add, update, rename and remove games.
-3. Sync the Pocket's in-game saves with RomM, both ways, in a slot of the Pocket's own, asking only when both copies changed.
+3. Sync the Pocket's in-game saves with RomM, both ways, in channels of the Pocket's own, asking only when both copies changed.
 4. Never lose data: no half-written games, no deleted files the plugin didn't write, and the copy not chosen in a save conflict is always kept.
 5. Keep slow SD card work to a minimum: download, unpack and check on the computer's disk, then copy finished files to the card.
 6. Every single-file cartridge system whose RomM-to-Pocket mapping is confirmed.
@@ -90,14 +90,14 @@ A plugin is Rust compiled to WebAssembly (`wasm32-wasip1`) with [Extism](https:/
 
 ### 3.3 RomM
 
-The plugin needs **RomM 5.4.0 or newer** (5.4.0 added device-aware save records and Install on device). [Section 8](#8-romm-api-used) lists every call.
+The plugin needs **RomM 5.5.0 or newer** (5.4.0 added Install on device, and 5.5.0 save channels and snapshots). [Section 8](#8-romm-api-used) lists every call.
 
 What RomM already provides, so the plugin doesn't have to:
 
 - **Devices and pairing:** a device approves itself through RomM's web page and gets a token bound to it. Pairing again with the same identifier and user gives back the same device, while it exists. RomM has no server ID; a device ID that changes when the Pocket pairs again means a different server, or a device deleted in RomM.
 - **Collections:** the game list can be filtered by a collection and can include each game's files.
 - **File details:** each file has its name, size, CRC, MD5 and SHA-1, its category, and for zips the name, size and hashes of every file inside (`archive_members`).
-- **Save sync:** slots, content hashes, a record of which save version each device last synced, a `409` when an upload would go over a version the device hasn't seen, and old versions kept per slot (up to 50 by default).
+- **Save sync:** channels, each one playthrough of one game file, holding a line of snapshots; a record of which snapshot each device holds; a `409` when a push would go over a snapshot the device hasn't seen, with the push kept as a branch; and old snapshots kept per channel (the newest 10 by default, plus pinned ones).
 - **Install on device:** the web page queues a game for a device; the device claims it and reports the outcome.
 
 ## 4. System overview
@@ -136,7 +136,7 @@ The card is the whole record: any computer that syncs the Pocket sees the same P
 1. Pocket Sync is connected to the card; the user starts the plugin from the Plugins page.
 2. **Check the card:** it must look like a Pocket card (`Cores/`, `Assets/`, `Platforms/`), or the run ends before anything is written.
 3. **Pocket ID:** if `romm-sync/device.json` is missing, create it with a new random ID. If it's there but can't be read, the run ends and the file is left alone: a new ID would make RomM see a different Pocket.
-4. **Server:** if the card has no `romm-sync/server.json`, ask for the address (`Text`) and save it there. It must start with `http://` or `https://` and name a server, with an optional port and path; the plugin checks this before saving, with the URL parser Extism uses, because Extism ends the call on an address it can't parse ([3.2](#32-the-plugin-host-pocket-sync), network failures). An answer that isn't an address, an empty one included, offers **Try again** and **Cancel**: on first setup Cancel ends the run, and when changing the address it goes back to Options. Then check `GET /api/heartbeat` answers and is 5.4 or newer.
+4. **Server:** if the card has no `romm-sync/server.json`, ask for the address (`Text`) and save it there. It must start with `http://` or `https://` and name a server, with an optional port and path; the plugin checks this before saving, with the URL parser Extism uses, because Extism ends the call on an address it can't parse ([3.2](#32-the-plugin-host-pocket-sync), network failures). An answer that isn't an address, an empty one included, offers **Try again** and **Cancel**: on first setup Cancel ends the run, and when changing the address it goes back to Options. Then check `GET /api/heartbeat` answers and is 5.5 or newer.
 5. **Pair:** start pairing with the Pocket ID and the name "Analogue Pocket", log the approval link and code, open RomM's approval page (`open_url`), and poll every 2 seconds until it's approved, denied or expired ([8.1](#81-pairing)). The approver can rename the device on that page. A denial, an expired code or a failed request offers Connect again.
 6. **Save the sign-in:** if `server.json` has no RomM device ID, or has the one pairing returned, save the token as `api_key` and the device ID as `romm_device_id` there. A different ID means pairing gave the Pocket a new device: ask **Pair as new device**, **Unpair** or **Cancel** before saving anything ([13](#13-safety-rules), rule 8). Once saved, check the granted permissions against the ones requested and say which features are off if any were left out.
 7. **Choose the Pocket collection:** offer **Use "Analogue Pocket"** (created if it doesn't exist) or the user's other regular collections as buttons. Smart and virtual collections are never listed. Save the choice as `collection` in `server.json`.
@@ -178,7 +178,7 @@ RomM:    changed since the last sync, 2026-11-17 21:40
 [Keep Pocket's for all the rest] [Use RomM's for all the rest]
 ```
 
-Whichever copy isn't chosen is kept ([10.5](#105-conflicts-and-keeping-the-other-copy)). **Skip for now** leaves both untouched and asks again next sync. A deletion on either side, or RomM going back to an older version, counts as a change and is described in the question.
+Whichever copy isn't chosen is kept ([10.5](#105-conflicts-and-keeping-the-other-copy)). **Skip for now** leaves both untouched and asks again next sync. A deletion on either side counts as a change and is described in the question.
 
 ### 5.5 Options and Settings
 
@@ -229,7 +229,7 @@ The plugin is one Rust crate with modules split along these lines. Logic that do
 | `pocket_sync` | What the plugin uses of Pocket Sync (the log, HTTP, `open_url`, waiting) behind a trait, so tests use a fake in place of Extism |
 | `romm::client` | HTTP over Extism: base URL, bearer token, JSON, error mapping (401, 403, 404, 409, 429), multipart bodies, `Range` downloads |
 | `romm::pairing` | Device pairing's calls: start it, and poll it once for the token and device ID; the permissions asked for. `flow` opens the approval page, waits between polls and writes the log, since that's text the user sees |
-| `romm::api` | Typed calls: heartbeat, devices, collections, games, files, firmware, systems, saves, installs |
+| `romm::api` | Typed calls: heartbeat, devices, collections, games, files, firmware, systems, save channels and snapshots, installs |
 | `card` | Checking the card, reading `core.json` and `data.json` (game slots and BIOS files), card paths, the plugin's card files (`device.json`, `server.json`) |
 | `platforms` | RomM system ↔ Pocket platform ID mapping, checked against installed cores |
 | `manifest` | Loading, saving (safely, with `.bak`) and querying the record of what the plugin put on the card |
@@ -263,7 +263,7 @@ Every file has a `schema` number, so a later plugin can tell an older file. `dev
 }
 ```
 
-- `pocket_id` is a random UUID. It's sent as RomM's `client_device_identifier`, so pairing this Pocket again with the same server and user gets the same RomM device, while it exists. Its first 8 hex digits name the Pocket slot ([10.1](#101-where-saves-live)). It must parse as a UUID, so a card edited by hand can't put a path into the file names it's used for.
+- `pocket_id` is a random UUID. It's sent as RomM's `client_device_identifier`, so pairing this Pocket again with the same server and user gets the same RomM device, while it exists. Its first 8 hex digits name the Pocket channels ([10.1](#101-where-saves-live)). It must parse as a UUID, so a card edited by hand can't put a path into the file names it's used for.
 - `last_synced_at` is `null` until the first sync finishes.
 - Only `pocket_id` is required. Fields from a newer plugin are kept when this one writes the file.
 - A `device.json` that can't be read, or doesn't match its format, is left alone and the run stops, because a new ID would make RomM see a different Pocket. The user restores it, or deletes it to sync as a new Pocket.
@@ -321,8 +321,9 @@ Every file has a `schema` number, so a later plugin can tell an older file. `dev
       "save": {
         "path": "Saves/gba/common/Metroid Fusion (USA).sav",
         "base_md5": "…",
-        "romm_save_id": 991,
-        "romm_updated_at": "2026-11-17T21:40:00Z",
+        "romm_channel_id": "0193b8e2-7c4a-7d10-9f3e-5a2b8c1d4e6f",
+        "romm_file_id": 5678,
+        "romm_snapshot_id": 991,
         "romm_content_hash": "…"
       },
       "added_at": "2026-11-18T09:05:00Z"
@@ -342,7 +343,7 @@ Every file has a `schema` number, so a later plugin can tell an older file. `dev
 
 - Keyed by RomM game ID; every lookup is by ID, never by name. `name` and `platform` (the Pocket platform) are kept for logs, renames and recovery.
 - `size` and `md5` are the file as written to the card; `romm_file_size` and `romm_file_md5` are RomM's file, which differ when the game was unzipped. `romm_file_md5` is `null` when RomM has no hash for the file. `romm_file_name` spots a rename in RomM ([9.3](#93-planning)). `source` is `file` when RomM's file was copied as it is, and `zip-member` when the card file was unpacked from RomM's zip.
-- `save` is missing until the game has a synced save. If the save file is deleted on the Pocket, the record stays, so the plugin knows it was deleted rather than never made ([10.3](#103-decisions)). When the game is removed, the whole entry goes, save record included.
+- `save` is missing until the game has a synced save. `base_md5` is the card file's MD5 when it was last synced. `romm_channel_id` is the game's Pocket channel and `romm_file_id` the RomM file it's on; `romm_snapshot_id` is the snapshot the Pocket holds there, and `romm_content_hash` that snapshot's save's MD5 ([10.2](#102-records)). If the save file is deleted on the Pocket, the record stays, so the plugin knows it was deleted rather than never made ([10.3](#103-decisions)). When the game is removed, the whole entry goes, save record included.
 - `bios_files` holds the BIOS files the plugin put on the card, keyed by their path, since two cores can share one. `size` and `md5` are the file as written; `romm_firmware_id`, `romm_file_name` and `romm_file_md5` are RomM's firmware file it came from, which is copied as it is. `romm_file_md5` is `null` when RomM has no hash for it.
 - `revision` goes up on every write, so a computer can tell whether a cached copy is current.
 - Written to `manifest.json.tmp`, then the old file is renamed to `manifest.json.bak` and the new one renamed into place. An old file that can't be read isn't kept, so the backup stays the last good copy. On load, a missing or broken `manifest.json` falls back to `.bak`, except for Unpair, which reads only `manifest.json` ([5.5](#55-options-and-settings)). When neither can be read, Sync now stops and leaves both alone.
@@ -385,10 +386,12 @@ Permissions requested when pairing, covering every planned milestone so nobody h
 | One game | `GET /api/roms/{id}` | `roms.read` |
 | Read RomM's region order | `GET /api/config` (`SCAN_REGION_PRIORITY`), without the sign-in | none |
 | Download a game file | `GET /api/roms/{id}/content/{file_name}?file_ids={file_id}` with `Range: bytes=…` | `roms.read` |
-| List a game's saves | `GET /api/saves?rom_id=…&slot=<Pocket slot>&device_id=…` | `assets.read`, `devices.read` |
-| Upload a save | `POST /api/saves?rom_id=…&slot=<Pocket slot>&emulator=analogue-pocket&device_id=…&overwrite=…&content_hash=…`, multipart field `saveFile` | `assets.write`, `devices.write` |
-| Download a save | `GET /api/saves/{id}/content?device_id=…` (also records the device as synced) | `assets.read`, `devices.read` |
-| Confirm the Pocket holds a save | `POST /api/saves/{id}/downloaded` `{device_id, content_hash}` | `devices.write` |
+| The Pocket channels on the games' files, each with its current snapshot | `GET /api/channels?rom_file_id=…&rom_file_id=…` | `assets.read` |
+| One channel, by its ID | `GET /api/channels?channel_id=…` (`404` when it's gone) | `assets.read` |
+| Upload a save | `POST /api/snapshots`, multipart: part `manifest`, JSON `{rom_file_id, channel_id, label, expected_current_id, save: {hash, shape: "SINGLE", format: "native"}, emulator: "analogue-pocket"}`, and part `save`, the file. Without `channel_id`, the push makes a new channel with the `label` | `assets.write` |
+| Download a save | `GET /api/saves/{save_id}/content`, the current snapshot's save | `assets.read` |
+| Record the Pocket as holding a snapshot | `GET /api/snapshots/{id}?hold=true` | `assets.read` |
+| Keep the copy not chosen in a save conflict | `PATCH /api/snapshots/{id}` `{"is_pinned": true}` | `assets.write` |
 | (M6) Accept installs | `PUT /api/devices/{device_id}` `{"capabilities": {"remote_install": true}}` | `devices.write` |
 | (M6) Add claimed games to the collection | `POST /api/collections/{id}/roms` `{rom_ids}` | `collections.write` |
 | (M6) Claim install requests | `POST /api/devices/{device_id}/installs/claim` (only the device's own token) | `devices.write`, `roms.read` |
@@ -415,10 +418,14 @@ Permissions requested when pairing, covering every planned milestone so nobody h
 
 ### 8.2 Save rules that matter
 
-- RomM matches saves by game, user and slot. The `emulator` label only sets the storage path and the "saved by" text.
-- An upload with `device_id` and a slot, without `overwrite`, gets **409** when the slot's newest save isn't the version this device last synced.
-- `overwrite=true` skips that check and RomM's same-content check.
-- Old versions are pruned per user, game and slot: up to 50 by default (`MAX_SAVES_PER_SLOT`), or 10 when the upload asks for `autocleanup`. The plugin doesn't ask for `autocleanup`.
+The wire format and RomM's source are in the [RomM API research](research/romm-api.md#save-channels-and-snapshots).
+
+- **A channel belongs to one file** of one game, by the file's SHA-1, or its name and size when RomM has no hash. A push names the file (`rom_file_id`), and one into a channel of another file gets `422`. When RomM's file for a game is replaced, the game's channels stay on the old one.
+- **A push names the snapshot it builds on** (`expected_current_id`, `null` for an empty channel). When the channel's current is another, RomM keeps the push as a branch, answers **409** with the current, and leaves the current as it is. The plugin always sends it: left out, RomM takes the current the Pocket last saw, and listing channels counts as seeing.
+- **A push RomM already has** (the current's save, or one that differs only in a clock or scratch RAM RomM leaves out of a save's identity) is answered `200` with the current, and the Pocket is recorded as holding it.
+- **RomM records the snapshot each device holds** in each channel: when it pushes, and when it downloads with `hold=true`.
+- **Old snapshots are pruned per channel:** the newest 10 by default (`SNAPSHOT_RETENTION`), plus the current and pinned ones. An unpinned branch goes after 30 days (`SNAPSHOT_BRANCH_LIFETIME_DAYS`). Snapshots can't be deleted. A channel's save goes when someone deletes the channel, or pushes a snapshot without a save. Restoring an older snapshot in RomM makes a new one.
+- The Pocket's token is bound to its device, so channel and snapshot calls act for the Pocket without a `device_id`, and need only `assets.read` and `assets.write`.
 
 ## 9. Game sync
 
@@ -542,17 +549,19 @@ Built so far: all of the above. Games a sync removes don't count in step 1. Defe
 ### 10.1 Where saves live
 
 - **On the Pocket:** `Saves/<platform>/common/<rom stem>.sav`, written by whichever core plays the game. Only `.sav` files are synced. `.rtc` clock files (mincer_ray.GBA) stay on the card untouched, except that both move with their game when it gets a new name: RomM renamed its file, or has another file for it under a new name ([9.3](#93-planning)).
-- **In RomM:** the **Pocket slot**, `analogue-pocket-<first 8 hex digits of the Pocket ID>` (for example `analogue-pocket-6f1c5d0e`), labelled `analogue-pocket`, holding the file byte for byte under its card name.
-- Each Pocket is its own RomM device with its own slot. Pockets never share saves with each other, and in v1 not with libretro clients either ([ADR 0001](adr/0001-pocket-saves-stay-separate.md)).
+- **In RomM:** the game's **Pocket channel**, a channel on the RomM file the plugin copied, labelled `analogue-pocket-<first 8 hex digits of the Pocket ID>` (for example `analogue-pocket-6f1c5d0e`). Each of its snapshots holds the card file byte for byte under its card name, as a `native` save of one file, with `emulator` `analogue-pocket`.
+- **Finding it:** the channel the save record names (`romm_channel_id`). A game without one takes the oldest of the user's channels on its file with the Pocket's label, or gets a new one from its first push.
+- **A new file means a new channel.** A channel belongs to one file ([8.2](#82-save-rules-that-matter)). When RomM's file for the game is replaced, or the plugin copies another of the game's files ([9.3](#93-planning)), the recorded channel is no longer on the game's file. The save then goes to a new Pocket channel on the game's file, as a save never synced there, and the old channel stays in RomM.
+- Each Pocket is its own RomM device with its own channels. Pockets never share saves with each other, and in v1 not with libretro clients either ([ADR 0001](adr/0001-pocket-saves-stay-separate.md)).
 
 ### 10.2 Records
 
-- RomM records which version of the Pocket slot the Pocket last synced.
-- The manifest keeps the same thing on the card (`base_md5`, `romm_save_id`, `romm_updated_at`, `romm_content_hash`), so decisions don't depend on the server alone and any computer can carry on.
+- RomM records which snapshot of each Pocket channel the Pocket holds.
+- The manifest keeps the same thing on the card (`base_md5`, `romm_channel_id`, `romm_file_id`, `romm_snapshot_id`, `romm_content_hash`), so decisions don't depend on the server alone and any computer can carry on.
 
 ### 10.3 Decisions
 
-Each side is compared with the last-synced state in the manifest's save record.
+Each side is compared with the last-synced state in the manifest's save record. A record whose channel is no longer on the game's file is compared as never synced ([10.1](#101-where-saves-live)).
 
 **The Pocket's side:**
 - **same:** the card file's MD5 equals `base_md5`;
@@ -561,12 +570,11 @@ Each side is compared with the last-synced state in the manifest's save record.
 - **new:** a card file but no save record (never synced);
 - **none:** neither.
 
-**RomM's side** (the Pocket slot's newest version):
-- **same:** its `id` and `content_hash` match the record;
-- **newer:** it's newer than the recorded version;
-- **older:** the recorded version is gone from the slot and the newest left is older, because someone deleted newer versions in RomM;
-- **deleted:** there's a save record but the slot is empty;
-- **new:** a save in the slot but no save record;
+**RomM's side** (the Pocket channel's current snapshot):
+- **same:** it's the recorded snapshot (`romm_snapshot_id`);
+- **newer:** another snapshot is current, and it has a save;
+- **deleted:** there's a save record, but the Pocket channel is gone or its current has no save;
+- **new:** a Pocket channel whose current has a save, but no save record;
 - **none:** neither.
 
 | Pocket | RomM | Action |
@@ -575,39 +583,39 @@ Each side is compared with the last-synced state in the manifest's save record.
 | changed | same | upload |
 | same | newer | back up the Pocket's copy, then download |
 | same | deleted | back up the Pocket's copy, delete it on the card, drop the record |
-| same | older | **ask** (save conflict) |
-| changed | newer, older or deleted | **ask** (save conflict) |
+| changed | newer or deleted | **ask** (save conflict) |
 | deleted | same | nothing: it stays deleted |
-| deleted | newer or older | **ask** (save conflict) |
+| deleted | newer | **ask** (save conflict) |
 | deleted | deleted | drop the record |
 | new | none | upload |
 | none | new | download |
-| new | new | **ask**, unless the contents are identical |
+| new | new | **ask** (save conflict) |
 | none | none | nothing |
 
-- RomM's copy only changes when someone uploads, restores or deletes a save there by hand. RomM going back to an older version is asked about rather than rolling the Pocket back.
-- Identical contents are never a conflict. The plugin records the match and confirms it to RomM (`POST /api/saves/{id}/downloaded`), otherwise RomM answers the next upload with `409`.
+- **Identical contents are never a conflict.** Whenever RomM's current save has the card file's MD5, the plugin records that snapshot as the one the Pocket holds (`hold=true`) and goes on, whatever the table says. That covers the same save on both sides, and a run cut off after an upload, before the manifest was written.
+- RomM's copy only changes when someone pushes, restores or deletes a save there by hand. Restoring an older snapshot in RomM makes a new one, which the Pocket takes as newer.
 - **A save deleted on the Pocket stays deleted.** Its record stays in the manifest with no card file. RomM's copy comes back in two ways: RomM's copy changes (asked, since both sides changed), or the game is removed and later added back ([10.6](#106-removed-games)). If the Pocket writes a new save for the game, that one is "changed" and is uploaded. A **Restore deleted saves** option is planned for later ([section 18](#18-milestones)).
 - **A save deleted in RomM is deleted on the Pocket too,** after a backup to `host/backups/`, unless the Pocket's copy also changed, which makes it a save conflict.
 - Saves are small, so hashing them on the card is acceptable.
 
 ### 10.4 Upload and download details
 
-- **Upload** with `device_id`, the Pocket slot, `content_hash` and without `overwrite`. A `409` means RomM's copy changed after the check, so the game joins the conflict questions.
-- **"Keep Pocket's"** in a conflict uploads with `overwrite=true`.
-- **RomM quirk (also worked around in Rommarch):** uploading a save identical to an older version returns that older version. If the reply is older than the newest listed, upload again with `overwrite=true` so it becomes the newest.
-- **Download** with `device_id`, staged in `host/tmp/`; the card's copy is backed up to `host/backups/` first, then RomM's is copied to the card as `.part` and renamed.
+- **Reading RomM's side:** one `GET /api/channels` lists the Pocket channels on the files of the collection's games. A recorded channel it doesn't list is asked for by its ID: gone (`404`) means it was deleted in RomM, and one on another file, or on none, means the game's file changed ([10.1](#101-where-saves-live)). The games being removed are listed one at a time, since a single file RomM no longer has fails a whole listing ([research](research/romm-api.md#gotchas), gotcha 15).
+- **Upload:** push to the Pocket channel with the recorded snapshot as `expected_current_id`, and the card file as a `SINGLE`, `native` save with its MD5. A new channel (none yet, or the recorded one deleted in RomM) is made by a push with no `channel_id`, `null` as `expected_current_id`, and the Pocket's label. `201` (a new current) and `200` (RomM's current already holds it) are recorded: the snapshot RomM answers with, its save's hash, and the card file's MD5 as `base_md5`. A `409` means RomM's copy changed after the check: RomM kept the push as a branch, and the game joins the conflict questions.
+- **Download:** the current snapshot's save, staged in `host/tmp/`. The card's copy is backed up to `host/backups/` first, then RomM's is copied to the card as `.part` and renamed, and the snapshot is recorded as held (`hold=true`).
 - **The Pocket must be off the card while it syncs.** Pocket Sync already requires the card to be in a reader, or the Pocket in USB mode.
 
 ### 10.5 Conflicts and keeping the other copy
 
-- **"Keep Pocket's":** the Pocket's copy is uploaded with `overwrite=true`, and RomM's stays in the Pocket slot's version history. If the Pocket's side is a deletion, nothing is uploaded and the save stays deleted.
-- **"Use RomM's":** the Pocket's copy, if there is one, is backed up to `host/backups/` on this computer and uploaded to `<Pocket slot>-conflict`, so it isn't stuck on one computer. Then RomM's copy is written to the card, or, if RomM's side is a deletion, the card file is deleted.
+The copy not chosen is pinned in RomM, so pruning never drops it ([8.2](#82-save-rules-that-matter)).
+
+- **"Keep Pocket's":** the Pocket's copy is pushed with RomM's current as `expected_current_id`, so it becomes the current, and RomM's copy, now the snapshot before it, is pinned when it has a save. If the Pocket's side is a deletion, nothing is pushed, the save stays deleted, and RomM's current is recorded as the one the Pocket holds.
+- **"Use RomM's":** the Pocket's copy, if there is one, is backed up to `host/backups/` on this computer and pushed on the recorded snapshot, so RomM keeps it as a branch, which is pinned: it isn't stuck on one computer. When the question came from a `409`, that branch is already there, and is pinned. When the Pocket channel itself was deleted in RomM, there's no channel to keep a branch in, and the backup on this computer is the only copy. Then RomM's copy is written to the card, or, if RomM's side is a deletion, the card file is deleted.
 - **Skip for now:** nothing moves; the question comes back next sync. A game being removed stays on the card until it's answered.
 
 ### 10.6 Removed games
 
-When a game leaves the Pocket collection, its save is synced one last time (step 4 of [5.2](#52-sync-now)). Then the game's manifest entry goes, and the `.sav` stays on the card, ignored. If the game comes back later, the leftover save is treated as never synced: uploaded if the Pocket slot is empty, asked about unless identical otherwise. A save deleted on the Pocket before the game was removed is forgotten with the record, so adding the game back brings RomM's copy down again.
+When a game leaves the Pocket collection, its save is synced one last time (step 4 of [5.2](#52-sync-now)). Then the game's manifest entry goes, and the `.sav` stays on the card, ignored. If the game comes back later, the leftover save is treated as never synced: uploaded if the game has no Pocket channel with a save, asked about unless identical otherwise. A save deleted on the Pocket before the game was removed is forgotten with the record, so adding the game back brings RomM's copy down again. A removed game whose file RomM no longer has can't be synced that last time: the log says so, and its save stays on the card.
 
 ### 10.7 Shared saves (later)
 
@@ -621,7 +629,7 @@ A later milestone lets a game carry on between the Pocket and libretro clients (
 
 Designed now, built in M6.
 
-- **Prerequisites:** RomM 5.4+ with `DEVICE_INSTALL_ENABLED` on (the default). Pairing already grants `devices.write` and `roms.read`.
+- **Prerequisites:** RomM 5.5+ (the plugin's own minimum; Install on device came in 5.4) with `DEVICE_INSTALL_ENABLED` on (the default). Pairing already grants `devices.write` and `roms.read`.
 - **Offering installs:** the plugin marks the device as accepting installs (`remote_install`) once M6 ships. "Analogue Pocket" then appears in RomM's Install on device dialog.
 - **Lifecycle:** `pending` → `taken` (claim) → `done`, `already_installed` or `failed` (reported by the plugin), or `cancelled` (by the user in RomM).
 - **Claiming** happens at the start of Sync now and returns every request the device holds, including ones taken by a run that was cut off.
@@ -725,23 +733,25 @@ Menu ──Exit──► Exit
 |---|---|---|
 | Unit | Mapping, choosing files, planning (including adopt, rename and hold), manifest load/save/recovery, save decisions, parsing RomM replies | `cargo test` on the normal host target; the logic modules don't depend on Extism |
 | Plugin | The whole flow against a fake card and a fake RomM | pocket-plugin's `demo_host` runs `plugin.wasm` from the terminal, or Pocket Sync runs it, with `test-pocket/` as the card ([running-locally.md](running-locally.md)) |
-| Fake RomM | Pairing (pending, slow down, denied, expired, approved), heartbeat, collections, the game list with `collection_id` and `with_files`, file downloads with `Range`, saves with slots and `409`, (M6) install requests | A small fake server in `tools/`, started from the one used for Rommarch, which already does pairing, collections, games and saves |
+| Fake RomM | Pairing (pending, slow down, denied, expired, approved), heartbeat, collections, the game list with `collection_id` and `with_files`, file downloads with `Range`, save channels and snapshots (`200` for a push RomM already has, `409` with a branch), (M6) install requests | A small fake server in `tools/`, started from the one used for Rommarch, which already does pairing, collections, games and saves |
 | Fake card | Several `Cores/*/core.json` and `data.json` samples, `Assets/`, `Saves/` | Fixtures in `plugin/tests/fixtures/card/` |
-| Real | A real Pocket and a real RomM 5.4 server | By hand before each release, in Pocket Sync on macOS, Windows and Linux |
+| Real | A real Pocket and a real RomM 5.5 server | By hand before each release, in Pocket Sync on macOS, Windows and Linux |
 
 Cases worth a test each:
 - a run cut off mid-download, mid-copy, and mid-manifest write;
 - the card filling up;
-- `409` on upload;
-- an identical save upload getting an older version back;
+- `409` on upload, answered with **Use RomM's**: the branch is pinned;
+- a push RomM already has, answered `200`;
 - a game replaced in RomM, and a game renamed in RomM;
+- a game whose RomM file changed: its save goes to a new Pocket channel, and the old one stays;
 - an identical file already on the card (adopt) and a different one (skip);
 - a file deleted on the card;
 - a removed game whose save conflict is skipped;
 - a save deleted on the Pocket: stays deleted over several syncs, is asked about when RomM's copy changes, follows a rename, is uploaded when the Pocket saves again, and comes back when the game is removed and added back;
-- a save deleted in RomM, with and without changes on the Pocket;
-- RomM's newest save version deleted, so RomM goes back to an older one;
+- a save deleted in RomM, with and without changes on the Pocket: the Pocket channel deleted, and a snapshot without a save;
+- an older snapshot restored in RomM;
 - a run cut off right after a save upload;
+- a removed game whose file RomM no longer has;
 - the server address changed in Options and by hand, keeping the rest of `server.json`;
 - a `server.json` written by hand with only `host`, and one that can't be read;
 - an address that refuses the connection: the run ends, and Options is still reachable on the next run;
@@ -784,7 +794,7 @@ Each milestone is small, tested commits, with its tests passing before the next 
 | M1 | Server and pairing | Pocket ID, server address in `server.json` with Connect and Options, heartbeat check, pairing with polling, token in `server.json`, permission check, Unpair, new-device check |
 | M2 | Games: add | Choose or create the Pocket collection; plan and copy the games of every mapped system ([9.1](#91-systems)); copy the BIOS files they need from RomM's firmware ([9.5](#95-bios-files)); manifest; checking each game in memory (staging in `host/tmp/` comes with pieces, M3); `.part` then rename |
 | M3 | Games: update, rename, remove, repair | Updates and renames from what RomM says about each file against the manifest, without reading the card; confirmed removals; **Repair** in Settings, which checks the card's files, adopts existing ones and recovers after a cut-off sync, BIOS files included; `Range` downloads |
-| M4 | Saves | Pocket slot, decisions, conflicts, backups, final sync for removed games |
+| M4 | Saves | RomM 5.5 required, Pocket channels, decisions, conflicts, backups, final sync for removed games |
 | M5 | First stable release (v1) | Each mapped system checked on a real Pocket, its cores' BIOS files in the table of known ones ([9.5](#95-bios-files)), README, `plugin.json`, the v1.0.0 release, a real-Pocket test on all three operating systems |
 | M6 | Install on device | Accept installs, claim, add to the collection, report outcomes |
 | Later | Shared saves (per system), Restore deleted saves (Settings), translations into other languages, save states, pupdate, fetching only changed games ([9.3](#93-planning), end) | |
@@ -809,9 +819,9 @@ Test releases, numbered v0.x, can come out between milestones so the plugin can 
 - Plugin interface and `demo_host`: <https://github.com/openfpga-library/pocket-plugin>
 - Extism: <https://extism.org>
 - openFPGA `data.json` (save slots): <https://www.analogue.co/developer/docs/core-definition-files/data-json>
-- RomM: <https://github.com/rommapp/romm>, version 5.4.0 or newer. Source read for this design:
+- RomM: <https://github.com/rommapp/romm>, version 5.5.0 or newer. Source read for this design:
   - `backend/endpoints/device/auth.py` and `backend/utils/device_auth.py` (pairing)
-  - `backend/endpoints/saves.py` (save sync, `409`, pruning)
+  - `backend/endpoints/channels.py`, `backend/endpoints/snapshots.py` and `backend/handler/snapshots/` (save channels and snapshots, at 5.5.2), and `backend/endpoints/saves.py` (downloading a snapshot's save)
   - `backend/endpoints/collections.py` and `backend/handler/database/rom_filters.py` (collections and the game list)
   - `backend/endpoints/device/install.py` and `backend/handler/device_install/` (Install on device)
   - `docker/init_scripts/init` (Valkey persistence)

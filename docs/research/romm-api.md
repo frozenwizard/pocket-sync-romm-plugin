@@ -1,13 +1,14 @@
 # RomM API
 
-**Status:** research notes, 2026-11-19; physical, missing and renamed games and empty hashes added 2026-11-28; firmware added 2026-12-06. Read from RomM's source (`rommapp/romm` at `c9d06c8`, 2026-11-19) and RomP's client (`RompEmu/RomP` at `1f16682`, 2026-11-15). Nothing here was called against a live server. Covers every endpoint RomP calls and every endpoint [Architecture.md §8](../Architecture.md#8-romm-api-used) plans for the plugin. RomM has 292 routes in all; the rest are in the OpenAPI spec.
+**Status:** research notes, 2026-11-19; physical, missing and renamed games and empty hashes added 2026-11-28; firmware added 2026-12-06; [save channels and snapshots](#save-channels-and-snapshots) added 2026-12-15, read from RomM 5.5.2 (tag `5.5.2`). Read from RomM's source (`rommapp/romm` at `c9d06c8`, 2026-11-19) and RomP's client (`RompEmu/RomP` at `1f16682`, 2026-11-15). Nothing here was called against a live server. Covers every endpoint RomP calls and every endpoint [Architecture.md §8](../Architecture.md#8-romm-api-used) plans for the plugin. RomM has 292 routes in all; the rest are in the OpenAPI spec.
 
 ## Summary
 
 - **OpenAPI:** yes. Every RomM server serves its spec at `/openapi.json`, with Swagger UI at `/api/docs` and ReDoc at `/api/redoc`. RomP doesn't use it; its client is written by hand.
 - **Auth:** a bearer client token (`rmm_…`) from device pairing. Each endpoint needs one or more permissions (scopes).
 - **Shapes:** JSON in and out, except uploads (multipart, with the metadata in the query string, not the form) and file content (raw bytes).
-- **RomP** calls 46 routes plus one Socket.IO channel. The plugin needs 20 of those routes: 16 in v1 and 4 more for M6.
+- **RomP** calls 46 routes plus one Socket.IO channel (counted 2026-11-19, before RomM 5.5). The plugin needs 24 routes: 20 in v1 and 4 more for M6. RomP calls 21 of them.
+- **Saves changed in 5.5:** RomM 5.5.0 (2026-12-06) keeps saves in channels of snapshots, one channel per playthrough of one game file, written with `POST /api/snapshots`. A push that lost a race is kept as a branch and answered with `409`. The 5.4 slot routes still work and file into channels ([Save channels and snapshots](#save-channels-and-snapshots)).
 - **What clients get wrong:** `/api/roms` returns heavy extras unless told not to; `updated_after` is strict and its `+00:00` must be escaped; collections take multipart forms and `PUT` replaces the whole membership; save calls with a `device_id` need `devices.*` as well as `assets.*`; a hash RomM didn't compute is `""`; physical and missing games come back in game lists. Details in [Gotchas](#gotchas).
 
 ## OpenAPI
@@ -91,16 +92,35 @@ RomM is a FastAPI app (`backend/main.py:118-124`) that keeps FastAPI's default s
 
 | Call | Permission | RomP | Plugin |
 |---|---|---|---|
-| `GET /api/saves` | `assets.read` + `devices.read` | ✓ | ✓ |
-| `POST /api/saves` | `assets.write` + `devices.write` | ✓ | ✓ |
-| `GET /api/saves/{id}/content` | `assets.read` + `devices.read` | ✓ | ✓ |
-| `POST /api/saves/{id}/downloaded` | `devices.write` | ✓ | ✓ |
+| `GET /api/saves` | `assets.read` + `devices.read` | ✓ | |
+| `POST /api/saves` | `assets.write` + `devices.write` | ✓ | |
+| `GET /api/saves/{id}/content` | `assets.read` + `devices.read` | ✓ | see below |
+| `POST /api/saves/{id}/downloaded` | `devices.write` | ✓ | |
 | `GET /api/states` | `assets.read` | ✓ | |
 | `POST /api/states` | `assets.write` | ✓ | |
 | `GET /api/states/{id}/content` | `assets.read` | ✓ | |
 | `POST /api/states/delete` | `assets.write` | ✓ | |
 | `POST /api/screenshots` | `assets.write` | ✓ | |
 | `GET /api/screenshots/{id}/content` | `assets.read` | ✓ | |
+
+### Save channels and snapshots (RomM 5.5)
+
+Naming a `device_id` other than the token's own also needs `devices.write`; a token bound to a device acts for it without one.
+
+| Call | Permission | RomP | Plugin |
+|---|---|---|---|
+| `GET /api/channels` | `assets.read` | ✓ | ✓ |
+| `POST /api/channels` | `assets.write` | ✓ | |
+| `PATCH /api/channels/{id}` | `assets.write` | | |
+| `POST /api/channels/{id}/attach` | `assets.write` | | |
+| `DELETE /api/channels/{id}/held` | `assets.read` | | |
+| `DELETE /api/channels/{id}` | `assets.write` | | |
+| `GET /api/snapshots` | `assets.read` | ✓ | |
+| `GET /api/snapshots/{id}` (`hold=true`) | `assets.read` | ✓ | ✓ |
+| `POST /api/snapshots` | `assets.write` | ✓ | ✓ |
+| `PATCH /api/snapshots/{id}` | `assets.write` | ✓ | ✓ |
+| `GET /api/saves/{id}/content` (a snapshot's save) | `assets.read` | ✓ | ✓ |
+| `GET /api/saves/layouts` | `assets.read` | | later |
 
 ### Play tracking
 
@@ -433,6 +453,91 @@ An optional `screenshotFile` part can go alongside. The response is the new `Sav
 
 **`POST /api/saves/{id}/downloaded`**, JSON `{"device_id": "…", "content_hash": "…"}` → `SaveSchema`. This tells RomM the device holds this exact version. It exists from RomM 5.4; RomP only logs a failure.
 
+### Save channels and snapshots
+
+RomM 5.5 (#5198) keeps saves in **channels**. A channel is one playthrough of one game file, owned by one user, and points at its current **snapshot**: a fixed checkpoint holding an optional save and a bank of states (`models/channel.py`, `models/snapshot.py`). Read at tag `5.5.2`.
+
+- **Keyed to a file, not a game.** A channel records its file's SHA-1, or its name and size when RomM has no hash (`handler/snapshots/file_key.py`). A push names the file by `rom_file_id`. A push into a channel of another file gets `422`, "the channel belongs to another game" (`handler/snapshots/write.py:312`). RomM moves channels to a new file only when its own converter (rom-converto) replaces one (`move_channels`, `snapshots_handler.py:202`). A file replaced in the library leaves its channels on the old key. `GET /api/roms/{id}` lists the user's channels on the game, whatever their file, then other users' public ones, in `user_channels`.
+- **Labels** are free text up to 255 characters, and not unique.
+- **Kinds:** `channel` (on the line), `branch` (a push that lost a race, kept) and `archival` (left behind when a channel is deleted).
+- **Retention:** each channel keeps its newest `SNAPSHOT_RETENTION` (10) `channel` snapshots, plus pinned ones and the current. An unpinned branch is deleted after `SNAPSHOT_BRANCH_LIFETIME_DAYS` (30) (`handler/snapshots/retention.py`; `snapshots_handler.py:1153-1190`). The heartbeat reports both under `SAVE_SYNC`.
+- **Snapshots can't be deleted.** There's no `DELETE /api/snapshots/{id}`. A channel's save goes away with a push of `"save": null`, or when the channel is deleted, which keeps its current and pinned snapshots as archival ones. Restoring an older snapshot in RomM's Save data tab makes a new snapshot, so a channel's current never goes back to an older ID.
+- **What a device holds:** for each device and channel, RomM records the snapshot the device holds and the current it last saw (`models/device_channel_sync.py`). A push records the device as holding what it pushed, or the current when the push changed nothing. `GET /api/snapshots/{id}?hold=true` records a download, and so does downloading a channel's current save with a `device_id` (`record_device_holds_save`). Listing channels, or a channel's first page of history, records the current as seen.
+
+**`GET /api/channels?rom_file_id=5678&rom_file_id=…`** (also `rom_id` for physical games, `channel_id`, `detached_platform_id` and `device_id`) → array of `ChannelSchema`: the caller's channels on those files, empty ones included.
+
+```json
+{
+  "id": "0193b8e2-…", "label": "analogue-pocket-6f1c5d0e", "is_public": false, "is_hardcore": false,
+  "is_own": true, "owner_username": "…", "current_snapshot_id": 991, "rom_id": 1234,
+  "rom_file_id": 5678, "created_at": "…", "updated_at": "…", "snapshot_count": 3,
+  "current": null
+}
+```
+
+`current` is null while the channel is empty, and otherwise a `SnapshotSchema`. A single unknown or hidden ID fails the whole request with `404`.
+
+**`SnapshotSchema`:** `id`, `digest` (`sha256:…`), `kind`, `parent_snapshot_id`, `channel_id`, `author_user_id`, `device` (`{id, name, client, is_own}` or `null`), `emulator`, `rom_id`, `rom_sha1`, `save_target`, `is_hardcore`, `is_pinned`, `pin_count`, `is_public`, `created_at`, `held_by` (`[{device, synced_at}]`), `save`, `states` and `thumbnail`. `save` is `null` when the snapshot has none, or:
+
+```json
+{
+  "id": 4, "file_name": "Metroid Fusion (USA).sav", "file_size_bytes": 65536,
+  "content_hash": "3f2a…", "identity_hash": "…", "shape": "SINGLE", "format": "native",
+  "emulator": "analogue-pocket", "emulator_version": null, "core": null, "core_version": null,
+  "download_path": "/api/saves/4/content?timestamp=…&name=…", "screenshot": null
+}
+```
+
+**`POST /api/channels`**, JSON `{"rom_file_id": 5678, "label": "…", "id": "<uuid>"}` → `201` `ChannelSchema`. `id` is optional: a client may pick it, so a channel it made offline keeps it, and one already taken gets `409`. A first push with an unknown `channel_id` and a `label` makes the channel too.
+
+**`POST /api/snapshots`** (`device_id` optional, the token's device by default): multipart, with a `manifest` part (JSON, as a text field or a file) and a `save` part holding the bytes. Optional parts: `save_screenshot` and `state:<core>:<slot>`.
+
+```json
+{
+  "rom_file_id": 5678,
+  "channel_id": "0193b8e2-…",
+  "label": "analogue-pocket-6f1c5d0e",
+  "expected_current_id": 991,
+  "save": {"hash": "3f2a…", "shape": "SINGLE", "format": "native"},
+  "emulator": "analogue-pocket"
+}
+```
+
+- `save.hash` is the lowercase hex MD5 of the `save` part, and a mismatch gets `422`. A `SINGLE` save travels raw; `MULTI` and `FOLDER` travel as a zip, and RomM checks which the bytes are (`_assert_shape`). `format` is `native` or `neutral` ([save-conversion.md](save-conversion.md)).
+- `"save": null` writes a snapshot with no save; leaving `save` out carries the parent's. `"save": {"copy_of": <save id>}` copies one of the user's saves in without uploading it.
+- `expected_current_id` is the current the push builds on; `null` expects an empty channel. Left out, RomM takes the current the device last saw, then the snapshot it holds, then an empty channel (`_expected_and_parent`, `write.py:245`).
+- `parent_snapshot_id` defaults to `expected_current_id`. States the manifest doesn't list carry over from the parent.
+- The `save` part may be left out when RomM already has that hash for the game. When it doesn't, the answer is `400` `{"missing": ["save"]}`.
+- `emulator` must be usable as one folder name (`check_emulator_folder_name`, `utils/uploads.py:77`), up to 50 characters.
+
+Answers (`endpoints/snapshots.py:638-660, 778-797`; `handler/snapshots/write.py:750-855`):
+
+| Status | Body | Meaning |
+|---|---|---|
+| `201` | `SnapshotSchema` | The push is the new current |
+| `200` | The current's `SnapshotSchema` | Nothing new: the push has the current's content, or a save with the same identity (only a clock or scratch RAM moved). The device now holds the current |
+| `409` | `{"current": SnapshotSchema or null, "branch": SnapshotSchema, "reason": "moved" or "moved_from_older"}` | The current isn't `expected_current_id`. The push is stored as a branch, which the device now holds; the current doesn't change |
+| `409` | `{"hardcore_downgrade": true}` | A save that isn't hardcore over a hardcore current |
+| `400` | `{"missing": [...]}` | The manifest names content that was neither sent nor already held |
+| `404` | | The file, channel or parent isn't visible to the caller |
+| `422` | `{"rom_file_id": "…"}` or `{"manifest": "…"}` | A channel of another file, a new channel without a label, content that doesn't match its hash, or a bad manifest |
+
+**`GET /api/snapshots?channel_id=…&limit=50&cursor=<id>`** → `SnapshotSchema` array, newest first, up to 100 a page.
+
+**`GET /api/snapshots/{id}?hold=true`** → `SnapshotSchema`, and records it as the device's held snapshot.
+
+**`PATCH /api/snapshots/{id}`**, JSON `{"is_pinned": true}` → `SnapshotSchema`. Any reader may pin. A pinned snapshot, branch or not, is never pruned.
+
+**A snapshot's save:** `GET /api/saves/{save.id}/content` gives its bytes. With a `device_id`, RomM records the device as holding the channel's current when that is the save. `download_path` is the same route with a cache-busting query.
+
+**Other channel calls:** `PATCH /api/channels/{id}` `{label, is_public}` (owner only). `DELETE /api/channels/{id}` → `204` (owner only). `POST /api/channels/{id}/attach` `{rom_file_id}` gives a channel whose game was deleted a file again (`409` when it has one, `422` across systems). `DELETE /api/channels/{id}/held` forgets what the device holds.
+
+**Slots on 5.5:** `POST /api/saves?slot=…` still works.
+- Each upload to a slot gets a file name of its own, so it never rewrites a save a snapshot holds. It becomes the next snapshot in the channel labelled after the slot (`autosave` and `default` map to `default`, `handler/snapshots/legacy.py:21`), keyed to the game's `channel_file_id` (`handler/snapshots/bridge.py`).
+- An upload identical to an older version is made the newest (`saves.py:533-571`), which fixes 5.4's quirk.
+- A legacy write that would rewrite a held save gets `409`, "belongs to a sync channel" (`handler/asset_store.py:216`).
+- RetroArch's WebDAV sync serves a channel's current only when it's native and its own core wrote it (`snapshots_handler.py:470-506`).
+
 ### States and screenshots
 
 - **`GET /api/states?rom_id=5`** → array of `StateSchema`: `id`, `rom_id`, `file_name`, `emulator`, `core`, `updated_at`, and `screenshot` (`{id, …}` or `null`).
@@ -516,16 +621,23 @@ These exist from RomM 5.4 on; older servers answer `404`, which RomP treats as "
 7. **File names go in the path,** so escape them as one segment.
 8. **Defaults RomP restates:** `optimistic=true` on save downloads and `purpose=download` on game files are already the defaults.
 9. **Length limits:** `slot` 255, `emulator` 50, install `reason` 500.
-10. **Endpoints differ by version:** 5.4 added notifications, installs, `content_hash` on uploads and `POST /api/saves/{id}/downloaded`. On older servers check the heartbeat version, or treat `404` as "not supported".
+10. **Endpoints differ by version:** 5.4 added notifications, installs, `content_hash` on uploads and `POST /api/saves/{id}/downloaded`. 5.5 added channels, snapshots and save conversion. On older servers check the heartbeat version, or treat `404` as "not supported".
 11. **No hash is `""`, not `null`.** RomM stores an empty string for each hash it didn't compute: with `filesystem.skip_hash_calculation: true` in its config, on platforms in `NON_HASHABLE_PLATFORMS` (Switch, PS3 to PS5, PC and the like; no cartridge systems), and for 0-byte files (`handler/filesystem/roms_handler.py:86, 221-231`). Older rows can be `null`. Treat both as no hash.
 12. **Physical and missing games come back by default.** Read `is_physical` and `missing_from_fs` on each game, and skip those games. Don't leave them out with `physical=false&missing=false`: a game is flagged missing when a scan can't find its file, such as on a share that wasn't mounted, so leaving it out makes it look gone from the collection, and the plugin would remove it from the Pocket.
 13. **A zip's MD5 isn't the zip's.** RomM hashes the files inside an archive, not the archive itself, so check a downloaded zip by its size ([Game files](#game-files)).
+14. **Send `expected_current_id` with every push.** Left out, RomM takes the current the device last saw, and listing channels records that. A push after a listing would then replace a current the device never synced. RomP always sends it (`crates/romp-app/src/romm/snapshots.rs`).
+15. **One unknown ID fails a channel listing.** `GET /api/channels` answers `404` for the whole request when any `rom_file_id` or `channel_id` in it is unknown or hidden, so a game deleted from RomM breaks a listing of many.
+16. **A channel belongs to one file.** When RomM's file for a game is replaced, the game's channels stay on the old file, and pushing to them with the new one gets `422`. Start a new channel on the new file; `"save": {"copy_of": …}` carries the save across without uploading it.
+17. **Branches expire.** An unpinned branch is deleted after 30 days. Pin a branch that holds a copy to keep.
+18. **`download_path` is root-relative.** It starts with `/api/`, so joining it onto a server under a sub-path drops the sub-path. Build `api/saves/{id}/content` from the save's ID instead.
+19. **A save that starts like a zip is taken as one.** RomM reads bytes as a zip when an archive starts at the first byte (`PK\x03\x04`), so a `SINGLE` save that happens to start that way fails the shape check.
 
 ## Compared with Architecture.md §8
 
 - **The game list call** (`GET /api/roms?collection_id=…&with_files=true…`) should add `with_char_index=false&with_filter_values=false&with_rom_id_index=false&with_provider_metadata=false&order_by=id&order_dir=asc` (gotcha 1).
 - **§9.3's "games with `updated_after` the last sync"** should take "the last sync" from the server's clock, and send the time escaped or with `Z` (gotchas 2 and 3).
-- **Everything else in the §8 table matches RomM's source,** including the extra `devices.*` permissions on save calls and `device_id` in the token response.
+- **The save rows** moved from 5.4's slots to channels and snapshots on 2026-12-15, when the plugin began requiring RomM 5.5. They match RomM 5.5.2's source ([Save channels and snapshots](#save-channels-and-snapshots)).
+- **Everything else in the §8 table matches RomM's source,** including `device_id` in the token response.
 
 ## Sources
 
@@ -534,4 +646,6 @@ These exist from RomM 5.4 on; older servers answer `404`, which RomP treats as "
   - schemas in `backend/endpoints/responses/` and `frontend/src/__generated__/models/`;
   - app setup in `backend/main.py`, `docker/nginx/templates/default.conf.template`.
 - **RomP**, `RompEmu/RomP` at `1f16682`, in `crates/romp-app/src/`: `romm/client.rs` (every call, with wiremock tests), `romm/types.rs`, `romm/pairing.rs`, `romm/device_socket.rs`, `romm/socketio.rs`, `sync.rs`, `download.rs`, `saves.rs`. GPL-3.0-or-later: read for behaviour, not copied.
+- **RomM 5.5.2** (tag `5.5.2`), for channels and snapshots: `backend/endpoints/{channels,snapshots,saves}.py`, `backend/endpoints/responses/snapshots.py`, `backend/handler/snapshots/` (`write.py`, `manifest.py`, `file_key.py`, `legacy.py`, `bridge.py`, `retention.py`), `backend/handler/database/snapshots_handler.py`, `backend/models/{channel,snapshot,device_channel_sync}.py`, and the 5.5.0 release notes.
+- **RomP**, `crates/romp-app/src/romm/snapshots.rs` and `channels.rs` (read 2026-12-13 and 2026-12-15).
 - RomM's route list was pulled from source with Python's `ast` module, without running RomM.

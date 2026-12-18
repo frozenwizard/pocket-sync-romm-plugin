@@ -90,10 +90,14 @@ _Avoid_: fix, verify, rescan, check (on its own)
 A game's in-game save exactly as the Pocket's core wrote it. It belongs to one Pocket and is never shared with another Pocket.
 _Avoid_: srm, save state (save states are the Pocket's Memories, out of scope)
 
-**Pocket slot**:
-The RomM save slot that holds one Pocket's saves and nothing else, named after the Pocket's ID.
-_Avoid_: autosave, save slot (unqualified)
+**Pocket channel**:
+The RomM save channel that holds one game's saves from one Pocket and nothing else: on the RomM file the plugin copied, labelled after the Pocket's ID. A game whose RomM file changes gets a new one.
+_Avoid_: Pocket slot, slot, autosave, save channel (unqualified)
+
+**Snapshot**:
+One version of a save in a Pocket channel, as RomM keeps it. The channel's newest is its current snapshot, and the manifest records the one the Pocket holds.
+_Avoid_: version, save version
 
 **Save conflict**:
-A Pocket save and RomM's copy of it that have both changed since that Pocket last synced it. A deletion, or RomM going back to an older version, counts as a change.
+A Pocket save and RomM's copy of it that have both changed since that Pocket last synced it. A deletion counts as a change.
 _Avoid_: collision, mismatch
