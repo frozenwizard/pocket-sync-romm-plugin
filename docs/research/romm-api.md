@@ -170,7 +170,7 @@ Schema names are the ones in the spec and in `frontend/src/__generated__/models/
 
 (The contents of the sections shown as `{}` are left out here.)
 
-- **Version:** RomP takes the part of `SYSTEM.VERSION` before the first `.` as the major version and needs 5 or more; it also accepts `"development"` (`client.rs:53-69`). The plugin needs 5.4.
+- **Version:** RomP takes the part of `SYSTEM.VERSION` before the first `.` as the major version and needs 5 or more; it also accepts `"development"` (`client.rs:53-69`). The plugin needs 5.5.
 - **Older servers:** `DEVICE_INSTALL` is missing before 5.4, so read it as optional.
 - **Server clock:** the response's HTTP `Date` header is the server's clock. RomP reads it to set its sync cursor (`client.rs:199-206`).
 

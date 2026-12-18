@@ -2,7 +2,7 @@
 
 Run your build in `demo_host`, in the terminal, or in Pocket Sync itself. Both run it on the test Pocket in `test-pocket/`.
 
-You also need a RomM server, version 5.4 or newer, and a RomM user to approve the Pocket when it pairs.
+You also need a RomM server, version 5.5 or newer, and a RomM user to approve the Pocket when it pairs.
 
 Build first, from the repo's root:
 

@@ -2,6 +2,8 @@
 
 A [Pocket Sync](https://github.com/neil-morrison44/pocket-sync) plugin that syncs games and saves between a [RomM](https://github.com/rommapp/romm) library and an Analogue Pocket. The design is in [docs/Architecture.md](docs/Architecture.md).
 
+It requires **RomM 5.5 or newer**, which keeps saves in the channels and snapshots the plugin syncs with. Connecting to an older server stops with a message saying so.
+
 ## Layout
 
 | Path | What it is |

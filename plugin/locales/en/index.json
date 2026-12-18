@@ -101,7 +101,7 @@
     "connected": "Connected to RomM {version}.",
     "no_response": "No answer from {host}.",
     "not_romm": "{host} doesn't answer as a RomM server does (HTTP {status}). Check the address in Options.",
-    "romm_too_old": "RomM Sync needs RomM 5.4 or newer, and {host} has {version}.",
+    "romm_too_old": "RomM Sync needs RomM {minimum} or newer, and {host} has {version}.",
     "unexpected_answer": "{host} gave an answer RomM Sync didn't expect (HTTP {status}).",
     "signed_in": "Signed in.",
     "sign_in_rejected": "RomM didn't accept the sign-in saved in romm-sync/server.json: it expired, or this Pocket's device was deleted in RomM. This Pocket will pair with RomM again.",

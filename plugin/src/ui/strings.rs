@@ -415,10 +415,16 @@ mod tests {
         let english = Strings::new("en");
         let line = english.fill(
             Key::RommTooOld,
-            &[("host", "https://romm.example.com"), ("version", "5.3.2")],
+            &[
+                ("host", "https://romm.example.com"),
+                ("version", "5.3.2"),
+                ("minimum", "5.5"),
+            ],
         );
         assert!(
-            line.contains("https://romm.example.com") && line.contains("5.3.2"),
+            line.contains("https://romm.example.com")
+                && line.contains("5.3.2")
+                && line.contains("5.5"),
             "{line}"
         );
         assert!(!line.contains('{'), "{line}");

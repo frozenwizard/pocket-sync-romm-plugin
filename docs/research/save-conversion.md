@@ -138,7 +138,7 @@ sigil's neutral clock (`clock_gb.h`, `SIGIL_GB_CLOCK_VBA`): ten u32 LE registers
 
 - **ADR 0001 still holds for v1.** M4 can stay byte for byte, one Pocket slot per Pocket. Conversion stays a later, per-system step. This research answers the plugin-or-sigil part of open question 4 (the plugin, to the neutral form). It replaces "which Game Boy layout to write" with "ask RomM for `vbam_standalone`".
 - **§10.7 needs rewording if the maintainer agrees:** a shared system's saves go into the game's `default` channel as `neutral` snapshots through `POST /api/snapshots`, and come back by downloading with `core=`. Not "`autosave` as `<rom stem>.srm` in libretro layout".
-- **Shared saves need RomM 5.5 with sigil installed;** v1 needs 5.4. `GET /api/saves/layouts` returning `503` tells the plugin conversion is off.
+- **Shared saves need sigil installed on the server.** The plugin requires RomM 5.5 since M4, and `GET /api/saves/layouts` returning `503` tells it conversion is off.
 - **Check M4 against RomM 5.5's channels first**, conversion or not. §8.2, §10.3 and §10.4 assume 5.4's slots. The Pocket slot becomes a channel named after it. A legacy write that would rewrite a save a snapshot holds now gets `409`. Find out how `overwrite=true` ("Keep Pocket's") and `POST /api/saves/{id}/downloaded` behave on 5.5 before building on them.
 - **Sharing would still reach few clients today.** Argosy, yes. RomP, the web player and RetroArch's WebDAV sync wouldn't load a neutral Pocket save until they take other emulators' saves.
 
