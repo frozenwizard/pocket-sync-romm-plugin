@@ -796,7 +796,8 @@ fn use_host(run: &mut Run, typed: &str, pocket_sync: &mut impl PocketSync) -> Pl
     connect(run, host, pocket_sync)
 }
 
-/// Checks the server at `host` is RomM 5.4 or newer and signs in, pairing the Pocket if needed,
+/// Checks the server at `host` is RomM `romm::minimum_version()` or newer and signs in, pairing
+/// the Pocket if needed,
 /// then shows the menu, or asks first when pairing gave the Pocket a new device. Otherwise says why
 /// and offers to connect again.
 fn connect(run: &mut Run, host: &str, pocket_sync: &mut impl PocketSync) -> PluginMessage {
@@ -806,8 +807,8 @@ fn connect(run: &mut Run, host: &str, pocket_sync: &mut impl PocketSync) -> Plug
     }
 }
 
-/// Checks the server at `host` is RomM 5.4 or newer, and returns the URL its paths join onto.
-/// `None` once the log says why it can't be used.
+/// Checks the server at `host` is RomM `romm::minimum_version()` or newer, and returns the URL its
+/// paths join onto. `None` once the log says why it can't be used.
 fn check_server(
     strings: &Strings,
     host: &str,
@@ -831,9 +832,14 @@ fn check_server(
                     Key::NotRomm,
                     &[("host", host), ("status", &status.to_string())],
                 ),
-                ConnectError::TooOld(version) => {
-                    strings.fill(Key::RommTooOld, &[("host", host), ("version", &version)])
-                }
+                ConnectError::TooOld(version) => strings.fill(
+                    Key::RommTooOld,
+                    &[
+                        ("host", host),
+                        ("version", &version),
+                        ("minimum", &romm::minimum_version()),
+                    ],
+                ),
             });
             None
         }
@@ -2745,15 +2751,15 @@ mod tests {
         root
     }
 
-    /// RomM 5.4.0 at `host`. The test adds its other answers.
+    /// RomM 5.5.0 at `host`. The test adds its other answers.
     fn romm(host: &str) -> FakePocketSync {
         let mut pocket_sync = FakePocketSync::default();
         let heartbeat_url = format!("{host}/api/heartbeat");
-        pocket_sync.respond("GET", &heartbeat_url, 200, heartbeat("5.4.0"));
+        pocket_sync.respond("GET", &heartbeat_url, 200, heartbeat("5.5.0"));
         pocket_sync
     }
 
-    /// RomM 5.4.0 at `host`, accepting the saved sign-in.
+    /// RomM 5.5.0 at `host`, accepting the saved sign-in.
     fn romm_at(host: &str) -> FakePocketSync {
         let mut pocket_sync = romm(host);
         let device = format!("{host}/api/devices/c1a2");
@@ -2761,7 +2767,7 @@ mod tests {
         pocket_sync
     }
 
-    /// RomM 5.4.0 at `HOST`, ready to start pairing. The test queues its answers to polls.
+    /// RomM 5.5.0 at `HOST`, ready to start pairing. The test queues its answers to polls.
     fn romm_to_pair() -> FakePocketSync {
         let mut pocket_sync = romm(HOST);
         pocket_sync.respond("POST", INIT, 201, test_init_response());
@@ -2793,7 +2799,7 @@ mod tests {
         root
     }
 
-    /// RomM 5.4.0 at `HOST`, rejecting `old_sign_in` and pairing the Pocket as a new device.
+    /// RomM 5.5.0 at `HOST`, rejecting `old_sign_in` and pairing the Pocket as a new device.
     fn romm_with_a_new_device() -> FakePocketSync {
         let mut pocket_sync = romm_to_pair();
         let rejected = test_error_response("Not authenticated");
@@ -2969,7 +2975,7 @@ mod tests {
             pocket_sync.lines[..2],
             [
                 "Connecting to https://romm.example.com…",
-                "Connected to RomM 5.4.0."
+                "Connected to RomM 5.5.0."
             ]
         );
     }
@@ -3021,7 +3027,7 @@ mod tests {
             pocket_sync.lines,
             [
                 "Connecting to https://romm.example.com…",
-                "Connected to RomM 5.4.0.",
+                "Connected to RomM 5.5.0.",
                 "Signed in."
             ]
         );
@@ -3416,10 +3422,13 @@ mod tests {
 
     #[test]
     fn a_server_that_cant_be_used_is_offered_again() {
-        let too_old = english().fill(Key::RommTooOld, &[("host", HOST), ("version", "5.3.2")]);
+        let too_old = english().fill(
+            Key::RommTooOld,
+            &[("host", HOST), ("version", "5.4.2"), ("minimum", "5.5")],
+        );
         let not_romm = english().fill(Key::NotRomm, &[("host", HOST), ("status", "404")]);
         for (status, body, reason) in [
-            (200, heartbeat("5.3.2"), too_old),
+            (200, heartbeat("5.4.2"), too_old),
             (404, "Not Found".to_string(), not_romm),
         ] {
             let mut pocket_sync = FakePocketSync::default();

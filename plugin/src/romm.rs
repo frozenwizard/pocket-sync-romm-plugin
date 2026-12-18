@@ -99,7 +99,7 @@ pub enum ConnectError {
     Request(RequestError),
     /// Something answered, but not as RomM does. Holds the HTTP status.
     NotRomm(u16),
-    /// RomM is older than 5.4. Holds its version.
+    /// RomM is older than `MINIMUM_VERSION`. Holds its version.
     TooOld(String),
 }
 
@@ -358,7 +358,17 @@ fn parse<T: DeserializeOwned>(response: &Response) -> Result<T, RequestError> {
     json::from_slice(&response.body).map_err(|_| RequestError::Unexpected(response.status))
 }
 
-/// Checks the server at `base` is RomM 5.4 or newer, and returns its version.
+/// The oldest RomM the plugin works with, as major and minor version: 5.5 brought RomM's save
+/// channels and snapshots, which save sync uses.
+const MINIMUM_VERSION: (u32, u32) = (5, 5);
+
+/// `MINIMUM_VERSION` as RomM writes a version, such as `5.5`, for the log.
+pub fn minimum_version() -> String {
+    let (major, minor) = MINIMUM_VERSION;
+    format!("{major}.{minor}")
+}
+
+/// Checks the server at `base` is RomM `MINIMUM_VERSION` or newer, and returns its version.
 pub fn connect(pocket_sync: &mut impl PocketSync, base: &BaseUrl) -> Result<String, ConnectError> {
     let request = Request::get(base.api(&["heartbeat"]));
     let response = send(pocket_sync, &request).map_err(ConnectError::Request)?;
@@ -375,14 +385,15 @@ pub fn connect(pocket_sync: &mut impl PocketSync, base: &BaseUrl) -> Result<Stri
     }
 }
 
-/// Whether RomM `version`, such as `5.4.0`, is 5.4 or newer. A development build counts as new.
+/// Whether RomM `version`, such as `5.5.0`, is [`MINIMUM_VERSION`] or newer. A development build
+/// counts as new.
 fn is_supported(version: &str) -> bool {
     if version == "development" {
         return true;
     }
     let mut numbers = version.split('.').map(|part| part.parse::<u32>());
     match (numbers.next(), numbers.next()) {
-        (Some(Ok(major)), Some(Ok(minor))) => (major, minor) >= (5, 4),
+        (Some(Ok(major)), Some(Ok(minor))) => (major, minor) >= MINIMUM_VERSION,
         _ => false,
     }
 }
@@ -765,13 +776,19 @@ mod tests {
     }
 
     #[test]
-    fn romm_5_4_or_newer_is_supported() {
-        for version in ["5.4.0", "5.10.1", "6.0.0", "5.4.0-beta.1", "development"] {
+    fn romm_5_5_or_newer_is_supported() {
+        for version in ["5.5.0", "5.10.1", "6.0.0", "5.5.0-beta.1", "development"] {
             assert!(is_supported(version), "{version}");
         }
-        for version in ["5.3.9", "4.9", "5", "unknown", ""] {
+        for version in ["5.4.2", "5.3.9", "4.9", "5", "unknown", ""] {
             assert!(!is_supported(version), "{version}");
         }
+    }
+
+    #[test]
+    fn the_minimum_version_is_written_as_romm_writes_versions() {
+        assert_eq!(minimum_version(), "5.5");
+        assert!(is_supported(&format!("{}.0", minimum_version())));
     }
 
     const HEARTBEAT: &str = "https://example.com/romm/api/heartbeat";
@@ -784,12 +801,12 @@ mod tests {
 
     #[test]
     fn connecting_reads_the_version_from_the_heartbeat() {
-        let body = r#"{"SYSTEM": {"VERSION": "5.4.0", "GIT_BRANCH": null}, "DEVICE_INSTALL": {}}"#;
-        assert_eq!(connect_to(200, body), Ok("5.4.0".into()));
-        let old = r#"{"SYSTEM": {"VERSION": "5.3.2"}}"#;
+        let body = r#"{"SYSTEM": {"VERSION": "5.5.0", "GIT_BRANCH": null}, "DEVICE_INSTALL": {}}"#;
+        assert_eq!(connect_to(200, body), Ok("5.5.0".into()));
+        let old = r#"{"SYSTEM": {"VERSION": "5.4.2"}}"#;
         assert_eq!(
             connect_to(200, old),
-            Err(ConnectError::TooOld("5.3.2".into()))
+            Err(ConnectError::TooOld("5.4.2".into()))
         );
     }
 
