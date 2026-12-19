@@ -358,7 +358,7 @@ Nothing in `host/` is needed to sync. It holds working files and backups only.
 | Path | Holds | Notes |
 |---|---|---|
 | `host/tmp/` | Downloads in progress and the files unzipped from them, in `host/tmp/<rom_id>/` or `host/tmp/bios-<firmware_id>/`; (M4) staged saves | Each file's folder is deleted once the file is copied or fails. The whole folder is emptied when a run starts, which clears what a stopped run left, and when a sync finishes |
-| `host/backups/saves/<pocket_id>/<platform>/<game>/<timestamp>.sav` | Every save the plugin replaced or lost in a conflict on the card | Newest 10 per game kept |
+| `host/backups/saves/<pocket_id>/<platform>/<save name>/<timestamp>.sav` | Every save the plugin replaced or lost in a conflict on the card | Newest 10 per game kept. `<save name>` is the save's name on the card without `.sav`, and `<platform>` its folder, both taken from the game's checked path, so a hand-edited manifest can't put a backup anywhere else. `<timestamp>` is UTC, such as `20261205T093015Z`, since Windows can't hold `:` in a name, with `-2` and on for another in the same second. Each is written to `.part` and renamed, and is never replaced. A backup that can't be written stops the save being replaced or deleted |
 | `host/log/` | A copy of the last few runs' logs (optional) | For bug reports; no tokens in logs |
 
 ### 7.3 Rules
