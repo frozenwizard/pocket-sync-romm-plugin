@@ -1,6 +1,7 @@
 //! Talking to the RomM server. See Architecture.md, section 8, and docs/research/romm-api.md.
 
 pub mod pairing;
+pub mod snapshots;
 
 use std::fmt;
 
@@ -134,7 +135,8 @@ impl From<RequestError> for DeleteDeviceError {
     }
 }
 
-/// Why RomM didn't give the collections, games, firmware, systems or file asked for.
+/// Why RomM didn't give the collections, games, firmware, systems, file or saves asked for, or take a
+/// save.
 #[derive(Debug, PartialEq)]
 pub enum ListError {
     /// RomM doesn't accept the token (expired, revoked, its device deleted, or from another
