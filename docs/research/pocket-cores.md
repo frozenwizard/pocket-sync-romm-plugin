@@ -1,6 +1,6 @@
 # Pocket cores and platforms
 
-Status: research notes, 2026-12-02; BIOS files added 2026-12-06. What a Pocket's cores say about the games they play and the BIOS files they need, and how RomM's systems map to the Pocket's platforms.
+Status: research notes, 2026-12-02; BIOS files added 2026-12-06; saves added 2026-12-19. What a Pocket's cores say about the games they play and the BIOS files they need, and how RomM's systems map to the Pocket's platforms.
 
 ## Summary
 
@@ -52,7 +52,7 @@ The bits of `parameters` that matter here:
 | 4 | The slot holds an instance JSON, which names other slots' files (first slot only) |
 | 24–25 | The index in `platform_ids` of the platform whose folder the file is in |
 
-Others: 0 user-reloadable, 2 save named after slot 0, 3 read-only, 5 fill new save memory, 6 reset while loading, 7 restart, 8 full reload, 9 remember the browsed file.
+Others: 0 user-reloadable, 2 save named after slot 0 ([Saves](#saves)), 3 read-only, 5 fill new save memory, 6 reset while loading, 7 restart, 8 full reload, 9 remember the browsed file.
 
 ### The game's slot
 
@@ -67,6 +67,16 @@ A slot holds the game when it has no fixed `filename`, isn't `nonvolatile`, and 
 | Spiritualized.Coleco | `coleco` | Cartridge, **no extensions** | BIOS (core-specific, `coleco.bin`), Save RAM |
 
 Seen in real files: tabs, `"size_exact": null`, `id` and `parameters` as numbers or hex text, slots without `nonvolatile`.
+
+### Saves
+
+A save is a `nonvolatile` slot: the Pocket loads it with the game and writes it back "whenever the core is shutdown": Quit, power off or sleep. [Analogue's docs](https://www.analogue.co/developer/docs/core-definition-files/data-json) (2023-12-06) give its name and place:
+
+- **Name.** With bit 2 set, "Filename cloned from slot 0, with this slot's extension appended", so a save is named after the game in slot 0. Read literally, that gives `Tetris (World).gb.sav`, but the save's extension takes the place of the game's: `Tetris (World).sav`. Pocket Sync looks for a dumped cartridge's save that way, at its `Assets/` path moved to `Saves/` with `.gb` or `.gbc` replaced by `.sav` (`src/jotai/games/selectors.ts`, `3dc2b76`). With bit 2 clear it's the slot's own `filename`.
+- **Extension.** The save "will take on the extension of the first extension in the nonvolatile data slot's extension list", so `["sav", "srm"]` writes `.sav`.
+- **Folder.** With bit 1 set, a core-specific save goes in `Saves/<platform>/<author>.<core>/`. Otherwise it goes in the platform's folder, `Saves/<platform>/common/` (the docs give only the core-specific path).
+
+Every core in the openFPGA library inventory (`_data/cores/*.yml`, `main` on 2026-12-02, newest release of each) for the plugin's platforms has its game in slot 0, and each save slot has `sav` as its first extension and bit 1 clear. So a Pocket save is `Saves/<platform>/common/<file stem>.sav`, named after the game's file, as [Architecture §10.1](../Architecture.md#101-where-saves-live) has it. The inventory drops `nonvolatile` and bit 2, so the survey takes a slot without a fixed `filename` to be a save by its name ("Save", "Save RAM", "NVRAM"), and can't show that it's named after the game. Other slots without a fixed `filename` hold files written beside a game that aren't synced: mincer_ray.GBA's `.rtc` clock, BitBird.GBA's `.gbkstat` play time and clock, Mirlo64's `.mpk` Controller Pak, and palettes and borders.
 
 ### BIOS files
 

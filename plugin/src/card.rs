@@ -264,9 +264,28 @@ pub enum SaveMove {
     /// Nothing to move: the game hasn't been played, its core keeps saves elsewhere, or the save's
     /// name doesn't change, as when only the game's extension does.
     NothingToMove,
+    /// Nothing to move, but something is already at the save's new name, which the game's core
+    /// reads from now on: a save a removed game left behind, or one put there by hand.
+    NewNameTaken,
     /// Something is already at the save's new name, so the save stays where it was. Nothing is
     /// ever replaced.
     InTheWay,
+}
+
+/// What's at a game's save path on the Pocket: the Pocket's side of save sync (Architecture §10.3).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "save sync (M4 step 5) reads the Pocket's saves")
+)]
+#[derive(Debug, PartialEq)]
+pub enum AtSavePath {
+    /// Nothing: the game hasn't been played, or its save was deleted.
+    Missing,
+    /// A save, with its MD5.
+    File { md5: String },
+    /// Something that isn't a file, such as a folder or a link, which the plugin never reads or
+    /// replaces.
+    NotAFile,
 }
 
 /// A path from the card's root in `Assets/`, where the plugin puts games and BIOS files, checked
@@ -654,14 +673,15 @@ impl Card {
             return Ok(SaveMove::NothingToMove);
         }
         let (from, to) = (self.root.join(from), self.root.join(to));
-        if !is_there(&from) {
-            return Ok(SaveMove::NothingToMove);
+        match (presence(&from)?, presence(&to)?) {
+            (false, false) => Ok(SaveMove::NothingToMove),
+            (false, true) => Ok(SaveMove::NewNameTaken),
+            (true, true) => Ok(SaveMove::InTheWay),
+            (true, false) => {
+                fs::rename(from, to)?;
+                Ok(SaveMove::Moved)
+            }
         }
-        if is_there(&to) {
-            return Ok(SaveMove::InTheWay);
-        }
-        fs::rename(from, to)?;
-        Ok(SaveMove::Moved)
     }
 
     /// Whether anything is at `path`, from the card's root, such as `Assets/gb/common/Tetris.gb`.
@@ -680,6 +700,27 @@ impl Card {
             return Ok(None);
         }
         Ok(Some(hash::md5_of(fs::File::open(path)?)?))
+    }
+
+    /// What's at the save path of the game at `game`, with the MD5 of a save there, read from the
+    /// card: save sync compares it with the save record (Architecture §10.3). Saves are small, so
+    /// reading each one every sync is cheap. The error says why it can't be read.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "save sync (M4 step 5) reads the Pocket's saves")
+    )]
+    pub fn read_save(&self, game: &AssetPath) -> Result<AtSavePath, FileError> {
+        let path = self.root.join(game.save(SAVE_EXTENSION));
+        let metadata = match path.symlink_metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(AtSavePath::Missing),
+            Err(error) => return Err(error.into()),
+        };
+        if !metadata.is_file() {
+            return Ok(AtSavePath::NotAFile);
+        }
+        let md5 = hash::md5_of(fs::File::open(path)?)?;
+        Ok(AtSavePath::File { md5 })
     }
 
     /// Deletes the `.part` files a cut-off write left in the plugin's folder (Architecture §13,
@@ -742,6 +783,17 @@ pub fn same_path(a: &str, b: &str) -> bool {
 /// Whether anything is at `path`, a link included, without following it.
 fn is_there(path: &Path) -> bool {
     path.symlink_metadata().is_ok()
+}
+
+/// Whether anything is at `path`, as `is_there` says, except that failing to look is an error
+/// rather than nothing there: what's done next depends on the answer, so a card that can't be read
+/// mustn't pass for an empty one.
+fn presence(path: &Path) -> Result<bool, FileError> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// The JSON file at `path`, or `None` if there's no such file.
@@ -1449,6 +1501,10 @@ mod tests {
         let moved = fs::read_to_string(root.path().join(saved.save("sav"))).unwrap();
         assert_eq!(moved, "progress");
         assert!(!card.has(&back.save("sav")));
+        assert_eq!(
+            card.move_save(&back, &saved, "sav"),
+            Ok(SaveMove::NewNameTaken)
+        );
         // Only the game's extension changes, so its save keeps its name.
         let gbc = AssetPath::new("Assets/gb/common/Tetris (World).gbc").unwrap();
         assert_eq!(
@@ -1503,6 +1559,70 @@ mod tests {
         assert_eq!(card.md5_if_size("Assets/gb/common", 8), Ok(None));
         let missing = card.md5_if_size("Assets/gb/common/Pong.gb", 8);
         assert_eq!(missing, Err(FileError::Io(IoProblem::NotFound)));
+    }
+
+    #[test]
+    fn a_games_save_is_read_for_its_md5() {
+        let root = test_card();
+        let card = Card::new(root.path());
+        let tetris = AssetPath::new(TETRIS).unwrap();
+        let save = root.path().join("Saves/gb/common/Tetris (World).sav");
+        assert_eq!(card.read_save(&tetris), Ok(AtSavePath::Missing));
+        test_json::write_text(&save, "progress");
+        let md5 = hash::md5(b"progress");
+        assert_eq!(card.read_save(&tetris), Ok(AtSavePath::File { md5 }));
+        // A core may write an empty save, which is a save all the same.
+        fs::write(&save, b"").unwrap();
+        let md5 = hash::md5(b"");
+        assert_eq!(card.read_save(&tetris), Ok(AtSavePath::File { md5 }));
+        fs::remove_file(&save).unwrap();
+        fs::create_dir(&save).unwrap();
+        assert_eq!(card.read_save(&tetris), Ok(AtSavePath::NotAFile));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_a_games_save_path_is_never_read() {
+        let root = test_card();
+        let card = Card::new(root.path());
+        let save = root.path().join("Saves/gb/common/Tetris (World).sav");
+        fs::create_dir_all(save.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(root.path().join("romm-sync/device.json"), &save).unwrap();
+        let found = card.read_save(&AssetPath::new(TETRIS).unwrap());
+        assert_eq!(found, Ok(AtSavePath::NotAFile));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_that_cant_be_read_is_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = test_card();
+        let card = Card::new(root.path());
+        let save = root.path().join("Saves/gb/common/Tetris (World).sav");
+        test_json::write_text(&save, "progress");
+        fs::set_permissions(&save, fs::Permissions::from_mode(0o000)).unwrap();
+        let found = card.read_save(&AssetPath::new(TETRIS).unwrap());
+        fs::set_permissions(&save, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(found, Err(FileError::Io(IoProblem::NotAllowed)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_is_never_moved_when_its_folder_cant_be_looked_in() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = test_card();
+        let card = Card::new(root.path());
+        let folder = root.path().join("Saves/gb/common");
+        test_json::write_text(&folder.join("Tetris.sav"), "progress");
+        let (from, to) = (
+            AssetPath::new("Assets/gb/common/Tetris.gb").unwrap(),
+            AssetPath::new(TETRIS).unwrap(),
+        );
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
+        let moved = card.move_save(&from, &to, "sav");
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(moved, Err(FileError::Io(IoProblem::NotAllowed)));
+        assert!(card.has("Saves/gb/common/Tetris.sav"));
     }
 
     #[cfg(unix)]

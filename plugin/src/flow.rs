@@ -1903,14 +1903,18 @@ fn move_saves(
                 SaveMoved::WithGame
             }
             Ok(SaveMove::NothingToMove) => SaveMoved::WithGame,
+            Ok(SaveMove::NewNameTaken) => {
+                pocket_sync.log(&strings.fill(Key::SaveNameTaken, &values));
+                SaveMoved::NotFollowed
+            }
             Ok(SaveMove::InTheWay) => {
                 pocket_sync.log(&strings.fill(Key::SaveInTheWay, &values));
-                SaveMoved::InTheWay
+                SaveMoved::NotFollowed
             }
             Err(error) => {
                 let headline = strings.fill(Key::SaveNotMoved, &values);
                 log_file_error(strings, &headline, &error, pocket_sync);
-                SaveMoved::Failed
+                SaveMoved::NotFollowed
             }
         };
         if extension == card::SAVE_EXTENSION {
@@ -5510,7 +5514,7 @@ mod tests {
     }
 
     #[test]
-    fn a_renamed_games_save_record_follows_it_even_when_its_save_cant() {
+    fn a_renamed_games_save_record_is_dropped_when_another_save_is_at_its_new_name() {
         let root = card_with_tetris_under_its_old_name();
         test_json::write_text(&root.path().join(TETRIS_SAVE_PATH), "other progress");
         let pocket_sync = synced(&root);
@@ -5520,9 +5524,9 @@ mod tests {
         );
         let kept = fs::read_to_string(root.path().join(OLD_TETRIS_SAVE_PATH)).unwrap();
         assert_eq!(kept, "progress");
-        // The core reads the save at the game's new name, so that's the one synced from now on.
-        let save_record = tetris_save_record(TETRIS_SAVE_PATH, 31);
-        assert_eq!(tetris_record(&root)["save"], save_record);
+        // The core reads the other save from now on, which is never uploaded as Tetris's without
+        // asking.
+        assert_eq!(tetris_record(&root).get("save"), None);
         let in_the_way = [
             ("game", "Tetris"),
             ("from", OLD_TETRIS_SAVE_PATH),
@@ -5531,6 +5535,27 @@ mod tests {
         assert_logged(
             &pocket_sync.lines,
             &english().fill(Key::SaveInTheWay, &in_the_way),
+        );
+    }
+
+    #[test]
+    fn a_renamed_games_deleted_save_record_is_dropped_when_another_save_is_at_its_new_name() {
+        let root = card_with_tetris_under_its_old_name();
+        // Deleted on the Pocket, while a removed game left a save at Tetris's new name.
+        fs::remove_file(root.path().join(OLD_TETRIS_SAVE_PATH)).unwrap();
+        test_json::write_text(&root.path().join(TETRIS_SAVE_PATH), "other progress");
+        let pocket_sync = synced(&root);
+        let other = fs::read_to_string(root.path().join(TETRIS_SAVE_PATH)).unwrap();
+        assert_eq!(other, "other progress");
+        assert_eq!(tetris_record(&root).get("save"), None);
+        let taken = [
+            ("game", "Tetris"),
+            ("from", OLD_TETRIS_SAVE_PATH),
+            ("path", TETRIS_SAVE_PATH),
+        ];
+        assert_logged(
+            &pocket_sync.lines,
+            &english().fill(Key::SaveNameTaken, &taken),
         );
     }
 

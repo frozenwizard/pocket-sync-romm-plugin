@@ -43,6 +43,7 @@ cargo build -p plugin --release --target wasm32-wasip1
 - **Safety rules come first.** [Architecture §13](docs/Architecture.md#13-safety-rules) lists them: never touch a file the plugin didn't write, never leave half a file on the card, never lose a save.
 - **Tests sit beside the code** in a `#[cfg(test)] mod tests`, with names that read as sentences, such as `a_typed_address_is_saved_and_connected_to`.
 - **Comments say why.** Doc comments describe what an item is for, in plain sentences, using the glossary's words.
+- **Code landed before it's used is marked.** A milestone step can add code that a later step calls, such as save sync's pieces before Sync now runs them. Mark each such item `#[cfg_attr(not(test), expect(dead_code, reason = "…"))]`, saying which step uses it. `expect` fails the build once something calls it, so the mark comes off when the code is wired in.
 
 ## Translations
 

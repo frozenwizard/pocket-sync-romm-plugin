@@ -199,6 +199,7 @@ keys! {
     GamesRenamed => "log.games_renamed",
     SaveMoved => "log.save_moved",
     SaveInTheWay => "log.save_in_the_way",
+    SaveNameTaken => "log.save_name_taken",
     SaveNotMoved => "log.save_not_moved",
     Updating => "log.updating",
     Replacing => "log.replacing",
