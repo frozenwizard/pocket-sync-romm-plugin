@@ -6,12 +6,12 @@ use std::time::Duration;
 
 use crate::bios::{self, NotFound};
 use crate::card::{
-    AssetPath, BiosFile, Card, FileError, IoProblem, PocketCollection, PocketId, PocketIdError,
-    Recovered, SaveMove, Setting, Unreadable, UnreadableCore,
+    self, AssetPath, BiosFile, Card, FileError, IoProblem, PocketCollection, PocketId,
+    PocketIdError, Recovered, SaveMove, Setting, Unreadable, UnreadableCore,
 };
 use crate::choose::{self, Choice, ROMM_REGION_ORDER, Skip, Unpack};
 use crate::clock;
-use crate::manifest::{self, BiosRecord, DeviceMatch, GameRecord, Manifest};
+use crate::manifest::{self, BiosRecord, DeviceMatch, GameRecord, Manifest, SaveMoved};
 use crate::plan::{self, OnCard, Plan};
 use crate::platforms::{self, Platforms};
 use crate::pocket_sync::PocketSync;
@@ -1799,14 +1799,14 @@ fn record_adopted(
                 Some(old) => {
                     let values = [("game", name), ("path", path), ("old", old.as_str())];
                     pocket_sync.log(&strings.fill(Key::AdoptedReplacing, &values));
-                    replaced(run, name, old, path, pocket_sync);
+                    replaced(run, name, old, pocket_sync);
                 }
                 None => {
                     pocket_sync.log(&strings.fill(Key::Adopted, &[("game", name), ("path", path)]))
                 }
             }
         }
-        manifest.record(game_id, record);
+        record_with_saves(run, manifest, game_id, record, pocket_sync);
     }
     for BiosToAdopt { path, record } in bios_adopts {
         let values = [("path", path.as_str()), ("file", &record.romm_file_name)];
@@ -1857,20 +1857,10 @@ fn rename_games(
         pocket_sync.log(&strings.fill(Key::RenamingGame, &[("game", name), ("path", to)]));
         match run.card.rename_managed(&to_rename.from, &to_rename.to) {
             Ok(()) => {
-                let file = manifest
-                    .game_mut(to_rename.game_id)
-                    .and_then(GameRecord::file_mut);
-                if let Some(file) = file {
-                    file.path = to.into();
-                    file.romm_file_name = to_rename.romm_file_name.clone();
+                let save = move_saves(run, name, &to_rename.from, &to_rename.to, pocket_sync);
+                if let Some(record) = manifest.game_mut(to_rename.game_id) {
+                    record.record_rename(&to_rename.to, &to_rename.romm_file_name, save);
                 }
-                move_saves(
-                    run,
-                    &to_rename.name,
-                    &to_rename.from,
-                    &to_rename.to,
-                    pocket_sync,
-                );
                 renamed += 1;
             }
             Err(FileError::Io(IoProblem::Exists)) => {
@@ -1890,31 +1880,64 @@ fn rename_games(
 
 /// The kinds of save the Pocket's cores keep beside a game: its save, and a Game Boy Advance
 /// cartridge's clock.
-const SAVE_EXTENSIONS: [&str; 2] = ["sav", "rtc"];
+const SAVE_EXTENSIONS: [&str; 2] = [card::SAVE_EXTENSION, "rtc"];
 
 /// Moves the saves of game `name`, renamed on the Pocket from `from` to `to`, so its core still
-/// finds them. A save that can't be moved stays, and the log says so.
+/// finds them. A save that can't be moved stays, and the log says so. Returns what became of its
+/// save (`.sav`), which its save record follows; its clock has no record.
 fn move_saves(
     run: &Run,
     name: &str,
     from: &AssetPath,
     to: &AssetPath,
     pocket_sync: &mut impl PocketSync,
-) {
+) -> SaveMoved {
     let strings = &run.strings;
+    let mut save = SaveMoved::WithGame;
     for extension in SAVE_EXTENSIONS {
         let (old_save, new_save) = (from.save(extension), to.save(extension));
         let values = [("game", name), ("from", &old_save), ("path", &new_save)];
-        match run.card.move_save(from, to, extension) {
-            Ok(SaveMove::Moved) => pocket_sync.log(&strings.fill(Key::SaveMoved, &values)),
-            Ok(SaveMove::NothingToMove) => {}
-            Ok(SaveMove::InTheWay) => pocket_sync.log(&strings.fill(Key::SaveInTheWay, &values)),
+        let moved = match run.card.move_save(from, to, extension) {
+            Ok(SaveMove::Moved) => {
+                pocket_sync.log(&strings.fill(Key::SaveMoved, &values));
+                SaveMoved::WithGame
+            }
+            Ok(SaveMove::NothingToMove) => SaveMoved::WithGame,
+            Ok(SaveMove::InTheWay) => {
+                pocket_sync.log(&strings.fill(Key::SaveInTheWay, &values));
+                SaveMoved::InTheWay
+            }
             Err(error) => {
                 let headline = strings.fill(Key::SaveNotMoved, &values);
                 log_file_error(strings, &headline, &error, pocket_sync);
+                SaveMoved::Failed
             }
+        };
+        if extension == card::SAVE_EXTENSION {
+            save = moved;
         }
     }
+    save
+}
+
+/// Records game `game_id` as `record`, just copied or adopted, in `manifest`, keeping the save
+/// record it had. A game the manifest had under another name gets its saves moved from that name
+/// first, so its core still finds them, and its save record follows them: a Replace, or a Re-add or
+/// adoption after RomM renamed its file (Architecture §9.3).
+fn record_with_saves(
+    run: &Run,
+    manifest: &mut Manifest,
+    game_id: u64,
+    record: GameRecord,
+    pocket_sync: &mut impl PocketSync,
+) {
+    let asset_path = |record: &GameRecord| AssetPath::new(&record.file()?.path);
+    let old = manifest.game(game_id).and_then(asset_path);
+    let save = match (old, asset_path(&record)) {
+        (Some(old), Some(new)) => move_saves(run, &record.name, &old, &new, pocket_sync),
+        _ => SaveMoved::WithGame,
+    };
+    manifest.record_keeping_save(game_id, record, save);
 }
 
 /// Says each of `paths`, which the manifest records outside `Assets/`, is left alone.
@@ -2307,10 +2330,10 @@ fn copy_games(
                     let values = [("game", name.as_str()), ("path", file.path.as_str())];
                     pocket_sync.log(&strings.fill(Key::UnzippedTo, &values));
                 }
-                if let (CopyKind::Replace(old), Some(new)) = (kind, record.file()) {
-                    replaced(run, &name, old, &new.path, pocket_sync);
+                if let CopyKind::Replace(old) = kind {
+                    replaced(run, &name, old, pocket_sync);
                 }
-                manifest.record(game.id, record);
+                record_with_saves(run, manifest, game.id, record, pocket_sync);
                 copied += 1;
             }
             Err(CopyError::Game(error)) => {
@@ -2345,10 +2368,10 @@ fn copy_games(
     None
 }
 
-/// Finishes replacing game `name`'s old file at `old` with its new one at `new`, copied already:
-/// deletes the old one and moves its saves to the new one's name. An old file that can't be
-/// deleted stays, and the log says so.
-fn replaced(run: &Run, name: &str, old: &AssetPath, new: &str, pocket_sync: &mut impl PocketSync) {
+/// Finishes replacing game `name`'s old file at `old`, its new one copied already: deletes the old
+/// one. One that can't be deleted stays, and the log says so. Its saves move when the game is
+/// recorded (`record_with_saves`).
+fn replaced(run: &Run, name: &str, old: &AssetPath, pocket_sync: &mut impl PocketSync) {
     let strings = &run.strings;
     if let Err(error) = run.card.delete_managed(old.as_str()) {
         let headline = strings.fill(
@@ -2356,9 +2379,6 @@ fn replaced(run: &Run, name: &str, old: &AssetPath, new: &str, pocket_sync: &mut
             &[("game", name), ("path", old.as_str())],
         );
         log_file_error(strings, &headline, &error, pocket_sync);
-    }
-    if let Some(new) = AssetPath::new(new) {
-        move_saves(run, name, old, &new, pocket_sync);
     }
 }
 
@@ -3579,7 +3599,7 @@ mod tests {
     fn unpair_removes_the_games_and_bios_files_it_put_on_the_pocket_and_their_record() {
         let root = signed_in_card();
         put_tetris_and_its_bios_file(&root, "c1a2");
-        let save = root.path().join("Saves/gb/common/Tetris (World).sav");
+        let save = root.path().join(TETRIS_SAVE_PATH);
         test_json::write_text(&save, "a save");
         // Left by cut-off writes: a game copy, and the manifest's.
         let part = root
@@ -3778,6 +3798,8 @@ mod tests {
     /// Tetris's file, as small as its listing says: 15 bytes with MD5 d9bc4267….
     const TETRIS_BYTES: &[u8] = b"a Game Boy game";
     const TETRIS_PATH: &str = "Assets/gb/common/Tetris (World).gb";
+    /// Where Tetris's save is when Tetris is `TETRIS_PATH`.
+    const TETRIS_SAVE_PATH: &str = "Saves/gb/common/Tetris (World).sav";
     const GAMES: &str = "https://romm.example.com/api/roms?collection_id=7&with_files=true\
         &with_provider_metadata=false&with_char_index=false&with_filter_values=false\
         &with_rom_id_index=false&order_by=id&order_dir=asc&limit=200&offset=0";
@@ -4290,6 +4312,44 @@ mod tests {
             TETRIS_BYTES
         );
         assert_eq!(added_at(&root), first_added);
+    }
+
+    #[test]
+    fn a_game_copied_again_keeps_its_save_record() {
+        let save = tetris_save_record(TETRIS_SAVE_PATH, 31);
+        let root = card_with_tetris_recorded(|game| game["save"] = save.clone());
+        fs::remove_file(root.path().join(TETRIS_PATH)).unwrap();
+        let pocket_sync = synced(&root);
+        let re_adding = english().fill(Key::ReAdding, &[("game", "Tetris")]);
+        assert_logged(&pocket_sync.lines, &re_adding);
+        assert_eq!(tetris_record(&root)["save"], save);
+    }
+
+    #[test]
+    fn a_game_copied_again_under_a_new_name_takes_its_saves_and_record_with_it() {
+        let root = card_with_tetris_under_its_old_name();
+        let old_clock = root.path().join("Saves/gb/common/Tetris.rtc");
+        test_json::write_text(&old_clock, "clock");
+        // Deleted from the Pocket, while RomM renamed its file.
+        fs::remove_file(root.path().join(OLD_TETRIS)).unwrap();
+        let pocket_sync = synced(&root);
+        assert_eq!(
+            fs::read(root.path().join(TETRIS_PATH)).unwrap(),
+            TETRIS_BYTES
+        );
+        let save = fs::read_to_string(root.path().join(TETRIS_SAVE_PATH)).unwrap();
+        assert_eq!(save, "progress");
+        let clock = root.path().join("Saves/gb/common/Tetris (World).rtc");
+        assert_eq!(fs::read_to_string(clock).unwrap(), "clock");
+        assert!(!root.path().join(OLD_TETRIS_SAVE_PATH).exists());
+        let save_record = tetris_save_record(TETRIS_SAVE_PATH, 31);
+        assert_eq!(tetris_record(&root)["save"], save_record);
+        let moved = [
+            ("game", "Tetris"),
+            ("from", OLD_TETRIS_SAVE_PATH),
+            ("path", TETRIS_SAVE_PATH),
+        ];
+        assert_logged(&pocket_sync.lines, &english().fill(Key::SaveMoved, &moved));
     }
 
     #[test]
@@ -5347,14 +5407,25 @@ mod tests {
         test_json::read(&manifest_file(root, ""))["games"]["12"].clone()
     }
 
+    /// A record of Tetris's save at `path`, synced in its Pocket channel on RomM's file `file_id`.
+    fn tetris_save_record(path: &str, file_id: u64) -> extism_pdk::json::Value {
+        json!({
+            "path": path, "base_md5": "5d41402abc4b2a76b9719d911017c592",
+            "romm_channel_id": "0193b8e2-7c4a-7d10-9f3e-5a2b8c1d4e6f", "romm_file_id": file_id,
+            "romm_snapshot_id": 991, "romm_content_hash": "5d41402abc4b2a76b9719d911017c592"
+        })
+    }
+
     fn downloaded_tetris(pocket_sync: &FakePocketSync) -> bool {
         pocket_sync.sent.iter().any(|sent| sent.url == TETRIS_FILE)
     }
 
     #[test]
     fn a_game_whose_file_changed_in_romm_is_updated_in_place() {
+        let save = tetris_save_record(TETRIS_SAVE_PATH, 31);
         let root = card_with_tetris_recorded(|game| {
             game["files"][0]["romm_file_md5"] = json!("0".repeat(32));
+            game["save"] = save.clone();
         });
         let pocket_sync = synced(&root);
         assert_eq!(
@@ -5365,6 +5436,7 @@ mod tests {
         let md5 = crate::hash::md5(TETRIS_BYTES);
         assert_eq!(tetris["files"][0]["romm_file_md5"], md5.as_str());
         assert_eq!(tetris["added_at"], "2026-11-18T09:05:00Z");
+        assert_eq!(tetris["save"], save);
         let updating = [("game", "Tetris"), ("path", TETRIS_PATH)];
         assert_logged(
             &pocket_sync.lines,
@@ -5374,14 +5446,18 @@ mod tests {
 
     const OLD_TETRIS: &str = "Assets/gb/common/Tetris.gb";
 
+    /// Where Tetris's save is when Tetris is `OLD_TETRIS`.
+    const OLD_TETRIS_SAVE_PATH: &str = "Saves/gb/common/Tetris.sav";
+
     /// A card with Tetris on it as `OLD_TETRIS`, copied from RomM's file 31 when it had that name,
-    /// and its save.
+    /// and its synced save.
     fn card_with_tetris_under_its_old_name() -> TempDir {
         let root = card_with_tetris_recorded(|game| {
             game["files"][0]["path"] = json!(OLD_TETRIS);
             game["files"][0]["romm_file_name"] = json!("Tetris.gb");
+            game["save"] = tetris_save_record(OLD_TETRIS_SAVE_PATH, 31);
         });
-        test_json::write_text(&root.path().join("Saves/gb/common/Tetris.sav"), "progress");
+        test_json::write_text(&root.path().join(OLD_TETRIS_SAVE_PATH), "progress");
         root
     }
 
@@ -5394,12 +5470,15 @@ mod tests {
             fs::read(root.path().join(TETRIS_PATH)).unwrap(),
             TETRIS_ON_POCKET
         );
-        let save = root.path().join("Saves/gb/common/Tetris (World).sav");
+        let save = root.path().join(TETRIS_SAVE_PATH);
         assert_eq!(fs::read_to_string(save).unwrap(), "progress");
-        assert!(!root.path().join("Saves/gb/common/Tetris.sav").exists());
-        let file = &tetris_record(&root)["files"][0];
+        assert!(!root.path().join(OLD_TETRIS_SAVE_PATH).exists());
+        let tetris = tetris_record(&root);
+        let file = &tetris["files"][0];
         assert_eq!(file["path"], TETRIS_PATH);
         assert_eq!(file["romm_file_name"], "Tetris (World).gb");
+        let save_record = tetris_save_record(TETRIS_SAVE_PATH, 31);
+        assert_eq!(tetris["save"], save_record);
         assert!(!downloaded_tetris(&pocket_sync));
         let renamed = [("renamed", "1"), ("total", "1")];
         assert_logged(
@@ -5416,15 +5495,70 @@ mod tests {
         assert!(root.path().join(OLD_TETRIS).exists());
         let kept = fs::read_to_string(root.path().join(TETRIS_PATH)).unwrap();
         assert_eq!(kept, "the user's own");
-        let file = &tetris_record(&root)["files"][0];
+        let tetris = tetris_record(&root);
+        let file = &tetris["files"][0];
         assert_eq!(
             (&file["path"], &file["romm_file_name"]),
             (&json!(OLD_TETRIS), &json!("Tetris.gb"))
         );
+        assert_eq!(tetris["save"], tetris_save_record(OLD_TETRIS_SAVE_PATH, 31));
         let blocked = [("game", "Tetris"), ("path", TETRIS_PATH)];
         assert_logged(
             &pocket_sync.lines,
             &english().fill(Key::RenameBlocked, &blocked),
+        );
+    }
+
+    #[test]
+    fn a_renamed_games_save_record_follows_it_even_when_its_save_cant() {
+        let root = card_with_tetris_under_its_old_name();
+        test_json::write_text(&root.path().join(TETRIS_SAVE_PATH), "other progress");
+        let pocket_sync = synced(&root);
+        assert_eq!(
+            fs::read(root.path().join(TETRIS_PATH)).unwrap(),
+            TETRIS_ON_POCKET
+        );
+        let kept = fs::read_to_string(root.path().join(OLD_TETRIS_SAVE_PATH)).unwrap();
+        assert_eq!(kept, "progress");
+        // The core reads the save at the game's new name, so that's the one synced from now on.
+        let save_record = tetris_save_record(TETRIS_SAVE_PATH, 31);
+        assert_eq!(tetris_record(&root)["save"], save_record);
+        let in_the_way = [
+            ("game", "Tetris"),
+            ("from", OLD_TETRIS_SAVE_PATH),
+            ("path", TETRIS_SAVE_PATH),
+        ];
+        assert_logged(
+            &pocket_sync.lines,
+            &english().fill(Key::SaveInTheWay, &in_the_way),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_renamed_games_save_record_is_dropped_when_its_save_cant_be_moved() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = card_with_tetris_under_its_old_name();
+        let saves = root.path().join("Saves/gb/common");
+        fs::set_permissions(&saves, fs::Permissions::from_mode(0o555)).unwrap();
+        let pocket_sync = synced(&root);
+        fs::set_permissions(&saves, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            fs::read(root.path().join(TETRIS_PATH)).unwrap(),
+            TETRIS_ON_POCKET
+        );
+        let kept = fs::read_to_string(root.path().join(OLD_TETRIS_SAVE_PATH)).unwrap();
+        assert_eq!(kept, "progress");
+        // So RomM's copy comes down to the new name, rather than counting as deleted there.
+        assert_eq!(tetris_record(&root).get("save"), None);
+        let not_moved = [
+            ("game", "Tetris"),
+            ("from", OLD_TETRIS_SAVE_PATH),
+            ("path", TETRIS_SAVE_PATH),
+        ];
+        assert_logged(
+            &pocket_sync.lines,
+            &english().fill(Key::SaveNotMoved, &not_moved),
         );
     }
 
@@ -5435,6 +5569,7 @@ mod tests {
             game["files"][0]["path"] = json!(BETA);
             game["files"][0]["romm_file_id"] = json!(30);
             game["files"][0]["romm_file_name"] = json!("Tetris (Beta).gb");
+            game["save"] = tetris_save_record("Saves/gb/common/Tetris (Beta).sav", 30);
         });
         test_json::write_text(
             &root.path().join("Saves/gb/common/Tetris (Beta).sav"),
@@ -5446,13 +5581,17 @@ mod tests {
             TETRIS_BYTES
         );
         assert!(!root.path().join(BETA).exists());
-        let save = root.path().join("Saves/gb/common/Tetris (World).sav");
+        let save = root.path().join(TETRIS_SAVE_PATH);
         assert_eq!(fs::read_to_string(save).unwrap(), "progress");
-        let file = &tetris_record(&root)["files"][0];
+        let tetris = tetris_record(&root);
+        let file = &tetris["files"][0];
         assert_eq!(
             (&file["path"], &file["romm_file_id"]),
             (&json!(TETRIS_PATH), &json!(31))
         );
+        // Still on the old file's Pocket channel, which save sync sees is no longer the game's.
+        let save_record = tetris_save_record(TETRIS_SAVE_PATH, 30);
+        assert_eq!(tetris["save"], save_record);
     }
 
     #[test]
@@ -5589,7 +5728,8 @@ mod tests {
     #[test]
     fn repair_copies_a_damaged_game_again_and_then_leaves_it_alone() {
         // What's on the Pocket isn't the file recorded.
-        let root = card_with_tetris_recorded(|_| {});
+        let save = tetris_save_record(TETRIS_SAVE_PATH, 31);
+        let root = card_with_tetris_recorded(|game| game["save"] = save.clone());
         let pocket_sync = repaired(&root);
         let repairing = [("game", "Tetris"), ("path", TETRIS_PATH)];
         assert_logged(
@@ -5601,8 +5741,28 @@ mod tests {
             TETRIS_BYTES
         );
         assert_eq!(tetris_record(&root)["added_at"], "2026-11-18T09:05:00Z");
+        assert_eq!(tetris_record(&root)["save"], save);
         let pocket_sync = repaired(&root);
         assert!(!downloaded_tetris(&pocket_sync));
+    }
+
+    #[test]
+    fn repair_adopting_a_games_file_at_its_own_path_keeps_its_save_record() {
+        // An update stopped before recording it: the file is RomM's now, not the one recorded.
+        let save = tetris_save_record(TETRIS_SAVE_PATH, 31);
+        let root = card_with_tetris_recorded(|game| {
+            game["files"][0]["size"] = json!(TETRIS_ON_POCKET.len());
+            game["files"][0]["md5"] = json!(crate::hash::md5(TETRIS_ON_POCKET));
+            game["save"] = save.clone();
+        });
+        put_file(&root, TETRIS_PATH, TETRIS_BYTES);
+        let pocket_sync = repaired(&root);
+        let adopted = [("game", "Tetris"), ("path", TETRIS_PATH)];
+        assert_logged(&pocket_sync.lines, &english().fill(Key::Adopted, &adopted));
+        assert!(!downloaded_tetris(&pocket_sync));
+        let tetris = tetris_record(&root);
+        assert_eq!(tetris["files"][0]["md5"], crate::hash::md5(TETRIS_BYTES));
+        assert_eq!(tetris["save"], save);
     }
 
     #[test]
@@ -5715,6 +5875,7 @@ mod tests {
             file["md5"] = json!(crate::hash::md5(TETRIS_ON_POCKET));
             file["romm_file_id"] = json!(30);
             file["romm_file_name"] = json!("Tetris (Beta).gb");
+            game["save"] = tetris_save_record("Saves/gb/common/Tetris (Beta).sav", 30);
         });
         put_file(&root, TETRIS_PATH, TETRIS_BYTES);
         test_json::write_text(
@@ -5727,13 +5888,16 @@ mod tests {
         assert_logged(&pocket_sync.lines, &adopted);
         assert!(!downloaded_tetris(&pocket_sync));
         assert!(!root.path().join(BETA).exists());
-        let save = root.path().join("Saves/gb/common/Tetris (World).sav");
+        let save = root.path().join(TETRIS_SAVE_PATH);
         assert_eq!(fs::read_to_string(save).unwrap(), "progress");
-        let file = &tetris_record(&root)["files"][0];
+        let tetris = tetris_record(&root);
+        let file = &tetris["files"][0];
         assert_eq!(
             (&file["path"], &file["romm_file_id"]),
             (&json!(TETRIS_PATH), &json!(31))
         );
+        let save_record = tetris_save_record(TETRIS_SAVE_PATH, 30);
+        assert_eq!(tetris["save"], save_record);
     }
 
     #[test]
