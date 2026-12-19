@@ -11,6 +11,7 @@ mod pocket_sync;
 mod removal;
 mod repair;
 mod romm;
+mod saves;
 mod staging;
 mod transfer;
 mod ui;
