@@ -394,12 +394,12 @@ mod tests {
             romm_file_md5: None,
             source: Source::File,
         };
-        let game = GameRecord {
-            name: "Tetris".into(),
-            platform: "gb".into(),
-            files: vec![file],
-            added_at: "2026-12-05T09:00:00Z".into(),
-        };
+        let game = GameRecord::new(
+            "Tetris".into(),
+            "gb".into(),
+            vec![file],
+            "2026-12-05T09:00:00Z".into(),
+        );
         manifest.record(id, game);
     }
 

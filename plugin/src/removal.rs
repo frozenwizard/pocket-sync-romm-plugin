@@ -134,12 +134,12 @@ mod tests {
     /// A manifest recording game 12 as `files`, and the BIOS file `bios`.
     fn manifest_of(files: Vec<FileRecord>, bios: FileRecord) -> Manifest {
         let mut manifest = Manifest::new("c1a2");
-        let game = GameRecord {
-            name: "Tetris".into(),
-            platform: "gb".into(),
+        let game = GameRecord::new(
+            "Tetris".into(),
+            "gb".into(),
             files,
-            added_at: "2026-11-18T09:05:00Z".into(),
-        };
+            "2026-11-18T09:05:00Z".into(),
+        );
         manifest.record(12, game);
         let record = BiosRecord {
             size: bios.size,
@@ -227,12 +227,12 @@ mod tests {
         };
         manifest.record(
             40,
-            GameRecord {
-                name: "Pong".into(),
-                platform: "gb".into(),
-                files: vec![gone],
-                added_at: "2026-11-18T09:05:00Z".into(),
-            },
+            GameRecord::new(
+                "Pong".into(),
+                "gb".into(),
+                vec![gone],
+                "2026-11-18T09:05:00Z".into(),
+            ),
         );
         assert_eq!(remove_game(&card, &mut manifest, 12).games, 1);
         // Pong's file was already gone from the Pocket: it's removed all the same.

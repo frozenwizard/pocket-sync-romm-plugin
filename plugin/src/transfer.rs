@@ -178,12 +178,12 @@ pub fn copy_game(
         romm_file_md5: file.md5.clone(),
         source,
     };
-    Ok(GameRecord {
-        name: game.log_name(),
-        platform: destination.platform.into(),
-        files: vec![record],
-        added_at: destination.added_at.into(),
-    })
+    Ok(GameRecord::new(
+        game.log_name(),
+        destination.platform.into(),
+        vec![record],
+        destination.added_at.into(),
+    ))
 }
 
 /// Copies BIOS file `bios`, which is RomM's firmware file `firmware`, onto the Pocket as it is, and
@@ -243,12 +243,12 @@ pub fn adopted(
         romm_file_md5: file.md5.clone(),
         source,
     };
-    Some(GameRecord {
-        name: game.log_name(),
-        platform: destination.platform.into(),
-        files: vec![record],
-        added_at: destination.added_at.into(),
-    })
+    Some(GameRecord::new(
+        game.log_name(),
+        destination.platform.into(),
+        vec![record],
+        destination.added_at.into(),
+    ))
 }
 
 /// The record of a BIOS file on the card already, identical to RomM's firmware file `firmware`:
@@ -706,12 +706,12 @@ mod tests {
             romm_file_md5: Some(md5(GAME).to_uppercase()),
             source: Source::File,
         };
-        let expected = GameRecord {
-            name: "Tetris".into(),
-            platform: "gb".into(),
-            files: vec![record],
-            added_at: "2026-12-05T09:30:15Z".into(),
-        };
+        let expected = GameRecord::new(
+            "Tetris".into(),
+            "gb".into(),
+            vec![record],
+            "2026-12-05T09:30:15Z".into(),
+        );
         assert_eq!(copied, Ok(expected));
     }
 

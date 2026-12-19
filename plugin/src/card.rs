@@ -22,6 +22,9 @@ pub use cores::{BiosFile, Core, Extensions, UnreadableCore};
 /// The folder the Pocket's cores write saves to, mirroring `Assets/`.
 const SAVES: &str = "Saves";
 
+/// The extension of Pocket saves, the only saves synced (Architecture §10.1).
+pub const SAVE_EXTENSION: &str = "sav";
+
 /// The Pocket's folder of cores.
 const CORES: &str = "Cores";
 
