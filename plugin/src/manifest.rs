@@ -51,12 +51,10 @@ pub struct GameRecord {
 /// which says what its save record does (`GameRecord::follow_save`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SaveMoved {
-    /// It's at the game's new name, or there was none to move.
+    /// It's at the game's new name, or there's none at either name.
     WithGame,
-    /// It stayed at the game's old name, since something was already at the new one.
-    InTheWay,
-    /// It stayed at the game's old name, since moving it failed.
-    Failed,
+    /// It didn't follow the game: something else was already at the new name, or moving it failed.
+    NotFollowed,
 }
 
 impl GameRecord {
@@ -104,9 +102,9 @@ impl GameRecord {
         card::same_path(&save.path, &path).then_some(save)
     }
 
-    /// Where its file's save is on the card: the file's name in `Saves/`, with `.sav`
-    /// (Architecture §10.1). `None` when its file isn't in `Assets/`, which only a damaged or
-    /// hand-edited manifest records.
+    /// Where its save is on the card: its file's name in `Saves/`, with `.sav`, where every core of
+    /// its platform keeps it (Architecture §10.1). `None` when its file isn't in `Assets/`, which
+    /// only a damaged or hand-edited manifest records, so it has no save the plugin touches.
     fn save_path(&self) -> Option<String> {
         let file = AssetPath::new(&self.file()?.path)?;
         Some(file.save(card::SAVE_EXTENSION))
@@ -127,14 +125,15 @@ impl GameRecord {
     }
 
     /// Points its save record at its file's save, after the game got a new name and its save moved
-    /// as `save` says (Architecture §7.1). When something was in the way, the record follows the
-    /// game all the same, since its core reads the save at the new name. When moving the save
-    /// failed, the record is dropped, so save sync treats the save at the new name as never synced
-    /// and brings RomM's copy down there, rather than counting it as deleted on the Pocket.
+    /// as `save` says (Architecture §7.1). When the save didn't follow, the record is dropped: what's
+    /// at the new name isn't the save it describes. Save sync then treats that save as never synced
+    /// (§10.3), rather than as this game's save changed or deleted: a file there is asked about when
+    /// RomM has a save for the game and uploaded when it has none, and RomM's copy comes down to an
+    /// empty name.
     fn follow_save(&mut self, save: SaveMoved) {
         let path = match save {
-            SaveMoved::WithGame | SaveMoved::InTheWay => self.save_path(),
-            SaveMoved::Failed => None,
+            SaveMoved::WithGame => self.save_path(),
+            SaveMoved::NotFollowed => None,
         };
         match (self.save.as_mut(), path) {
             (Some(record), Some(path)) => record.path = path,
@@ -555,26 +554,22 @@ mod tests {
 
     #[test]
     fn a_renamed_games_save_record_follows_it_to_its_new_save() {
-        let to = AssetPath::new(EUROPE_PATH).unwrap();
-        // Something in the way keeps the save at the old name, but the game's core reads the one
-        // at the new name.
-        for save in [SaveMoved::WithGame, SaveMoved::InTheWay] {
-            let mut manifest = metroid_fusion();
-            let record = manifest.game_mut(1234).unwrap();
-            record.record_rename(&to, "Metroid Fusion (Europe).zip", save);
-            let file = record.file().unwrap();
-            assert_eq!(file.path, EUROPE_PATH);
-            assert_eq!(file.romm_file_name, "Metroid Fusion (Europe).zip");
-            assert_eq!(record.save(), Some(&europe_save()), "{save:?}");
-        }
-    }
-
-    #[test]
-    fn a_renamed_games_save_record_is_dropped_when_its_save_couldnt_be_moved() {
         let mut manifest = metroid_fusion();
         let to = AssetPath::new(EUROPE_PATH).unwrap();
         let record = manifest.game_mut(1234).unwrap();
-        record.record_rename(&to, "Metroid Fusion (Europe).zip", SaveMoved::Failed);
+        record.record_rename(&to, "Metroid Fusion (Europe).zip", SaveMoved::WithGame);
+        let file = record.file().unwrap();
+        assert_eq!(file.path, EUROPE_PATH);
+        assert_eq!(file.romm_file_name, "Metroid Fusion (Europe).zip");
+        assert_eq!(record.save(), Some(&europe_save()));
+    }
+
+    #[test]
+    fn a_renamed_games_save_record_is_dropped_when_its_save_couldnt_follow() {
+        let to = AssetPath::new(EUROPE_PATH).unwrap();
+        let mut manifest = metroid_fusion();
+        let record = manifest.game_mut(1234).unwrap();
+        record.record_rename(&to, "Metroid Fusion (Europe).zip", SaveMoved::NotFollowed);
         assert_eq!(record.file().unwrap().path, EUROPE_PATH);
         assert_eq!(record.save, None);
     }
@@ -609,7 +604,7 @@ mod tests {
     fn a_game_recorded_again_drops_its_save_record_when_its_save_couldnt_follow() {
         let mut manifest = metroid_fusion();
         let copy = metroid_fusion_copied(&manifest, EUROPE_PATH, 5679);
-        manifest.record_keeping_save(1234, copy, SaveMoved::Failed);
+        manifest.record_keeping_save(1234, copy, SaveMoved::NotFollowed);
         assert_eq!(metroid_fusion_record(&manifest).save, None);
         // Only a damaged or hand-edited manifest records a game outside `Assets/`, which has no
         // save to follow.
@@ -617,6 +612,16 @@ mod tests {
         let copy = metroid_fusion_copied(&manifest, "romm-sync/Metroid Fusion (USA).gba", 5678);
         manifest.record_keeping_save(1234, copy, SaveMoved::WithGame);
         assert_eq!(metroid_fusion_record(&manifest).save, None);
+    }
+
+    #[test]
+    fn a_games_save_is_its_files_name_in_saves() {
+        let mut manifest = metroid_fusion();
+        let save_path = |manifest: &Manifest| metroid_fusion_record(manifest).save_path();
+        let path = "Saves/gba/common/Metroid Fusion (USA).sav";
+        assert_eq!(save_path(&manifest), Some(path.into()));
+        manifest.game_mut(1234).unwrap().files[0].path = "romm-sync/Metroid Fusion.gba".into();
+        assert_eq!(save_path(&manifest), None);
     }
 
     #[test]

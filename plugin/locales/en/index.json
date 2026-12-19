@@ -187,6 +187,7 @@
     "games_renamed": "Games renamed: {renamed} of {total}",
     "save_moved": "{game}'s save {from} is now {path}, so its core still finds it.",
     "save_in_the_way": "{game}'s save stays at {from}: something is already at {path}, and RomM Sync never replaces it. Rename the save by hand for the game's core to find it.",
+    "save_name_taken": "{game}'s save is now {path}, which was already on the Pocket. RomM Sync didn't put it there, so it won't treat it as the save it last synced.",
     "save_not_moved": "Couldn't move {game}'s save {from} to {path}, so it stays. Rename it by hand for the game's core to find it:",
     "updating": "{game}: RomM's file changed, so it's copied again over {path}…",
     "replacing": "{game}: RomM has another file for it, {file}, so it's copied, replacing {path}…",
