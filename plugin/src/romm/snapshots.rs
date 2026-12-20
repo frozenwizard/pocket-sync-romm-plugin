@@ -349,13 +349,6 @@ pub fn hold(
 
 /// Pins snapshot `snapshot_id`, so RomM never prunes it: the copy not chosen in a save conflict
 /// (Architecture §10.5).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "save conflicts (M4 step 6) keep the copy not chosen"
-    )
-)]
 pub fn pin(
     pocket_sync: &mut impl PocketSync,
     base: &BaseUrl,

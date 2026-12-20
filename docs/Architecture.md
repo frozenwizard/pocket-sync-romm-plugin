@@ -168,17 +168,17 @@ Taking a game out of the Pocket collection removes it on the next sync, after th
 
 ### 5.4 Save conflicts
 
-A save conflict is asked only when both the Pocket's copy and RomM's copy changed since the last sync. One question per game, with the facts in the question:
+A save conflict is asked only when both the Pocket's copy and RomM's copy changed since the last sync. One question per game, named `save-conflict:<game ID>`, with the facts in the question:
 
 ```
-Metroid Fusion (USA)
-Pocket:  changed since the last sync (32 KB)
-RomM:    changed since the last sync, 2026-11-17 21:40
+Metroid Fusion (USA)'s save changed on the Pocket and in RomM since the last sync.
+Pocket: changed (32 KB). RomM: changed 2026-11-17 21:40 UTC. The copy you don't choose is
+kept too: in RomM, or backed up on this computer.
 [Keep Pocket's] [Use RomM's] [Skip for now]
 [Keep Pocket's for all the rest] [Use RomM's for all the rest]
 ```
 
-Whichever copy isn't chosen is kept ([10.5](#105-conflicts-and-keeping-the-other-copy)). **Skip for now** leaves both untouched and asks again next sync. A deletion on either side counts as a change and is described in the question.
+Whichever copy isn't chosen is kept ([10.5](#105-conflicts-and-keeping-the-other-copy)). **Skip for now** leaves both untouched and asks again next sync. A deletion on either side counts as a change and is described in the question, as is a save never synced. The question is one paragraph, since Pocket Sync's questions don't take line breaks; RomM's time is UTC, as RomM gives it. The buttons for all the rest are there only when more conflicts follow, and answer this one and every one left in that part of the sync (before the transfer, or the new games' after it). The conflicts are asked once the other saves are synced; leaving the questions (Kill) drops the ones left, and the next sync asks again.
 
 ### 5.5 Options and Settings
 
@@ -604,7 +604,7 @@ Only a Pocket save counts on RomM's side: a single file in its emulator's own fo
 - **A save deleted in RomM is deleted on the Pocket too,** after a backup to `host/backups/`, unless the Pocket's copy also changed, which makes it a save conflict.
 - Saves are small, so hashing them on the card is acceptable.
 
-Built so far: Sync now and Repair sync saves without asking (M4 step 5), before the question about removing games and, for the games they copy or adopt or put another or a changed RomM file of on the Pocket, after the transfer. A save conflict, including a push RomM answers with `409`, is left as it is and logged. Games being removed aren't synced one last time yet.
+Built so far: Sync now and Repair sync saves (M4 steps 5 and 6), before the question about removing games and, for the games they copy or adopt or put another or a changed RomM file of on the Pocket, after the transfer, and ask about each save conflict, a push RomM answers with `409` included ([5.4](#54-save-conflicts)). Games being removed aren't synced one last time yet, so there's no **Hold** either.
 
 ### 10.4 Upload and download details
 
@@ -618,8 +618,8 @@ Built so far: Sync now and Repair sync saves without asking (M4 step 5), before 
 
 The copy not chosen is pinned in RomM, so pruning never drops it ([8.2](#82-save-rules-that-matter)).
 
-- **"Keep Pocket's":** the Pocket's copy is pushed with RomM's current as `expected_current_id`, so it becomes the current, and RomM's copy, now the snapshot before it, is pinned when it has a save. If the Pocket's side is a deletion, nothing is pushed, the save stays deleted, and RomM's current is recorded as the one the Pocket holds.
-- **"Use RomM's":** the Pocket's copy, if there is one, is backed up to `host/backups/` on this computer and pushed on the recorded snapshot, so RomM keeps it as a branch, which is pinned: it isn't stuck on one computer. When the question came from a `409`, that branch is already there, and is pinned. When the Pocket channel itself was deleted in RomM, there's no channel to keep a branch in, and the backup on this computer is the only copy. Then RomM's copy is written to the card, or, if RomM's side is a deletion, the card file is deleted.
+- **"Keep Pocket's":** RomM's copy, the current, is pinned when it has a save, then the Pocket's copy is pushed with it as `expected_current_id`, so it becomes the current. Pinning first means RomM's copy is never left unpinned behind the Pocket's. With the Pocket channel deleted in RomM, the push makes a new one and nothing is pinned. A `409` here means RomM's copy changed again meanwhile: RomM keeps the push as a branch, and the next sync asks again. If the Pocket's side is a deletion, nothing is pushed, the save stays deleted, and RomM's current is recorded in the manifest as the one the Pocket holds.
+- **"Use RomM's":** RomM's copy is downloaded and checked first, so nothing changes when it's no good. The Pocket's copy, if there is one, is backed up to `host/backups/` on this computer and pushed on the recorded snapshot (`null` for a save never synced), so RomM keeps it as a branch, which is pinned: it isn't stuck on one computer. When the question came from a `409`, that branch is already there, and is pinned. When the Pocket channel itself was deleted in RomM, there's no channel to keep a branch in, and the backup on this computer is the only copy; so it is for a save that starts like a zip, which can't be pushed. Then RomM's copy is written to the card, and recorded as held, or, if RomM's side is a deletion, the card file is deleted and the record dropped.
 - **Skip for now:** nothing moves; the question comes back next sync. A game being removed stays on the card until it's answered.
 
 ### 10.6 Removed games
