@@ -763,13 +763,13 @@ impl Card {
         }
     }
 
-    /// Deletes the `<name>.romm-sync.part` files cut-off game and BIOS file copies left anywhere in
-    /// `Assets/`: Unpair, which removes everything the plugin put on the Pocket, and Repair, which
-    /// cleans up after stopped syncs. Returns how many were deleted. Best effort: one that can't be
-    /// deleted, or a folder that can't be read, is left. Links aren't followed, so nothing outside
-    /// `Assets/` is touched.
+    /// Deletes the `<name>.romm-sync.part` files cut-off copies left anywhere in `Assets/`, of games
+    /// and BIOS files, and in `Saves/`, of saves copied from RomM: Unpair, which removes everything
+    /// the plugin put on the Pocket, and Repair, which cleans up after stopped syncs. Returns how
+    /// many were deleted. Best effort: one that can't be deleted, or a folder that can't be read, is
+    /// left. Links aren't followed, so nothing outside those folders is touched.
     pub fn remove_leftover_game_parts(&self) -> usize {
-        remove_parts_in(&self.root.join(ASSETS))
+        remove_parts_in(&self.root.join(ASSETS)) + remove_parts_in(&self.root.join(SAVES))
     }
 
     /// The path of `name` in the plugin's folder.
@@ -1547,24 +1547,26 @@ mod tests {
     }
 
     #[test]
-    fn leftover_game_copies_are_removed_from_every_folder_in_assets_and_nothing_else() {
+    fn leftover_copies_are_removed_from_every_folder_in_assets_and_saves_and_nothing_else() {
         let root = test_card();
         let card = Card::new(root.path());
         let assets = root.path().join(ASSETS);
         let parts = [
             assets.join("gb/common/Tetris (World).gb.romm-sync.part"),
             assets.join("ngpc/janisc.NGPC/boot0.rom.romm-sync.part"),
+            root.path()
+                .join("Saves/gb/common/Tetris (World).sav.romm-sync.part"),
         ];
         let kept = [
             assets.join("gb/common/Tetris (World).gb"),
             assets.join("gb/common/notes.part"),
-            root.path()
-                .join("Saves/gb/common/Tetris (World).sav.romm-sync.part"),
+            root.path().join("Saves/gb/common/Tetris (World).sav"),
+            root.path().join("Platforms/gb.json.romm-sync.part"),
         ];
         for file in parts.iter().chain(&kept) {
             test_json::write_text(file, "x");
         }
-        assert_eq!(card.remove_leftover_game_parts(), 2);
+        assert_eq!(card.remove_leftover_game_parts(), 3);
         assert!(parts.iter().all(|part| !part.exists()));
         assert!(kept.iter().all(|file| file.is_file()));
     }

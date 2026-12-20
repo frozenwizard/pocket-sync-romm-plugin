@@ -262,6 +262,7 @@ keys! {
     SaveShared => "log.save_shared",
     SaveFileGone => "log.save_file_gone",
     SaveUploaded => "log.save_uploaded",
+    SaveAlreadyInRomm => "log.save_already_in_romm",
     SaveDownloaded => "log.save_downloaded",
     SaveDownloadedBackedUp => "log.save_downloaded_backed_up",
     SaveDeleted => "log.save_deleted",

@@ -195,6 +195,8 @@ pub struct SaveSync<'a> {
     pub sign_in: &'a SignIn,
     /// The Pocket, whose ID names its channels and its backups.
     pub pocket: PocketId,
+    /// The label of the Pocket's channels (`snapshots::pocket_label`).
+    pub label: String,
     /// The time now, as `clock::now` writes it, which names backups.
     pub now: fn() -> String,
 }
@@ -206,8 +208,9 @@ pub struct SaveGame {
     /// Its name, for the log.
     pub name: String,
     /// Its file on the card, whose name its save takes.
-    pub game: AssetPath,
-    /// RomM's file for it now, whose Pocket channel holds its save (Architecture §10.1).
+    pub path: AssetPath,
+    /// The RomM file its file was copied from, whose Pocket channel holds its save (Architecture
+    /// §10.1).
     pub file_id: u64,
     /// Its save record, when the record's path is its file's save.
     pub record: Option<SaveRecord>,
@@ -216,7 +219,7 @@ pub struct SaveGame {
 impl SaveGame {
     /// Where its save is on the card.
     pub fn save_path(&self) -> String {
-        self.game.save(SAVE_EXTENSION)
+        self.path.save(SAVE_EXTENSION)
     }
 }
 
@@ -303,13 +306,14 @@ impl From<ListError> for SaveError {
     }
 }
 
-/// The games among `manifest`'s whose save is another game's too, each with the other's name:
-/// games whose files have the same name, without the extension, in one folder, as `Tetris.gb` and
-/// `Tetris.gbc` do. Their cores share the one save on the Pocket, which can't go to two Pocket
-/// channels, so it isn't synced.
-pub fn sharing(manifest: &Manifest) -> HashMap<u64, String> {
+/// The games among `manifest`'s, those `counts` says count, whose save is another such game's too,
+/// each with the other's name: games whose files have the same name, without the extension, in one
+/// folder, as `Tetris.gb` and `Tetris.gbc` do. Their cores share the one save on the Pocket, which
+/// can't go to two Pocket channels, so it isn't synced. A game being removed doesn't count: its
+/// save isn't synced, and it won't share the save once it's gone.
+pub fn sharing(manifest: &Manifest, counts: impl Fn(u64) -> bool) -> HashMap<u64, String> {
     let mut by_save: HashMap<String, Vec<(u64, &str)>> = HashMap::new();
-    for (id, record) in manifest.games_by_id() {
+    for (id, record) in manifest.games_by_id().filter(|&(id, _)| counts(id)) {
         let Some(game) = record.file().and_then(|file| AssetPath::new(&file.path)) else {
             continue;
         };
@@ -328,18 +332,17 @@ pub fn sharing(manifest: &Manifest) -> HashMap<u64, String> {
     sharing
 }
 
-/// Syncs `game`'s save, given `listing`, RomM's channels on the games' files, and the label of
-/// the Pocket's channels (Architecture §10). A save conflict is left as it is. The record change
-/// says what the manifest must record now, and is to be written at once (§7.1).
+/// Syncs `game`'s save, given `listing`, RomM's channels on the games' files (Architecture §10). A
+/// save conflict is left as it is. The record change says what the manifest must record now, and
+/// is to be written at once (§7.1).
 pub fn sync_save(
     sync: &SaveSync,
     pocket_sync: &mut impl PocketSync,
     listing: &Listing,
-    label: &str,
     game: &SaveGame,
 ) -> Result<Outcome, SaveError> {
-    let at_save_path = sync.card.read_save(&game.game)?;
-    let (record, channel) = find_channel(sync, pocket_sync, listing, label, game)?;
+    let at_save_path = sync.card.read_save(&game.path)?;
+    let (record, channel) = find_channel(sync, pocket_sync, listing, game)?;
     let current = channel
         .as_ref()
         .and_then(|channel| channel.current.as_ref());
@@ -362,15 +365,14 @@ pub fn sync_save(
             synced: Synced::RecordDropped,
             record: RecordChange::Drop,
         }),
-        Action::Upload => upload(sync, pocket_sync, label, game, channel_id, current),
+        Action::Upload => upload(sync, pocket_sync, game, channel_id, current),
         Action::Download => {
             let current = current.expect("a download is of RomM's current snapshot");
-            let channel_id = channel_id.expect("RomM's current snapshot is in a channel");
-            download(sync, pocket_sync, game, &at_save_path, channel_id, current)
+            download(sync, pocket_sync, game, &at_save_path, current)
         }
         Action::DeleteOnPocket => {
             let backup = back_up(sync, game, &at_save_path)?.expect("the Pocket has a copy");
-            sync.card.delete_save(&game.game)?;
+            sync.card.delete_save(&game.path)?;
             Ok(Outcome {
                 synced: Synced::Deleted(backup),
                 record: RecordChange::Drop,
@@ -392,28 +394,26 @@ pub fn sync_save(
 
 /// `game`'s Pocket channel, from `listing` or else asked for by its ID, and its save record when
 /// the record is about that channel (Architecture §10.1, §10.4). The recorded channel is the
-/// game's while it's on the game's file. Gone (deleted in RomM), the game has none, and its record
-/// stands. On another file, or on none, the game's file changed: the record no longer applies, and
-/// the game takes the oldest channel with the Pocket's label on its file, as a game without a
-/// record does.
+/// game's while it's on the game's file, whatever file ID the record names, since RomM keys a
+/// channel by its file's contents. Gone (deleted in RomM), the game has none, and its record stands.
+/// On another file, or on none, the game's file changed: the record no longer applies, and the game
+/// takes the oldest channel with the Pocket's label on its file, as a game without a record does.
 fn find_channel(
     sync: &SaveSync,
     pocket_sync: &mut impl PocketSync,
     listing: &Listing,
-    label: &str,
     game: &SaveGame,
 ) -> Result<(Option<SaveRecord>, Option<Channel>), ListError> {
     let on_file = |channel: &Channel| channel.rom_file_id == Some(game.file_id);
     let oldest = || {
         let pocket_channels = listing.channels.iter();
         let mut on_file: Vec<&Channel> = pocket_channels
-            .filter(|channel| channel.label == label && on_file(channel))
+            .filter(|channel| channel.label == sync.label && on_file(channel))
             .collect();
         on_file.sort_by(|a, b| (&a.created_at, &a.id).cmp(&(&b.created_at, &b.id)));
         on_file.first().map(|channel| (*channel).clone())
     };
-    let record = (game.record.as_ref()).filter(|record| record.romm_file_id == game.file_id);
-    let Some(record) = record else {
+    let Some(record) = &game.record else {
         return Ok((None, oldest()));
     };
     let listed = listing
@@ -438,16 +438,15 @@ fn find_channel(
 }
 
 /// Uploads the Pocket's copy of `game`'s save to its Pocket channel `channel_id`, or a new one
-/// labelled `label`, building on `current`, the channel's current snapshot.
+/// with the Pocket's label, building on `current`, the channel's current snapshot.
 fn upload(
     sync: &SaveSync,
     pocket_sync: &mut impl PocketSync,
-    label: &str,
     game: &SaveGame,
     channel_id: Option<&str>,
     current: Option<&Snapshot>,
 ) -> Result<Outcome, SaveError> {
-    let contents = sync.card.save_contents(&game.game)?;
+    let contents = sync.card.save_contents(&game.path)?;
     if contents.starts_with(ZIP_START) {
         return Ok(Outcome::keeping(Synced::LooksLikeZip));
     }
@@ -457,7 +456,7 @@ fn upload(
     let push = Push {
         rom_file_id: game.file_id,
         channel_id,
-        label,
+        label: &sync.label,
         expected_current_id: current.map(|current| current.id),
         file_name,
         save: &contents,
@@ -474,16 +473,17 @@ fn upload(
     })
 }
 
-/// Copies `current`'s save, RomM's copy of `game`'s save in Pocket channel `channel_id`, to the
-/// Pocket, once it's checked and the Pocket's copy, if it has one, is backed up, then records it as
-/// the snapshot the Pocket holds (Architecture §10.4). Saves are small, so it's held in memory
-/// rather than staged in `host/tmp/`.
+/// Copies `current`'s save, RomM's copy of `game`'s save, to the Pocket, once it's checked and the
+/// Pocket's copy, if it has one, is backed up (Architecture §10.4). It's recorded as the snapshot
+/// the Pocket holds (`hold=true`) just before it's written, so a refused hold leaves the card as it
+/// was; a write that fails after leaves RomM's record of what the Pocket holds ahead, which nothing
+/// relies on, since every push names the snapshot it builds on. Saves are small, so it's held in
+/// memory rather than staged in `host/tmp/`.
 fn download(
     sync: &SaveSync,
     pocket_sync: &mut impl PocketSync,
     game: &SaveGame,
     at_save_path: &AtSavePath,
-    channel_id: &str,
     current: &Snapshot,
 ) -> Result<Outcome, SaveError> {
     let save = current
@@ -503,15 +503,11 @@ fn download(
         return Ok(Outcome::keeping(Synced::WrongDownload));
     }
     let backup = back_up(sync, game, at_save_path)?;
-    sync.card.write_save(&game.game, &contents)?;
     let held = snapshots::hold(pocket_sync, sync.base, sync.sign_in, current.id)?;
-    let record = SaveRecord {
-        romm_channel_id: channel_id.into(),
-        ..record_of(game, &md5, &held)
-    };
+    sync.card.write_save(&game.path, &contents)?;
     Ok(Outcome {
         synced: Synced::Downloaded(backup),
-        record: RecordChange::Set(record),
+        record: RecordChange::Set(record_of(game, &md5, &held)),
     })
 }
 
@@ -525,12 +521,12 @@ fn back_up(
     if !matches!(at_save_path, AtSavePath::File { .. }) {
         return Ok(None);
     }
-    let contents = sync.card.save_contents(&game.game)?;
+    let contents = sync.card.save_contents(&game.path)?;
     let backup = sync
         .backups
         .back_up(
             sync.pocket,
-            &game.game,
+            &game.path,
             &contents,
             &(sync.now)(),
             Backup::Copy,
@@ -792,7 +788,7 @@ mod tests {
         use crate::card;
         use crate::manifest::{FileRecord, GameRecord, Source};
         use crate::pocket_sync::FakePocketSync;
-        use crate::romm::{base_url, test_error_response, test_sign_in};
+        use crate::romm::{RequestError, base_url, test_error_response, test_sign_in};
         use extism_pdk::json::{self, Value, json};
         use std::fs;
         use tempfile::TempDir;
@@ -831,6 +827,7 @@ mod tests {
                     base: &self.base,
                     sign_in: &self.sign_in,
                     pocket: PocketId::parse("6f1c5d0e-2b7a-4c1e-9a3d-0e5f8b2c4d71").unwrap(),
+                    label: LABEL.into(),
                     now: || "2026-12-05T09:30:15Z".into(),
                 }
             }
@@ -867,7 +864,7 @@ mod tests {
                 let game = SaveGame {
                     game_id: 1234,
                     name: "Metroid Fusion".into(),
-                    game: AssetPath::new(GAME).unwrap(),
+                    path: AssetPath::new(GAME).unwrap(),
                     file_id: 5678,
                     record,
                 };
@@ -875,7 +872,7 @@ mod tests {
                     channels,
                     unknown_files: Vec::new(),
                 };
-                sync_save(&self.sync(), pocket_sync, &listing, LABEL, &game)
+                sync_save(&self.sync(), pocket_sync, &listing, &game)
             }
         }
 
@@ -1089,6 +1086,22 @@ mod tests {
         }
 
         #[test]
+        fn a_download_romm_wont_record_as_held_leaves_the_pockets_copy() {
+            let pocket = Pocket::new();
+            pocket.put_save(b"old");
+            let mut pocket_sync = FakePocketSync::default();
+            let content = "https://romm.example.com/api/saves/1104/content";
+            pocket_sync.respond("GET", content, 200, "romm");
+            let hold = "https://romm.example.com/api/snapshots/1004?hold=true";
+            pocket_sync.respond("GET", hold, 500, test_error_response("x"));
+            let channels = vec![pocket_channel(1004, &hash::md5(b"romm"))];
+            let outcome = pocket.sync_save(&mut pocket_sync, Some(record()), channels);
+            let refused = SaveError::Romm(ListError::Request(RequestError::Unexpected(500)));
+            assert_eq!(outcome, Err(refused));
+            assert_eq!(pocket.save(), Some(b"old".to_vec()));
+        }
+
+        #[test]
         fn a_download_that_doesnt_match_romms_md5_changes_nothing() {
             let pocket = Pocket::new();
             pocket.put_save(b"old");
@@ -1225,7 +1238,7 @@ mod tests {
                 3,
                 game_at("Assets/gbc/common/Tetris.gbc", "Tetris DX (gbc)"),
             );
-            let sharing = sharing(&manifest);
+            let sharing = sharing(&manifest, |_| true);
             assert_eq!(sharing.get(&1).map(String::as_str), Some("Tetris DX"));
             assert_eq!(sharing.get(&2).map(String::as_str), Some("Tetris"));
             assert_eq!(sharing.get(&3), None);

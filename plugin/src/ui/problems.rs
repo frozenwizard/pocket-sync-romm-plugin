@@ -151,6 +151,25 @@ mod tests {
     }
 
     #[test]
+    fn a_problem_backing_up_a_save_says_its_the_computers() {
+        let english = Strings::new("en");
+        for (problem, words) in [
+            (IoProblem::Full, "this computer's disk is full"),
+            (
+                IoProblem::NotAllowed,
+                "RomM Sync isn't allowed to write in its folder on this computer",
+            ),
+            (
+                IoProblem::Other(Some(28)),
+                "error 28 writing on this computer",
+            ),
+            (IoProblem::ReadOnly, "an error writing on this computer"),
+        ] {
+            assert_eq!(backup_problem(&english, problem), words, "{problem:?}");
+        }
+    }
+
+    #[test]
     fn a_problem_keeping_a_download_says_its_the_computers() {
         let english = Strings::new("en");
         for (problem, words) in [
