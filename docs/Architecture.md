@@ -241,7 +241,7 @@ The plugin is one Rust crate with modules split along these lines. Logic that do
 | `transfer` | Downloading games and BIOS files in pieces into `host/tmp/`, verifying hashes, unzipping, copying them to the card, `.part` then rename |
 | `staging` | `host/tmp/`: a folder for each file being copied, deleted once it's copied or fails, and the whole of it emptied when a run starts and when a sync finishes |
 | `clock` | The time now, as RFC 3339, for the plugin's files |
-| `saves` | Decisions, upload, download, conflicts, backups |
+| `saves` | Decisions, upload, download, conflicts |
 | `installs` | (M6) Claiming, adding to the collection, reporting outcomes |
 | `store` | (M4) Save backups in `host/backups/` |
 
@@ -358,7 +358,7 @@ Nothing in `host/` is needed to sync. It holds working files and backups only.
 | Path | Holds | Notes |
 |---|---|---|
 | `host/tmp/` | Downloads in progress and the files unzipped from them, in `host/tmp/<rom_id>/` or `host/tmp/bios-<firmware_id>/`; (M4) staged saves | Each file's folder is deleted once the file is copied or fails. The whole folder is emptied when a run starts, which clears what a stopped run left, and when a sync finishes |
-| `host/backups/saves/<pocket_id>/<platform>/<save name>/<timestamp>.sav` | Every save the plugin replaced or lost in a conflict on the card | Newest 10 per game kept. `<save name>` is the save's name on the card without `.sav`, and `<platform>` its folder, both taken from the game's checked path, so a hand-edited manifest can't put a backup anywhere else. `<timestamp>` is UTC, such as `20261205T093015Z`, since Windows can't hold `:` in a name, with `-2` and on for another in the same second. Each is written to `.part` and renamed, and is never replaced. A backup that can't be written stops the save being replaced or deleted |
+| `host/backups/saves/<pocket_id>/<platform>/<save name>/<timestamp>.sav` | Every save the plugin replaced or deleted on the card, or that lost a conflict | Newest 10 per game kept, never counting the one just written, so a computer clock that's behind can't delete it. `<platform>` is the platform folder the game is in and `<save name>` the save's name on the card without `.sav`, both taken from the game's checked path, so a hand-edited manifest can't put a backup anywhere else; a name Windows can't hold or that would leave the folder (empty, `.`, `..`, trailing dots or spaces, `CON` and the other device names) is changed with `_`. `<timestamp>` is UTC, such as `20261205T093015Z`, since Windows can't hold `:` in a name, with `-2` and on, past the highest there, for another in the same second. A backup that's a save's only copy, from Use RomM's with no Pocket channel to keep a branch in ([10.5](#105-conflicts-and-keeping-the-other-copy)), ends in `-only` and is never deleted. Each is written to `.part`, flushed to disk and renamed, and is never replaced; a `.part` a cut-off backup left is deleted by the game's next backup. A backup that can't be written stops the save being replaced or deleted |
 | `host/log/` | A copy of the last few runs' logs (optional) | For bug reports; no tokens in logs |
 
 ### 7.3 Rules
