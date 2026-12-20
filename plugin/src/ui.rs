@@ -414,6 +414,15 @@ pub enum SaveConflictChoice {
     UseRommsForAll,
 }
 
+impl SaveConflictChoice {
+    /// The buttons about this game alone, shown when no other conflicts follow.
+    const FOR_THIS_GAME: &'static [Self] = &[
+        SaveConflictChoice::KeepPockets,
+        SaveConflictChoice::UseRomms,
+        SaveConflictChoice::SkipForNow,
+    ];
+}
+
 impl Choices for SaveConflictChoice {
     const ALL: &'static [Self] = &[
         SaveConflictChoice::KeepPockets,
@@ -440,9 +449,9 @@ pub fn is_save_conflict(name: &str) -> bool {
         .is_some_and(|rest| rest.starts_with(':'))
 }
 
-/// Asks which copy of game `game_id`'s save to keep, `name` for the log, when both changed since
-/// the last sync, saying how: `pocket` and `romm`, in words (Architecture §5.4). The buttons for
-/// all the rest are there only when `more` conflicts follow.
+/// Asks which copy of game `game_id`'s save to keep, naming the game `name`, when both changed
+/// since the last sync, saying how: `pocket` and `romm`, in words (Architecture §5.4). The buttons
+/// for all the rest are there only when `more` conflicts follow.
 pub fn save_conflict(
     strings: &Strings,
     game_id: u64,
@@ -453,17 +462,33 @@ pub fn save_conflict(
 ) -> PluginMessage {
     let values = [("game", name), ("pocket", pocket), ("romm", romm)];
     let query = strings.fill(Key::SaveConflictQuery, &values);
-    let shown = match more {
-        true => SaveConflictChoice::ALL,
-        false => &SaveConflictChoice::ALL[..3],
-    };
-    let labels = shown.iter().map(|choice| choice.label());
+    let labels = conflict_buttons(more).iter().map(|choice| choice.label());
     question(
         strings,
         &format!("{SAVE_CONFLICT}:{game_id}"),
         query,
         labels,
     )
+}
+
+/// The button labelled `value` on a save conflict question, among those it shows when `more`
+/// conflicts follow, or not (Architecture §12: an answer that matches none of its buttons gets the
+/// same question again).
+pub fn chosen_conflict(strings: &Strings, value: &str, more: bool) -> Option<SaveConflictChoice> {
+    let buttons = conflict_buttons(more);
+    labelled(
+        strings,
+        buttons.iter().map(|&choice| (choice, choice.label())),
+        value,
+    )
+}
+
+/// The buttons of a save conflict question: those for all the rest too when `more` conflicts follow.
+fn conflict_buttons(more: bool) -> &'static [SaveConflictChoice] {
+    match more {
+        true => SaveConflictChoice::ALL,
+        false => SaveConflictChoice::FOR_THIS_GAME,
+    }
 }
 
 /// How many collections the collection question offers at once.
@@ -866,6 +891,11 @@ mod tests {
         labels_find_their_choice::<SettingsChoice>();
         labels_find_their_choice::<ConfirmSyncChoice>();
         labels_find_their_choice::<SaveConflictChoice>();
+        let english = Strings::new("en-US");
+        let for_all = english.get(Key::UseRommsForAll);
+        assert_eq!(chosen_conflict(&english, for_all, false), None);
+        let use_romms = Some(SaveConflictChoice::UseRommsForAll);
+        assert_eq!(chosen_conflict(&english, for_all, true), use_romms);
         labels_find_their_choice::<RepairChoice>();
         let english = Strings::new("en-US");
         for setting in Setting::ALL {

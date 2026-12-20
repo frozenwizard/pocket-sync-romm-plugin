@@ -38,10 +38,6 @@ pub enum Backup {
     Copy,
     /// Its only copy, as when a save conflict's Pocket channel was deleted in RomM, so there's no
     /// branch to keep it in (Architecture §10.5). Never pruned.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "save conflicts (M4 step 6) keep only copies")
-    )]
     OnlyCopy,
 }
 

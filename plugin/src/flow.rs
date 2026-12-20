@@ -456,7 +456,8 @@ fn answer(
             }
         },
         name if ui::is_save_conflict(name) => {
-            let choice = ui::chosen(strings, value)?;
+            let more = run.conflicts.as_ref()?.pending.len() > 1;
+            let choice = ui::chosen_conflict(strings, value, more)?;
             answer_conflict(run, choice, pocket_sync)?
         }
         ui::GAMES_WITHOUT_CORE | ui::UNLISTED_ZIPS | ui::BIOS_FILES => {
@@ -1630,7 +1631,7 @@ fn go_on(run: &mut Run, then: AfterConflicts, pocket_sync: &mut impl PocketSync)
 /// The question about save conflict `conflict`, with the buttons for all the rest when `more`
 /// conflicts follow (Architecture §5.4).
 fn conflict_question(strings: &Strings, conflict: &SaveConflict, more: bool) -> PluginMessage {
-    let size = size_text(strings, conflict.pocket_size.unwrap_or(0));
+    let size = save_size_text(strings, conflict.pocket_size.unwrap_or(0));
     let pocket = match conflict.sides.pocket {
         Change::Changed => strings.fill(Key::SaveConflictPocketChanged, &[("size", &size)]),
         Change::Deleted => strings.get(Key::SaveConflictPocketDeleted).into(),
@@ -1650,14 +1651,23 @@ fn conflict_question(strings: &Strings, conflict: &SaveConflict, more: bool) -> 
     ui::save_conflict(strings, game.game_id, &game.name, &pocket, &romm, more)
 }
 
-/// `created_at`, a time RomM wrote as RFC 3339 in UTC, to the minute: `2026-11-17 21:40 UTC`.
+/// `created_at`, a time RomM wrote as RFC 3339, to the minute: `2026-11-17 21:40 UTC`. RomM writes
+/// UTC; any other time is shown as RomM wrote it, rather than labelled UTC.
 fn romm_time(strings: &Strings, created_at: &str) -> String {
-    match (created_at.get(..10), created_at.get(11..16)) {
-        (Some(date), Some(time)) => {
+    let utc = created_at.ends_with('Z') || created_at.ends_with("+00:00");
+    match (utc, created_at.get(..10), created_at.get(11..16)) {
+        (true, Some(date), Some(time)) => {
             strings.fill(Key::SaveConflictTime, &[("date", date), ("time", time)])
         }
-        _ => created_at.into(),
+        _ => created_at.replacen('T', " ", 1),
     }
+}
+
+/// A save's size, `bytes`, in words, counting a KB as 1024 bytes, as save sizes are powers of two:
+/// a 32768-byte save is `32 KB`.
+fn save_size_text(strings: &Strings, bytes: u64) -> String {
+    let size = bytes.div_ceil(1024).to_string();
+    strings.fill(Key::SizeKb, &[("size", &size)])
 }
 
 /// Acts on `choice`, the answer to the save conflict question waiting: keeps the copy it says, for
@@ -1669,30 +1679,24 @@ fn answer_conflict(
     pocket_sync: &mut impl PocketSync,
 ) -> Option<PluginMessage> {
     let mut conflicts = run.conflicts.take()?;
-    let keep = match choice {
-        SaveConflictChoice::KeepPockets | SaveConflictChoice::KeepPocketsForAll => {
-            Some(Keep::Pockets)
-        }
-        SaveConflictChoice::UseRomms | SaveConflictChoice::UseRommsForAll => Some(Keep::Romms),
-        SaveConflictChoice::SkipForNow => None,
-    };
-    let for_all = matches!(
-        choice,
-        SaveConflictChoice::KeepPocketsForAll | SaveConflictChoice::UseRommsForAll
-    );
     while let Some(conflict) = conflicts.pending.pop_front() {
-        let Some(keep) = keep else {
-            let skipped = [("game", conflict.game.name.as_str())];
-            pocket_sync.log(&run.strings.fill(Key::SaveConflictSkipped, &skipped));
+        let Some(keep) = choice.keep() else {
+            log_conflicts_left(&run.strings, [&conflict], pocket_sync);
             break;
         };
         match resolve_conflict(run, &mut conflicts.then, &conflict, keep, pocket_sync) {
             Ok(true) => {}
             // Saves stopped syncing: the rest come back next sync.
-            Ok(false) => conflicts.pending.clear(),
+            Ok(false) => {
+                log_conflicts_left(&run.strings, &conflicts.pending, pocket_sync);
+                conflicts.pending.clear();
+                if let AfterConflicts::Transfer(planned) = &mut conflicts.then {
+                    planned.saves_stopped = true;
+                }
+            }
             Err(end) => return Some(end),
         }
-        if !for_all {
+        if !choice.for_all() {
             break;
         }
     }
@@ -1704,10 +1708,44 @@ fn answer_conflict(
     ))
 }
 
+impl SaveConflictChoice {
+    /// The copy it keeps, or `None` to skip for now.
+    fn keep(self) -> Option<Keep> {
+        match self {
+            SaveConflictChoice::KeepPockets | SaveConflictChoice::KeepPocketsForAll => {
+                Some(Keep::Pockets)
+            }
+            SaveConflictChoice::UseRomms | SaveConflictChoice::UseRommsForAll => Some(Keep::Romms),
+            SaveConflictChoice::SkipForNow => None,
+        }
+    }
+
+    /// Whether it answers every conflict left too.
+    fn for_all(self) -> bool {
+        matches!(
+            self,
+            SaveConflictChoice::KeepPocketsForAll | SaveConflictChoice::UseRommsForAll
+        )
+    }
+}
+
+/// Says each of `conflicts` is left as it is, and the next sync asks again.
+fn log_conflicts_left<'a>(
+    strings: &Strings,
+    conflicts: impl IntoIterator<Item = &'a SaveConflict>,
+    pocket_sync: &mut impl PocketSync,
+) {
+    for conflict in conflicts {
+        let name = [("game", conflict.game.name.as_str())];
+        pocket_sync.log(&strings.fill(Key::SaveConflictSkipped, &name));
+    }
+}
+
 /// Keeps the copy `keep` says of `conflict`'s save, and the other too, then records it in the
-/// manifest of the sync `then` (Architecture §10.5). Returns whether saves go on syncing: not once
-/// RomM refuses them, or the manifest can't be written. The error is the question the sync ends
-/// with, when RomM rejects the sign-in.
+/// manifest of the sync `then` (Architecture §10.5). The question may have waited a long while, so
+/// the log names the server first, in case it's no longer there and the call ends. Returns whether
+/// saves go on syncing: not once RomM refuses them, or the manifest can't be written. The error is
+/// the question the sync ends with, when RomM rejects the sign-in.
 fn resolve_conflict(
     run: &Run,
     then: &mut AfterConflicts,
@@ -1727,39 +1765,64 @@ fn resolve_conflict(
         now: clock::now,
     };
     let game = &conflict.game;
+    let values = [("game", game.name.as_str()), ("host", copying.host)];
+    pocket_sync.log(&strings.fill(Key::AnsweringConflict, &values));
     let outcome = match saves::resolve(&sync, pocket_sync, conflict, keep) {
         Ok(outcome) => outcome,
-        Err(SaveError::Romm(ListError::Rejected)) => {
-            return Err(list_failed(
-                strings,
-                copying.host,
-                ListError::Rejected,
-                pocket_sync,
-            ));
-        }
-        Err(SaveError::Romm(ListError::NotAllowed)) => {
-            log_saves_off(strings, pocket_sync);
-            return Ok(false);
-        }
-        Err(error) => {
-            log_save_error(strings, copying.host, game, error, pocket_sync);
-            return Ok(true);
-        }
+        Err(error) => return save_failed(strings, copying.host, game, error, pocket_sync),
     };
     log_synced(strings, game, &outcome.synced, pocket_sync);
-    let save = match outcome.record {
-        RecordChange::Keep => return Ok(true),
-        RecordChange::Set(save) => Some(save),
-        RecordChange::Drop => None,
-    };
-    Ok(record_save(
+    Ok(keep_record(
         run,
         manifest,
         on_card,
         game.game_id,
-        save,
+        outcome.record,
         pocket_sync,
     ))
+}
+
+/// Acts on `error`, why `game`'s save wasn't synced with RomM at `host`: logs why, and returns
+/// whether saves go on syncing, not once RomM refuses them. The error is the question the sync ends
+/// with, when RomM rejects the sign-in.
+fn save_failed(
+    strings: &Strings,
+    host: &str,
+    game: &SaveGame,
+    error: SaveError,
+    pocket_sync: &mut impl PocketSync,
+) -> Result<bool, PluginMessage> {
+    match error {
+        SaveError::Romm(ListError::Rejected) => {
+            Err(list_failed(strings, host, ListError::Rejected, pocket_sync))
+        }
+        SaveError::Romm(ListError::NotAllowed) => {
+            log_saves_off(strings, pocket_sync);
+            Ok(false)
+        }
+        error => {
+            log_save_error(strings, host, game, error, pocket_sync);
+            Ok(true)
+        }
+    }
+}
+
+/// Records game `game_id`'s save record as `change` says, written to the card at once
+/// (`record_save`). Returns whether saves go on syncing: not when the manifest can't be written.
+fn keep_record(
+    run: &Run,
+    manifest: &mut Manifest,
+    on_card: &mut Option<Manifest>,
+    game_id: u64,
+    change: RecordChange,
+    pocket_sync: &mut impl PocketSync,
+) -> bool {
+    let save = match change {
+        RecordChange::Keep => return true,
+        RecordChange::Set(save) => Some(save),
+        RecordChange::Drop => None,
+    };
+    record_save(run, manifest, on_card, game_id, save, pocket_sync)
 }
 
 /// Repair's clean-up, once the sync goes ahead: deletes the leftovers of stopped copies anywhere in
@@ -2213,7 +2276,9 @@ impl SavesCount {
             | Synced::KeptDeletion
             | Synced::UsedRomms { .. }
             | Synced::UsedRommsDeletion { .. }
-            | Synced::ChangedAgain => {}
+            | Synced::ChangedAgain
+            | Synced::PocketsBecameCurrent
+            | Synced::PocketChanged => {}
             Synced::NotAFile
             | Synced::NotPocketSave
             | Synced::LooksLikeZip
@@ -2301,36 +2366,32 @@ fn sync_saves(
         }
         let outcome = match saves::sync_save(&sync, pocket_sync, &listing, game) {
             Ok(outcome) => outcome,
-            Err(SaveError::Romm(ListError::Rejected)) => {
-                return Err(list_failed(strings, host, ListError::Rejected, pocket_sync));
-            }
-            Err(SaveError::Romm(ListError::NotAllowed)) => {
-                log_saves_off(strings, pocket_sync);
-                go_on = false;
-                conflicts.clear();
-                break;
-            }
             Err(error) => {
-                log_save_error(strings, host, game, error, pocket_sync);
                 counted.left += 1;
-                continue;
+                match save_failed(strings, host, game, error, pocket_sync)? {
+                    true => continue,
+                    false => {
+                        go_on = false;
+                        break;
+                    }
+                }
             }
         };
         log_synced(strings, game, &outcome.synced, pocket_sync);
         counted.add(&outcome.synced);
+        let record = outcome.record;
         if let Synced::Conflict(conflict) = outcome.synced {
             conflicts.push_back(*conflict);
         }
-        let save = match outcome.record {
-            RecordChange::Keep => continue,
-            RecordChange::Set(save) => Some(save),
-            RecordChange::Drop => None,
-        };
-        if !record_save(run, manifest, on_card, game.game_id, save, pocket_sync) {
+        if !keep_record(run, manifest, on_card, game.game_id, record, pocket_sync) {
             go_on = false;
-            conflicts.clear();
             break;
         }
+    }
+    if !go_on {
+        // Not asked about once saves stop: the next sync asks.
+        log_conflicts_left(strings, &conflicts, pocket_sync);
+        conflicts.clear();
     }
     let values = [
         ("uploaded", counted.uploaded.to_string()),
@@ -2434,6 +2495,8 @@ fn log_synced(
             strings.fill(key, &[name, ("backup", &backup)])
         }
         Synced::ChangedAgain => strings.fill(Key::SaveChangedAgain, &[name]),
+        Synced::PocketsBecameCurrent => strings.fill(Key::SavePocketsBecameCurrent, &[name]),
+        Synced::PocketChanged => strings.fill(Key::SavePocketChanged, &[name]),
         Synced::LooksLikeZip => strings.fill(Key::SaveLooksLikeZip, &[name]),
         Synced::WrongDownload => strings.fill(Key::SaveDownloadWrongHash, &[name]),
         Synced::GoneFromRomm => strings.fill(Key::SaveGoneFromRomm, &[name]),
@@ -4772,6 +4835,9 @@ mod tests {
         assert_eq!(tetris_save["base_md5"], json!(more));
         let kept = english().fill(Key::SaveKeptPockets, &[("game", "Tetris")]);
         assert_logged(&pocket_sync.lines, &kept);
+        let answering = [("game", "Tetris"), ("host", HOST)];
+        let answering = english().fill(Key::AnsweringConflict, &answering);
+        assert_logged(&pocket_sync.lines, &answering);
     }
 
     #[test]
@@ -4840,9 +4906,29 @@ mod tests {
     }
 
     #[test]
+    fn a_saves_size_counts_1024_bytes_a_kb() {
+        assert_eq!(save_size_text(&english(), 32_768), "32 KB");
+        assert_eq!(save_size_text(&english(), 131_072), "128 KB");
+        assert_eq!(save_size_text(&english(), 8), "1 KB");
+    }
+
+    #[test]
+    fn romms_time_is_labelled_utc_only_when_it_is() {
+        let english = english();
+        assert_eq!(
+            romm_time(&english, "2026-11-17T21:40:00+00:00"),
+            "2026-11-17 21:40 UTC"
+        );
+        assert_eq!(
+            romm_time(&english, "2026-11-17T22:40:00+01:00"),
+            "2026-11-17 22:40:00+01:00"
+        );
+    }
+
+    #[test]
     fn an_answer_for_all_the_rest_answers_every_save_conflict_left() {
         // Two games whose saves were deleted on the Pocket and changed in RomM. Keep Pocket's then
-        // asks RomM nothing: the saves stay deleted.
+        // pins RomM's copies, and the saves stay deleted.
         let root = card_with_tetris_recorded(|game| {
             game["save"] = tetris_save_record(TETRIS_SAVE_PATH, 31);
         });
@@ -4868,7 +4954,7 @@ mod tests {
             pocket_size: None,
             channel_id: Some(TETRIS_CHANNEL.into()),
             current: extism_pdk::json::from_value(snapshot_json(1004, Some("x"))).ok(),
-            record: manifest.game(game_id).unwrap().save().cloned(),
+            channel_record: manifest.game(game_id).unwrap().save().cloned(),
             branch: None,
         };
         let pending = VecDeque::from([
@@ -4883,6 +4969,8 @@ mod tests {
             manifest,
         }));
         let mut pocket_sync = FakePocketSync::default();
+        let pinned = snapshot_json(1004, Some("x")).to_string();
+        pocket_sync.respond("PATCH", PIN_1004, 200, pinned);
         let question = ask_or_go_on(&mut run, pending, then, &mut pocket_sync);
         assert_eq!(question.name(), Some("save-conflict:12"));
         let PluginMessage::Choice { choices, .. } = &question else {
@@ -4893,7 +4981,12 @@ mod tests {
         let answer = answer_to("save-conflict:12", "Keep Pocket's for all the rest");
         let question = handle(answer, &mut run, &mut pocket_sync);
         assert_eq!(question, ui::menu(&english()), "{:#?}", pocket_sync.lines);
-        assert!(pocket_sync.sent.is_empty());
+        let pins = pocket_sync
+            .sent
+            .iter()
+            .filter(|sent| sent.url == PIN_1004)
+            .count();
+        assert_eq!(pins, 2);
         let on_card = test_json::read(&manifest_path);
         for game in ["12", "40"] {
             assert_eq!(
