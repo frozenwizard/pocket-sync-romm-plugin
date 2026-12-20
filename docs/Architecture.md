@@ -573,8 +573,10 @@ Each side is compared with the last-synced state in the manifest's save record. 
 
 Something at the save path that isn't a file, such as a folder or a link, isn't a save. It's never read or replaced: the game's save is skipped, and the log says so.
 
+Only a Pocket save counts on RomM's side: a single file in the Pocket's own format (`SINGLE`, `native`) from `analogue-pocket`, as the plugin pushes them. Another client given the Pocket channel, such as a libretro emulator, can make a current save of another kind, which the Pocket's cores can't read. It's never compared or copied to the Pocket: the game's save is skipped, and the log says so, until a Pocket save is current again (restored in RomM, for example).
+
 **RomM's side** (the Pocket channel's current snapshot):
-- **same:** it's the recorded snapshot (`romm_snapshot_id`);
+- **same:** it's the recorded snapshot (`romm_snapshot_id`), or a newer one holding the recorded save (`romm_content_hash`), as restoring that snapshot in RomM makes;
 - **newer:** another snapshot is current, and it has a save;
 - **deleted:** there's a save record, but the Pocket channel is gone or its current has no save;
 - **new:** a Pocket channel whose current has a save, but no save record;

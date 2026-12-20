@@ -14,9 +14,25 @@ use crate::manifest::SaveRecord;
 pub struct Current<'a> {
     /// RomM's ID for the snapshot.
     pub snapshot_id: u64,
-    /// The MD5 of its save, or `None` when it has no save, as after someone deleted the save in
-    /// RomM by pushing a snapshot without one.
-    pub save_md5: Option<&'a str>,
+    /// Its save, or `None` when it has none, as after someone deleted the save in RomM by pushing a
+    /// snapshot without one.
+    pub save: Option<RommSave<'a>>,
+}
+
+/// The save a Pocket channel's current snapshot holds.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "save sync (M4 step 5) reads RomM's copy")
+)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RommSave<'a> {
+    /// Its MD5. RomM hashes every save it takes; one without a hash is passed as `""`, which
+    /// matches no card file.
+    pub md5: &'a str,
+    /// Whether it's a Pocket save: a single file in the Pocket's own format, from
+    /// `analogue-pocket`, as the plugin pushes them. Another client, such as a libretro emulator
+    /// given the Pocket channel, can push another kind, which the Pocket's cores can't read.
+    pub from_pocket: bool,
 }
 
 /// What save sync does with one game's save (Architecture §10.3).
@@ -26,7 +42,8 @@ pub struct Current<'a> {
 )]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
-    /// Nothing: neither copy changed, or the save was deleted on the Pocket and stays deleted.
+    /// Nothing: neither copy changed, the save was deleted on the Pocket and stays deleted, or the
+    /// game has no save on either side.
     Nothing,
     /// Upload the Pocket's copy to its Pocket channel.
     Upload,
@@ -39,12 +56,16 @@ pub enum Action {
     DropRecord,
     /// The two copies are identical, whatever else changed: record RomM's current snapshot as the
     /// one the Pocket holds (`hold=true`). Never a save conflict.
-    Identical,
+    RecordHeld,
     /// Both copies changed since the last sync: ask which to keep.
     Conflict(Conflict),
     /// Something that isn't a file, such as a folder or a link, is at the save path. It isn't a
     /// save, so it's never read or replaced: the game's save is skipped, and the log says so.
     NotAFile,
+    /// RomM's current save in the Pocket channel isn't a Pocket save (`RommSave::from_pocket`), so
+    /// it's never compared or copied to the Pocket: the game's save is skipped, and the log says
+    /// so, until a Pocket save is current again.
+    NotPocketSave,
 }
 
 /// How each copy changed in a save conflict, which the question says (Architecture §5.4).
@@ -69,7 +90,7 @@ pub enum Change {
     /// current: §10.3 calls it newer.
     Changed,
     /// It was deleted: on the Pocket, there's no card file; in RomM, the Pocket channel is gone or
-    /// its current snapshot has no save.
+    /// empty, or its current snapshot has no save.
     Deleted,
     /// It was never synced: there's no save record.
     New,
@@ -86,8 +107,10 @@ enum SinceSync {
 /// What save sync does with a game's save, given what's at its save path on the Pocket,
 /// `save_path`, its save record, and RomM's copy, `current`, the current snapshot of its Pocket
 /// channel: `None` when it has no Pocket channel, the recorded one is gone, or it's empty
-/// (Architecture §10.3). A record whose channel is no longer on the game's file is passed as `None`,
-/// so the save is compared as never synced (§10.1).
+/// (Architecture §10.3). The record is the one that applies: `GameRecord::save` leaves out one
+/// whose path isn't the game's save (§7.1), and the caller passes `None` for one whose channel is
+/// no longer on the game's file, so the save is compared as never synced (§10.1). The caller keeps
+/// or drops such a record.
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "save sync (M4 step 5) decides each game's save")
@@ -102,36 +125,42 @@ pub fn decide(
         AtSavePath::File { md5 } => Some(md5.as_str()),
         AtSavePath::Missing => None,
     };
-    // RomM's copy: the current snapshot's ID and its save's MD5, when it has a save.
-    let romm = current.and_then(|current| Some((current.snapshot_id, current.save_md5?)));
+    let romm_save = current.and_then(|current| current.save);
+    if romm_save.is_some_and(|save| !save.from_pocket) {
+        return Action::NotPocketSave;
+    }
     let action = match record {
-        Some(record) => synced(pocket_md5, record, romm.map(|(snapshot_id, _)| snapshot_id)),
-        None => never_synced(pocket_md5.is_some(), romm.is_some()),
+        Some(record) => with_record(pocket_md5, record, current),
+        None => never_synced(pocket_md5.is_some(), romm_save.is_some()),
     };
     // The same save on both sides, or a run cut off after an upload and before the manifest was
     // written, is never asked about. When nothing changed, the record already says so.
     let identical =
-        matches!((pocket_md5, romm), (Some(pocket), Some((_, romm))) if same_md5(pocket, romm));
+        matches!((pocket_md5, romm_save), (Some(pocket), Some(romm)) if same_md5(pocket, romm.md5));
     match action {
         Action::Nothing => Action::Nothing,
-        _ if identical => Action::Identical,
+        _ if identical => Action::RecordHeld,
         action => action,
     }
 }
 
 /// The table's action for a save with a save record (Architecture §10.3): the Pocket's copy has
-/// MD5 `pocket_md5`, or there's no card file, and RomM's current snapshot with a save is
-/// `romm_snapshot`, or there's none.
-fn synced(pocket_md5: Option<&str>, record: &SaveRecord, romm_snapshot: Option<u64>) -> Action {
+/// MD5 `pocket_md5`, or there's no card file, and RomM's copy is `current`, as `decide` takes it.
+fn with_record(pocket_md5: Option<&str>, record: &SaveRecord, current: Option<Current>) -> Action {
     let pocket = match pocket_md5 {
         Some(md5) if same_md5(md5, &record.base_md5) => SinceSync::Same,
         Some(_) => SinceSync::Changed,
         None => SinceSync::Deleted,
     };
-    let romm = match romm_snapshot {
-        Some(snapshot_id) if snapshot_id == record.romm_snapshot_id => SinceSync::Same,
-        Some(_) => SinceSync::Changed,
-        None => SinceSync::Deleted,
+    let romm = match current {
+        Some(current) if current.snapshot_id == record.romm_snapshot_id => SinceSync::Same,
+        // A newer snapshot holding the save the Pocket holds, as restoring that snapshot in RomM
+        // makes, isn't a change.
+        Some(Current {
+            save: Some(save), ..
+        }) if same_md5(save.md5, &record.romm_content_hash) => SinceSync::Same,
+        Some(Current { save: Some(_), .. }) => SinceSync::Changed,
+        Some(Current { save: None, .. }) | None => SinceSync::Deleted,
     };
     match (pocket, romm) {
         (SinceSync::Same, SinceSync::Same) => Action::Nothing,
@@ -194,11 +223,19 @@ mod tests {
         AtSavePath::File { md5: md5.into() }
     }
 
+    /// A Pocket save with MD5 `md5`.
+    fn pocket_save(md5: &str) -> Option<RommSave<'_>> {
+        Some(RommSave {
+            md5,
+            from_pocket: true,
+        })
+    }
+
     /// The snapshot the record says the Pocket holds.
     fn recorded() -> Option<Current<'static>> {
         Some(Current {
             snapshot_id: 991,
-            save_md5: Some(SYNCED),
+            save: pocket_save(SYNCED),
         })
     }
 
@@ -206,7 +243,7 @@ mod tests {
     fn newer(md5: &'static str) -> Option<Current<'static>> {
         Some(Current {
             snapshot_id: 1004,
-            save_md5: Some(md5),
+            save: pocket_save(md5),
         })
     }
 
@@ -214,12 +251,8 @@ mod tests {
     fn without_a_save() -> Option<Current<'static>> {
         Some(Current {
             snapshot_id: 1004,
-            save_md5: None,
+            save: None,
         })
-    }
-
-    fn conflict_of(pocket: Change, romm: Change) -> Action {
-        Action::Conflict(Conflict { pocket, romm })
     }
 
     #[test]
@@ -255,9 +288,9 @@ mod tests {
         let changed = decide(&card_file(PLAYED), Some(&record), newer(ELSEWHERE));
         let deleted = decide(&card_file(PLAYED), Some(&record), without_a_save());
         let gone = decide(&card_file(PLAYED), Some(&record), None);
-        assert_eq!(changed, conflict_of(Change::Changed, Change::Changed));
-        assert_eq!(deleted, conflict_of(Change::Changed, Change::Deleted));
-        assert_eq!(gone, conflict_of(Change::Changed, Change::Deleted));
+        assert_eq!(changed, conflict(Change::Changed, Change::Changed));
+        assert_eq!(deleted, conflict(Change::Changed, Change::Deleted));
+        assert_eq!(gone, conflict(Change::Changed, Change::Deleted));
     }
 
     #[test]
@@ -269,7 +302,7 @@ mod tests {
     #[test]
     fn a_save_deleted_on_the_pocket_and_changed_in_romm_is_a_conflict() {
         let action = decide(&AtSavePath::Missing, Some(&record()), newer(ELSEWHERE));
-        assert_eq!(action, conflict_of(Change::Deleted, Change::Changed));
+        assert_eq!(action, conflict(Change::Deleted, Change::Changed));
     }
 
     #[test]
@@ -298,7 +331,7 @@ mod tests {
     #[test]
     fn a_save_never_synced_on_both_sides_is_a_conflict() {
         let action = decide(&card_file(PLAYED), None, newer(ELSEWHERE));
-        assert_eq!(action, conflict_of(Change::New, Change::New));
+        assert_eq!(action, conflict(Change::New, Change::New));
     }
 
     #[test]
@@ -311,18 +344,63 @@ mod tests {
 
     #[test]
     fn the_same_save_on_both_sides_is_never_a_conflict() {
-        let record = record();
         let never_synced = decide(&card_file(PLAYED), None, newer(PLAYED));
-        let both_changed = decide(&card_file(PLAYED), Some(&record), newer(PLAYED));
-        assert_eq!(never_synced, Action::Identical);
-        assert_eq!(both_changed, Action::Identical);
+        assert_eq!(never_synced, Action::RecordHeld);
+    }
+
+    #[test]
+    fn a_newer_snapshot_holding_the_pockets_save_is_recorded_without_downloading_it() {
+        // The Pocket's save didn't change. RomM answered its last push with a save of the same
+        // identity but other bytes, and a newer snapshot now holds the card file's bytes.
+        let record = SaveRecord {
+            base_md5: PLAYED.into(),
+            romm_content_hash: ELSEWHERE.into(),
+            ..record()
+        };
+        let action = decide(&card_file(PLAYED), Some(&record), newer(PLAYED));
+        assert_eq!(action, Action::RecordHeld);
+    }
+
+    #[test]
+    fn a_restored_copy_of_the_snapshot_the_pocket_holds_isnt_a_change_in_romm() {
+        // Restoring snapshot 991 in RomM makes snapshot 1004, with the same save.
+        let record = record();
+        let changed = decide(&card_file(PLAYED), Some(&record), newer(SYNCED));
+        let deleted = decide(&AtSavePath::Missing, Some(&record), newer(SYNCED));
+        assert_eq!(changed, Action::Upload);
+        assert_eq!(deleted, Action::Nothing);
+    }
+
+    #[test]
+    fn the_recorded_snapshot_is_the_same_whatever_its_save() {
+        let emptied = Some(Current {
+            snapshot_id: 991,
+            save: None,
+        });
+        let action = decide(&card_file(SYNCED), Some(&record()), emptied);
+        assert_eq!(action, Action::Nothing);
+    }
+
+    #[test]
+    fn a_save_in_the_pocket_channel_that_isnt_a_pocket_save_is_skipped() {
+        let other_client = Some(Current {
+            snapshot_id: 1004,
+            save: Some(RommSave {
+                md5: ELSEWHERE,
+                from_pocket: false,
+            }),
+        });
+        let synced = decide(&card_file(SYNCED), Some(&record()), other_client);
+        let never_synced = decide(&AtSavePath::Missing, None, other_client);
+        assert_eq!(synced, Action::NotPocketSave);
+        assert_eq!(never_synced, Action::NotPocketSave);
     }
 
     #[test]
     fn a_run_cut_off_after_an_upload_records_the_upload_instead_of_asking() {
         // The upload made snapshot 1004 from the card file, and the manifest still records 991.
         let action = decide(&card_file(PLAYED), Some(&record()), newer(PLAYED));
-        assert_eq!(action, Action::Identical);
+        assert_eq!(action, Action::RecordHeld);
     }
 
     #[test]
@@ -332,7 +410,7 @@ mod tests {
         let mut record = record();
         record.base_md5 = ELSEWHERE.into();
         let action = decide(&card_file(SYNCED), Some(&record), recorded());
-        assert_eq!(action, Action::Identical);
+        assert_eq!(action, Action::RecordHeld);
     }
 
     #[test]
