@@ -25,6 +25,7 @@ use extism_pdk::*;
 use flow::Run;
 use pocket_sync::{PocketSync, Request, Response};
 use staging::Staging;
+use store::Backups;
 use ui::{HostMessage, Key, PluginMessage, Strings};
 
 /// The card's root, as Pocket Sync gives it to the plugin.
@@ -33,6 +34,10 @@ const POCKET: &str = "pocket";
 /// Where downloads are kept until they're copied to the card: `tmp/` in the plugin's private
 /// folder on the computer, `host/`, as Pocket Sync gives it to the plugin (Architecture §7.2).
 const STAGING: &str = "host/tmp";
+
+/// Where save sync backs up the saves it replaces or deletes: `backups/` in the plugin's private
+/// folder on the computer (Architecture §7.2).
+const BACKUPS: &str = "host/backups";
 
 /// The language the plugin shows. Pocket Sync's `locale` config key is the system's language, even when
 /// its "Always use English (US)" box is ticked, so this stays fixed until Pocket Sync passes the
@@ -105,7 +110,8 @@ thread_local! {
 #[plugin_fn]
 pub fn start() -> FnResult<PluginMessage> {
     let card = Card::new(POCKET);
-    let (run, question) = flow::start(LOCALE, card, Staging::new(STAGING), &mut Extism);
+    let staging = Staging::new(STAGING);
+    let (run, question) = flow::start(LOCALE, card, staging, Backups::new(BACKUPS), &mut Extism);
     // Replaces any earlier run.
     RUN.set(run);
     Ok(question)
@@ -144,7 +150,15 @@ mod tests {
     fn started(root: &tempfile::TempDir) -> Option<Run> {
         let card = Card::new(root.path());
         let staging = Staging::new(root.path().join("host/tmp"));
-        flow::start("en-US", card, staging, &mut FakePocketSync::default()).0
+        let backups = Backups::new(root.path().join("host/backups"));
+        flow::start(
+            "en-US",
+            card,
+            staging,
+            backups,
+            &mut FakePocketSync::default(),
+        )
+        .0
     }
 
     #[test]

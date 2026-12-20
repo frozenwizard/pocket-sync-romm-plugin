@@ -23,13 +23,6 @@ const FILES_PER_LISTING: usize = 100;
 
 /// A save channel in RomM: one playthrough of one RomM file, holding a line of snapshots. Keeps
 /// only what the plugin reads.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "save sync (M4 step 5) finds each game's Pocket channel"
-    )
-)]
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Channel {
     /// RomM's ID for it, a UUID.
@@ -72,10 +65,6 @@ impl Snapshot {
     /// so a push of bytes another emulator sent first holds that emulator's row: a snapshot the
     /// Pocket pushed counts whatever its save names. A save naming no emulator, as one uploaded in
     /// RomM's web page, counts too.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "save sync (M4 step 5) reads RomM's copy")
-    )]
     pub fn holds_pocket_save(&self) -> bool {
         let Some(save) = &self.save else {
             return false;
@@ -110,10 +99,6 @@ pub struct SnapshotSave {
 }
 
 /// The channels RomM listed on some files (`channels_on_files`).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "save sync (M4 step 5) reads RomM's side")
-)]
 #[derive(Debug, Default, PartialEq)]
 pub struct Listing {
     /// The user's channels on the files RomM knows, whatever their label.
@@ -124,10 +109,6 @@ pub struct Listing {
 }
 
 /// A save to push to a channel as its new current snapshot (Architecture §10.4).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "save sync (M4 step 5) uploads the Pocket's copy")
-)]
 pub struct Push<'a> {
     /// The RomM file the channel is on.
     pub rom_file_id: u64,
@@ -146,10 +127,6 @@ pub struct Push<'a> {
 }
 
 /// What RomM did with a push.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "save sync (M4 step 5) uploads the Pocket's copy")
-)]
 #[derive(Debug, PartialEq)]
 pub enum Pushed {
     /// The push is the channel's new current: `201`.
@@ -218,13 +195,6 @@ struct Conflict {
 
 /// The label of the Pocket's channels: `analogue-pocket-` and the first 8 hex digits of its ID,
 /// such as `analogue-pocket-6f1c5d0e` (Architecture §10.1).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "save sync (M4 step 5) finds each game's Pocket channel"
-    )
-)]
 pub fn pocket_label(pocket: PocketId) -> String {
     let id = pocket.to_string();
     format!("{EMULATOR}-{}", &id[..8])
@@ -234,10 +204,6 @@ pub fn pocket_label(pocket: PocketId) -> String {
 /// for a hundred files at a time. RomM answers `404` for a whole listing when one of its files is
 /// gone (docs/research/romm-api.md, gotcha 15), so those files are then asked for one at a time,
 /// and the ones RomM doesn't know are listed apart.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "save sync (M4 step 5) reads RomM's side")
-)]
 pub fn channels_on_files(
     pocket_sync: &mut impl PocketSync,
     base: &BaseUrl,
@@ -288,13 +254,6 @@ fn list_channels(
 
 /// Channel `id`, the one a save record names, or `None` when it's gone: RomM answers `404`, as for
 /// a channel deleted in RomM. An answer without it is unexpected, so it never reads as gone.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "save sync (M4 step 5) looks for a recorded channel"
-    )
-)]
 pub fn channel(
     pocket_sync: &mut impl PocketSync,
     base: &BaseUrl,
@@ -315,10 +274,6 @@ pub fn channel(
 
 /// Pushes `push`'s save to its channel as a `SINGLE`, `native` save (Architecture §10.4). RomM
 /// answers `404` when the snapshot it builds on is gone, pruned past the newest ten (§8.2).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "save sync (M4 step 5) uploads the Pocket's copy")
-)]
 pub fn push(
     pocket_sync: &mut impl PocketSync,
     base: &BaseUrl,
@@ -359,10 +314,6 @@ pub fn push(
 }
 
 /// The bytes of save `save_id`, a snapshot's save, or `None` when RomM no longer has it.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "save sync (M4 step 5) downloads RomM's copy")
-)]
 pub fn save_contents(
     pocket_sync: &mut impl PocketSync,
     base: &BaseUrl,
@@ -384,13 +335,6 @@ pub fn save_contents(
 
 /// Records the Pocket as holding snapshot `snapshot_id` (`hold=true`), as after downloading it, or
 /// finding the card file identical to its save (Architecture §10.3), and returns it.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "save sync (M4 step 5) records what the Pocket holds"
-    )
-)]
 pub fn hold(
     pocket_sync: &mut impl PocketSync,
     base: &BaseUrl,

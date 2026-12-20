@@ -66,6 +66,24 @@ pub fn staging_problem(strings: &Strings, problem: IoProblem) -> String {
     strings.get(key).into()
 }
 
+/// Why a save can't be backed up in `host/backups/` on the computer, in words. The card's own
+/// words, such as `the card is full`, would point at the wrong disk.
+pub fn backup_problem(strings: &Strings, problem: IoProblem) -> String {
+    let key = match problem {
+        IoProblem::Full => Key::BackupFull,
+        IoProblem::NotAllowed => Key::BackupNotAllowed,
+        IoProblem::Other(Some(code)) => {
+            return strings.fill(Key::BackupError, &[("code", &code.to_string())]);
+        }
+        IoProblem::NotFound
+        | IoProblem::ReadOnly
+        | IoProblem::Exists
+        | IoProblem::WrongSize
+        | IoProblem::Other(None) => Key::BackupUnknownError,
+    };
+    strings.get(key).into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

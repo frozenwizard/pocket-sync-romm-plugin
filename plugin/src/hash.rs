@@ -6,9 +6,8 @@ use std::io::{self, Read};
 
 use md5::{Digest, Md5};
 
-/// The MD5 of `bytes`, in lowercase hex, as the manifest records it. Only tests hold a whole file
-/// in memory to hash it.
-#[cfg(test)]
+/// The MD5 of `bytes`, in lowercase hex, as the manifest records it. Only saves, which are small,
+/// and tests hold a whole file in memory to hash it.
 pub fn md5(bytes: &[u8]) -> String {
     hex(Md5::new_with_prefix(bytes))
 }

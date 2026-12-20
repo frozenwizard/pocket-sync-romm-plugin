@@ -273,10 +273,6 @@ pub enum SaveMove {
 }
 
 /// What's at a game's save path on the Pocket: the Pocket's side of save sync (Architecture §10.3).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "save sync (M4 step 5) reads the Pocket's saves")
-)]
 #[derive(Debug, PartialEq)]
 pub enum AtSavePath {
     /// Nothing: the game hasn't been played, or its save was deleted.
@@ -705,10 +701,6 @@ impl Card {
     /// What's at the save path of the game at `game`, with the MD5 of a save there, read from the
     /// card: save sync compares it with the save record (Architecture §10.3). Saves are small, so
     /// reading each one every sync is cheap. The error says why it can't be read.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "save sync (M4 step 5) reads the Pocket's saves")
-    )]
     pub fn read_save(&self, game: &AssetPath) -> Result<AtSavePath, FileError> {
         let path = self.root.join(game.save(SAVE_EXTENSION));
         let metadata = match path.symlink_metadata() {
@@ -721,6 +713,35 @@ impl Card {
         }
         let md5 = hash::md5_of(fs::File::open(path)?)?;
         Ok(AtSavePath::File { md5 })
+    }
+
+    /// The save of the game at `game`, read whole from the card, which `read_save` found is a file:
+    /// save sync uploads it or backs it up. Saves are small, so holding one in memory is cheap. The
+    /// error says why it can't be read.
+    pub fn save_contents(&self, game: &AssetPath) -> Result<Vec<u8>, FileError> {
+        Ok(fs::read(self.root.join(game.save(SAVE_EXTENSION)))?)
+    }
+
+    /// Writes `contents`, RomM's copy of the save of the game at `game`, as its save on the card,
+    /// replacing the Pocket's copy, which save sync backed up first (Architecture §10.4). It goes to
+    /// `<save>.romm-sync.part` first, and is renamed into place once all of it is written, so a
+    /// card pulled out mid-write never holds half a save. The error says why it can't be written.
+    pub fn write_save(&self, game: &AssetPath, contents: &[u8]) -> Result<(), FileError> {
+        let path = self.root.join(game.save(SAVE_EXTENSION));
+        let size = contents.len() as u64;
+        write_then(&path, GAME_PART, contents, size, |part| {
+            fs::rename(part, &path)
+        })
+    }
+
+    /// Deletes the save of the game at `game` from the card, which save sync backed up first: the
+    /// save was deleted in RomM (Architecture §10.3). One already gone is no error. The error says
+    /// why it can't be deleted.
+    pub fn delete_save(&self, game: &AssetPath) -> Result<(), FileError> {
+        match fs::remove_file(self.root.join(game.save(SAVE_EXTENSION))) {
+            Err(error) if error.kind() != ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        }
     }
 
     /// Deletes the `.part` files a cut-off write left in the plugin's folder (Architecture §13,

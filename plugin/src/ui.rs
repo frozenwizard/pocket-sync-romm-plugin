@@ -4,7 +4,7 @@ mod problems;
 mod strings;
 
 use extism_pdk::{FromBytes, Json, ToBytes};
-pub use problems::{file_error, staging_problem};
+pub use problems::{backup_problem, file_error, staging_problem};
 
 use crate::card::Setting;
 use crate::removal::OnPocket;
