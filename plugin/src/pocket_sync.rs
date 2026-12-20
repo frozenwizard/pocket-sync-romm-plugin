@@ -126,7 +126,7 @@ impl Request {
 /// A boundary for a multipart form that none of `parts` holds, so none ends early: `FORM_BOUNDARY`,
 /// with a number added when a part holds it.
 fn boundary(parts: &[FormPart]) -> String {
-    let held = |boundary: &str| {
+    let in_a_part = |boundary: &str| {
         parts.iter().any(|part| {
             let fields = [
                 part.name,
@@ -142,7 +142,7 @@ fn boundary(parts: &[FormPart]) -> String {
     };
     let mut boundary = FORM_BOUNDARY.to_string();
     let mut number = 0;
-    while held(&boundary) {
+    while in_a_part(&boundary) {
         number += 1;
         boundary = format!("{FORM_BOUNDARY}-{number}");
     }
@@ -167,9 +167,8 @@ impl Request {
             })
             .expect("a multipart form was sent");
         let body = self.body.as_ref().expect("a body was sent");
-        let head = format!("form-data; name=\"{name}\"");
-        let head = find(body, head.as_bytes()).unwrap_or_else(|| panic!("no form part {name}"));
-        let start = head + find(&body[head..], b"\r\n\r\n").unwrap() + 4;
+        let (_, head_end) = self.form_part_at(name);
+        let start = head_end + 4;
         let end = format!("\r\n--{boundary}");
         let end = start + find(&body[start..], end.as_bytes()).unwrap();
         body[start..end].to_vec()
@@ -178,10 +177,17 @@ impl Request {
     /// The headers of the multipart form part named `name`, as sent, from its name on.
     pub fn form_part_head(&self, name: &str) -> String {
         let body = self.body.as_ref().expect("a body was sent");
+        let (start, end) = self.form_part_at(name);
+        String::from_utf8_lossy(&body[start..end]).into_owned()
+    }
+
+    /// Where the headers of the multipart form part named `name` start and end in the body sent,
+    /// from its name on.
+    fn form_part_at(&self, name: &str) -> (usize, usize) {
+        let body = self.body.as_ref().expect("a body was sent");
         let head = format!("form-data; name=\"{name}\"");
         let start = find(body, head.as_bytes()).unwrap_or_else(|| panic!("no form part {name}"));
-        let end = start + find(&body[start..], b"\r\n\r\n").unwrap();
-        String::from_utf8_lossy(&body[start..end]).into_owned()
+        (start, start + find(&body[start..], b"\r\n\r\n").unwrap())
     }
 }
 
@@ -307,13 +313,13 @@ mod tests {
 
     #[test]
     fn a_form_sends_each_field_and_file_between_boundaries() {
-        let fields = FormPart {
+        let manifest = FormPart {
             name: "manifest",
             file_name: None,
             content_type: Some("application/json"),
             contents: b"{}",
         };
-        let request = Request::post_multipart("u".into(), &[fields, file_part(b"\0\xffsave")]);
+        let request = Request::post_multipart("u".into(), &[manifest, file_part(b"\0\xffsave")]);
         let body = request.body.clone().unwrap();
         let expected = [
             "--romm-sync-form-7d1f3c9a\r\n",

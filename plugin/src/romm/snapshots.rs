@@ -4,15 +4,21 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{BaseUrl, ListError, RequestError, SignIn, get_list, non_empty, parse, send};
+use super::{BaseUrl, ListError, RequestError, SignIn, get_list, non_empty, parse, refused, send};
 use crate::card::PocketId;
 use crate::pocket_sync::{FormPart, PocketSync, Request};
 
-/// The `emulator` RomM records for the Pocket's saves: the platform the Pocket pairs as.
+/// The `emulator` RomM records for the Pocket's saves: the `platform` the Pocket pairs with
+/// (Architecture §8.1).
 const EMULATOR: &str = "analogue-pocket";
 
+/// The `shape` and `format` of the Pocket's saves in RomM: one file, as the core wrote it.
+const SHAPE: &str = "SINGLE";
+const FORMAT: &str = "native";
+
 /// How many files' channels one listing asks for. Each file adds about 20 characters to the URL,
-/// and RomM's nginx takes a request line of up to 8 KB.
+/// and nginx, which serves RomM, takes a request line of up to 8 KB by default
+/// (`large_client_header_buffers`).
 const FILES_PER_LISTING: usize = 100;
 
 /// A save channel in RomM: one playthrough of one RomM file, holding a line of snapshots. Keeps
@@ -46,6 +52,8 @@ pub struct Channel {
 pub struct Snapshot {
     /// RomM's ID for it. A newer snapshot always has another ID, even one restoring an older.
     pub id: u64,
+    /// The channel it's in, which a push that makes a new channel names only here.
+    pub channel_id: String,
     /// When it was made, as RFC 3339 in UTC: a save conflict's question says it (Architecture §5.4).
     pub created_at: String,
     /// Its save, or `None` when it has none, as after someone deleted the save in RomM.
@@ -58,10 +66,32 @@ pub struct Snapshot {
 pub struct SnapshotSave {
     /// RomM's ID for it, which `save_contents` downloads it by.
     pub id: u64,
-    pub file_size_bytes: u64,
     /// Its MD5, or `None` when RomM has no hash for it, which it always has for a save it took.
     #[serde(default, deserialize_with = "non_empty")]
     pub content_hash: Option<String>,
+    /// `SINGLE` for one file; `MULTI` and `FOLDER` travel as a zip.
+    #[serde(default)]
+    pub shape: Option<String>,
+    /// `native` for the emulator's own format, or `neutral`.
+    #[serde(default)]
+    pub format: Option<String>,
+    /// The emulator that wrote it: `analogue-pocket` for the Pocket's.
+    #[serde(default)]
+    pub emulator: Option<String>,
+}
+
+impl SnapshotSave {
+    /// Whether it's a Pocket save: a single file in the Pocket's own format from `analogue-pocket`,
+    /// as `push` sends them (Architecture §10.3). A field RomM leaves out doesn't count against it.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "save sync (M4 step 5) reads RomM's copy")
+    )]
+    pub fn is_pocket_save(&self) -> bool {
+        let is =
+            |field: &Option<String>, value: &str| field.as_deref().is_none_or(|it| it == value);
+        is(&self.shape, SHAPE) && is(&self.format, FORMAT) && is(&self.emulator, EMULATOR)
+    }
 }
 
 /// The channels RomM listed on some files (`channels_on_files`).
@@ -114,7 +144,7 @@ pub enum Pushed {
     AlreadyCurrent(Snapshot),
     /// The channel's current isn't the one the push built on, so RomM kept the push as a branch,
     /// which the Pocket now holds, and left `current` as it is: `409`. `current` is `None` when the
-    /// channel's save was deleted.
+    /// channel has no current; a current without a save is one whose save was deleted.
     Branch {
         current: Option<Snapshot>,
         branch: Snapshot,
@@ -140,6 +170,25 @@ struct ManifestSave<'a> {
     hash: &'a str,
     shape: &'a str,
     format: &'a str,
+}
+
+impl Push<'_> {
+    /// Its `manifest` part, saying what the push is (docs/research/romm-api.md, "Save channels and
+    /// snapshots").
+    fn manifest(&self) -> Manifest<'_> {
+        Manifest {
+            rom_file_id: self.rom_file_id,
+            channel_id: self.channel_id,
+            label: self.label,
+            expected_current_id: self.expected_current_id,
+            save: ManifestSave {
+                hash: self.md5,
+                shape: SHAPE,
+                format: FORMAT,
+            },
+            emulator: EMULATOR,
+        }
+    }
 }
 
 /// RomM's `409` answer to a push.
@@ -181,6 +230,10 @@ pub fn channels_on_files(
     file_ids: &[u64],
 ) -> Result<Listing, ListError> {
     let mut listing = Listing::default();
+    // Each once, so a file is listed the same way whichever path lists it.
+    let mut file_ids = file_ids.to_vec();
+    file_ids.sort_unstable();
+    file_ids.dedup();
     for files in file_ids.chunks(FILES_PER_LISTING) {
         match list_channels(pocket_sync, base, sign_in, files)? {
             Some(channels) => listing.channels.extend(channels),
@@ -218,7 +271,8 @@ fn list_channels(
     }
 }
 
-/// Channel `id`, the one a save record names, or `None` when it's gone: deleted in RomM.
+/// Channel `id`, the one a save record names, or `None` when it's gone: RomM answers `404`, as for
+/// a channel deleted in RomM. An answer without it is unexpected, so it never reads as gone.
 #[cfg_attr(
     not(test),
     expect(
@@ -235,7 +289,10 @@ pub fn channel(
     let url = base.api_with_query(&["channels"], &[("channel_id", id)]);
     let request = Request::get(url).with_bearer(sign_in.api_key());
     match get_list::<Vec<Channel>>(pocket_sync, &request) {
-        Ok(channels) => Ok(channels.into_iter().find(|channel| channel.id == id)),
+        Ok(channels) => match channels.into_iter().find(|channel| channel.id == id) {
+            Some(channel) => Ok(Some(channel)),
+            None => Err(RequestError::Unexpected(200).into()),
+        },
         Err(ListError::Request(RequestError::Unexpected(404))) => Ok(None),
         Err(error) => Err(error),
     }
@@ -252,18 +309,7 @@ pub fn push(
     sign_in: &SignIn,
     push: &Push,
 ) -> Result<Pushed, ListError> {
-    let manifest = Manifest {
-        rom_file_id: push.rom_file_id,
-        channel_id: push.channel_id,
-        label: push.label,
-        expected_current_id: push.expected_current_id,
-        save: ManifestSave {
-            hash: push.md5,
-            shape: "SINGLE",
-            format: "native",
-        },
-        emulator: EMULATOR,
-    };
+    let manifest = push.manifest();
     let manifest = extism_pdk::json::to_vec(&manifest).expect("a push's manifest serializes");
     let parts = [
         FormPart {
@@ -292,9 +338,7 @@ pub fn push(
             } => Ok(Pushed::Branch { current, branch }),
             Conflict { branch: None, .. } => Err(RequestError::Unexpected(409).into()),
         },
-        401 => Err(ListError::Rejected),
-        403 => Err(ListError::NotAllowed),
-        status => Err(RequestError::Unexpected(status).into()),
+        status => Err(refused(status)),
     }
 }
 
@@ -317,10 +361,8 @@ pub fn save_contents(
     let response = send(pocket_sync, &request)?;
     match response.status {
         200 => Ok(Some(response.body)),
-        401 => Err(ListError::Rejected),
-        403 => Err(ListError::NotAllowed),
         404 => Ok(None),
-        status => Err(RequestError::Unexpected(status).into()),
+        status => Err(refused(status)),
     }
 }
 
@@ -364,7 +406,11 @@ pub fn pin(
     let url = base.api(&["snapshots", &snapshot_id]);
     let body = extism_pdk::json::json!({ "is_pinned": true });
     let request = Request::patch_json(url, &body).with_bearer(sign_in.api_key());
-    get_list::<Snapshot>(pocket_sync, &request).map(|_| ())
+    // Only the status says whether it's pinned; the snapshot RomM sends back isn't needed.
+    match send(pocket_sync, &request)?.status {
+        200 => Ok(()),
+        status => Err(refused(status)),
+    }
 }
 
 #[cfg(test)]
@@ -500,6 +546,40 @@ mod tests {
     }
 
     #[test]
+    fn a_listing_of_one_file_romm_doesnt_know_is_asked_for_once() {
+        let mut pocket_sync = FakePocketSync::default();
+        let url = listing_url([9999].into_iter());
+        pocket_sync.respond("GET", &url, 404, test_error_response("Not found"));
+        let listing = channels_on_files(&mut pocket_sync, &base(), &sign_in(), &[9999]);
+        assert_eq!(listing.unwrap().unknown_files, [9999]);
+        assert_eq!(pocket_sync.sent.len(), 1);
+    }
+
+    #[test]
+    fn a_file_named_twice_is_listed_once() {
+        let mut pocket_sync = FakePocketSync::default();
+        let body = json!([channel_json(CHANNEL, 5678, None)]).to_string();
+        pocket_sync.respond("GET", &listing_url([5678].into_iter()), 200, body);
+        let listing = channels_on_files(&mut pocket_sync, &base(), &sign_in(), &[5678, 5678]);
+        assert_eq!(listing.unwrap().channels.len(), 1);
+    }
+
+    #[test]
+    fn a_save_is_a_pocket_save_when_its_one_native_file_from_the_pocket() {
+        let save = |shape: &str, format: &str, emulator: &str| -> SnapshotSave {
+            let save = json!({"id": 1, "content_hash": "x", "shape": shape, "format": format,
+                "emulator": emulator});
+            json::from_value(save).unwrap()
+        };
+        assert!(save("SINGLE", "native", "analogue-pocket").is_pocket_save());
+        assert!(!save("MULTI", "native", "analogue-pocket").is_pocket_save());
+        assert!(!save("SINGLE", "neutral", "analogue-pocket").is_pocket_save());
+        assert!(!save("SINGLE", "native", "mgba").is_pocket_save());
+        let unlabelled: SnapshotSave = json::from_value(json!({"id": 1})).unwrap();
+        assert!(unlabelled.is_pocket_save());
+    }
+
+    #[test]
     fn romm_may_refuse_to_list_channels() {
         for (status, error) in [
             (401, ListError::Rejected),
@@ -527,6 +607,15 @@ mod tests {
         assert_eq!(gone, Ok(None));
     }
 
+    #[test]
+    fn an_answer_without_the_recorded_channel_is_unexpected_not_gone() {
+        let mut pocket_sync = FakePocketSync::default();
+        let url = format!("https://example.com/romm/api/channels?channel_id={CHANNEL}");
+        pocket_sync.respond("GET", &url, 200, "[]");
+        let read = channel(&mut pocket_sync, &base(), &sign_in(), CHANNEL);
+        assert_eq!(read, Err(RequestError::Unexpected(200).into()));
+    }
+
     const SNAPSHOTS: &str = "https://example.com/romm/api/snapshots";
 
     fn metroid_fusion_push<'a>(channel_id: Option<&'a str>, expected: Option<u64>) -> Push<'a> {
@@ -546,8 +635,8 @@ mod tests {
         let mut pocket_sync = FakePocketSync::default();
         let body = snapshot_json(1004, Some("a1b2c3d4e5f60718293a4b5c6d7e8f90")).to_string();
         pocket_sync.respond("POST", SNAPSHOTS, 201, body);
-        let push_ = metroid_fusion_push(Some(CHANNEL), Some(991));
-        let pushed = push(&mut pocket_sync, &base(), &sign_in(), &push_);
+        let to_push = metroid_fusion_push(Some(CHANNEL), Some(991));
+        let pushed = push(&mut pocket_sync, &base(), &sign_in(), &to_push);
         let new = snapshot(1004, Some("a1b2c3d4e5f60718293a4b5c6d7e8f90"));
         assert_eq!(pushed, Ok(Pushed::Current(new)));
         let sent = &pocket_sync.sent[0];
@@ -584,8 +673,8 @@ mod tests {
         let mut pocket_sync = FakePocketSync::default();
         let body = snapshot_json(1004, Some("a1b2c3d4e5f60718293a4b5c6d7e8f90")).to_string();
         pocket_sync.respond("POST", SNAPSHOTS, 201, body);
-        let push_ = metroid_fusion_push(None, None);
-        push(&mut pocket_sync, &base(), &sign_in(), &push_).unwrap();
+        let to_push = metroid_fusion_push(None, None);
+        push(&mut pocket_sync, &base(), &sign_in(), &to_push).unwrap();
         let manifest: Value = json::from_slice(&pocket_sync.sent[0].form_part("manifest")).unwrap();
         assert_eq!(manifest.get("channel_id"), None);
         assert_eq!(manifest["expected_current_id"], Value::Null);
@@ -596,8 +685,8 @@ mod tests {
         let mut pocket_sync = FakePocketSync::default();
         let body = snapshot_json(991, Some("0f343b0931126a20f133d67c2b018a3b")).to_string();
         pocket_sync.respond("POST", SNAPSHOTS, 200, body);
-        let push_ = metroid_fusion_push(Some(CHANNEL), Some(991));
-        let pushed = push(&mut pocket_sync, &base(), &sign_in(), &push_);
+        let to_push = metroid_fusion_push(Some(CHANNEL), Some(991));
+        let pushed = push(&mut pocket_sync, &base(), &sign_in(), &to_push);
         let current = snapshot(991, Some("0f343b0931126a20f133d67c2b018a3b"));
         assert_eq!(pushed, Ok(Pushed::AlreadyCurrent(current)));
     }
@@ -611,8 +700,8 @@ mod tests {
             "reason": "moved"
         });
         pocket_sync.respond("POST", SNAPSHOTS, 409, body.to_string());
-        let push_ = metroid_fusion_push(Some(CHANNEL), Some(991));
-        let pushed = push(&mut pocket_sync, &base(), &sign_in(), &push_);
+        let to_push = metroid_fusion_push(Some(CHANNEL), Some(991));
+        let pushed = push(&mut pocket_sync, &base(), &sign_in(), &to_push);
         let current = Some(snapshot(1003, Some("5d41402abc4b2a76b9719d911017c592")));
         let branch = snapshot(1004, Some("a1b2c3d4e5f60718293a4b5c6d7e8f90"));
         assert_eq!(pushed, Ok(Pushed::Branch { current, branch }));
@@ -637,8 +726,8 @@ mod tests {
         ] {
             let mut pocket_sync = FakePocketSync::default();
             pocket_sync.respond("POST", SNAPSHOTS, status, body);
-            let push_ = metroid_fusion_push(Some(CHANNEL), Some(991));
-            let pushed = push(&mut pocket_sync, &base(), &sign_in(), &push_);
+            let to_push = metroid_fusion_push(Some(CHANNEL), Some(991));
+            let pushed = push(&mut pocket_sync, &base(), &sign_in(), &to_push);
             assert_eq!(pushed, Err(error), "{status}");
         }
     }
@@ -671,9 +760,12 @@ mod tests {
         let url = "https://example.com/romm/api/snapshots/1003";
         let body = snapshot_json(1003, Some("5d41402abc4b2a76b9719d911017c592")).to_string();
         pocket_sync.respond("PATCH", url, 200, body);
+        // A pin RomM took is taken whatever it sends back.
+        pocket_sync.respond("PATCH", url, 200, "not a snapshot");
         pocket_sync.respond("PATCH", url, 403, test_error_response("Forbidden"));
         assert_eq!(pin(&mut pocket_sync, &base(), &sign_in(), 1003), Ok(()));
         assert_eq!(pocket_sync.sent[0].json(), json!({ "is_pinned": true }));
+        assert_eq!(pin(&mut pocket_sync, &base(), &sign_in(), 1003), Ok(()));
         let refused = pin(&mut pocket_sync, &base(), &sign_in(), 1003);
         assert_eq!(refused, Err(ListError::NotAllowed));
     }
