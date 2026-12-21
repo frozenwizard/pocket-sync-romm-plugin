@@ -484,7 +484,7 @@ Inputs: the Pocket collection's games (with files), the manifest, the card, the 
 | In both, RomM renamed the file, the same MD5 on both sides, but its name on the card stays (a zip whose file inside keeps its name, or only capitals changed) | Refresh `romm_file_name` in the manifest; nothing on the card changes. Without hashes on both sides, the row above applies: an **Update** in place |
 | In both, the recorded file is gone from the game in RomM, or its cores no longer take it, and another is chosen | **Update** to that file: over the old one when it has the same name; otherwise copied to its own name, checked as for **Add**, then the old file is deleted and its save and clock move as for a **Rename** |
 | In both, only the game's name changed in RomM | Refresh `name` in the manifest; nothing on the card changes |
-| In the manifest, not in the collection | **Remove**: delete its files by the paths the manifest records, without reading them ([7.3](#73-rules)), and its record. A file that can't be deleted keeps the record, so the next sync tries again. (M4) Unless its save conflict was skipped this run (**Hold**: removed once the conflict is answered) |
+| In the manifest, not in the collection | **Remove**: delete its files by the paths the manifest records, without reading them ([7.3](#73-rules)), and its record. A file that can't be deleted keeps the record, so the next sync tries again. Its save is synced one last time first ([10.6](#106-removed-games)). (M4) Unless its save conflict isn't settled this run: skipped, left unasked because saves stopped syncing, or changed again meanwhile (**Hold**: it stays on the Pocket, recorded, and the sync that settles the conflict removes it). A path a held game holds stays taken, so a game planned to go there isn't copied this sync |
 | In the manifest, card file missing (deleted on the Pocket or by hand) | **Re-add**, logged as copied again so the user notices. When it gets a new name, because RomM renamed its file meanwhile, its save and clock move to it as for a **Rename**, as they do when Repair adopts the file there instead |
 | A physical game in RomM (one with no file), or one whose file is missing on the server | **Skip**, with a reason. A copy already on the card and its manifest record stay as they are: the game is still in the collection, so it isn't removed |
 | No core for its platform, or no suitable file | **Skip**, with a reason |
@@ -500,7 +500,7 @@ Repair reads each file back from the card to hash it: a managed file at its reco
 
 What changed in RomM is told from RomM's file details against what the manifest recorded; the card's files are never read for it ([7.3](#73-rules)). A game already on the Pocket stays in its folder ([9.2](#92-choosing-what-to-copy), step 6), and a rename or a new file for it goes there too.
 
-Built so far: everything above except **Hold** (M4).
+Built so far: everything above.
 
 (Later) For speed on later runs, `GET /api/collections/{id}` gives `rom_ids` and `updated_at`. If neither changed since the last run, only games with `updated_after` the last sync need fetching. Planning also depends on what RomM's `updated_at` doesn't see (the cores installed, Settings, files deleted by hand), so this waits until a sync is measured slow.
 
@@ -543,7 +543,7 @@ Some cores won't play a game without a BIOS file, such as jotego's Neo Geo Pocke
 8. **Never removed by a sync:** not when RomM no longer has the file, the core is uninstalled or `copy_bios_files` turns `false`, since a core may still need it. Only Unpair removes the BIOS files the plugin put on the Pocket, and its question counts them ([5.5](#55-options-and-settings)). Pair as new device clears their records ([13](#13-safety-rules), rule 8). Nor does a sync update them: a core takes only the dumps of a BIOS file the plugin knows, whatever RomM's file is called, and RomM's firmware is read only when one is missing. Repair ([5.5](#55-options-and-settings)), unless `copy_bios_files` is `false`, reads back each BIOS file the games need that the plugin put on the Pocket: one whose MD5 isn't the manifest's `md5` is copied again from RomM's file for it (step 5), over the old one, unless it's identical to that file already, which is then recorded. Something the manifest doesn't record at a BIOS file's path counts as on the Pocket, as in step 4, and is recorded when its size and MD5 match RomM's file. Otherwise it's left, as a sync leaves it, with a log line when RomM has a different file for it or no hash of it. RomM's firmware is read whenever one of these needs it. A BIOS file no core needs now isn't checked.
 9. **Permissions:** `firmware.read`, and `platforms.read` for the name match. When RomM refuses the firmware list, the log says copying BIOS files is off, and the games sync as usual.
 
-Built so far: all of the above. Games a sync removes don't count in step 1. Deferred to M4: games recorded but kept back by a skipped save conflict (**Hold**) still count.
+Built so far: all of the above. Games a sync removes don't count in step 1. Nor does a game kept back by a save conflict that isn't settled (**Hold**, [9.3](#93-planning)), since that's decided after the BIOS files are matched; it was on the Pocket already, so its BIOS files usually are too.
 
 ## 10. Save sync
 
@@ -604,7 +604,7 @@ Only a Pocket save counts on RomM's side: a single file in its emulator's own fo
 - **A save deleted in RomM is deleted on the Pocket too,** after a backup to `host/backups/`, unless the Pocket's copy also changed, which makes it a save conflict.
 - Saves are small, so hashing them on the card is acceptable.
 
-Built so far: Sync now and Repair sync saves (M4 steps 5 and 6), before the question about removing games and, for the games they copy or adopt or put another or a changed RomM file of on the Pocket, after the transfer, and ask about each save conflict, a push RomM answers with `409` included ([5.4](#54-save-conflicts)). Games being removed aren't synced one last time yet, so there's no **Hold** either.
+Built so far: all of §10. Sync now and Repair sync saves before the question about removing games, a game being removed included, one last time, and, for the games they copy or adopt or put another or a changed RomM file of on the Pocket, after the transfer; they ask about each save conflict, a push RomM answers with `409` included ([5.4](#54-save-conflicts)), and keep a game being removed whose conflict isn't settled (**Hold**, [9.3](#93-planning)).
 
 ### 10.4 Upload and download details
 
@@ -625,7 +625,7 @@ The copy not chosen is pinned in RomM, so pruning never drops it ([8.2](#82-save
 
 ### 10.6 Removed games
 
-When a game leaves the Pocket collection, its save is synced one last time (step 4 of [5.2](#52-sync-now)). Then the game's manifest entry goes, and the `.sav` stays on the card, ignored. If the game comes back later, the leftover save is treated as never synced: uploaded if the game has no Pocket channel with a save, asked about unless identical otherwise. A save deleted on the Pocket before the game was removed is forgotten with the record, so adding the game back brings RomM's copy down again. A removed game whose file RomM no longer has can't be synced that last time: the log says so, and its save stays on the card.
+When a game leaves the Pocket collection, its save is synced one last time (step 4 of [5.2](#52-sync-now)). Then the game's manifest entry goes, and the `.sav` stays on the card, ignored. If the game comes back later, the leftover save is treated as never synced: uploaded if the game has no Pocket channel with a save, asked about unless identical otherwise. A save deleted on the Pocket before the game was removed is forgotten with the record, so adding the game back brings RomM's copy down again. A removed game whose file RomM no longer has can't be synced that last time: the log says so, and its save stays on the card. Nor can one whose save is another game's too ([10.1](#101-where-saves-live)); a game being removed doesn't count against a staying game's save, which is that game's alone once it's gone. A removed game whose save conflict isn't settled stays on the Pocket for now (**Hold**, [9.3](#93-planning)).
 
 ### 10.7 Shared saves (later)
 

@@ -214,6 +214,9 @@ pub struct SaveGame {
     pub file_id: u64,
     /// Its save record, when the record's path is its file's save.
     pub record: Option<SaveRecord>,
+    /// Whether it's leaving the Pocket: the collection no longer has it, so its save is synced one
+    /// last time before it's removed (Architecture §10.6).
+    pub leaving: bool,
 }
 
 impl SaveGame {
@@ -1263,6 +1266,7 @@ mod tests {
                     path: AssetPath::new(GAME).unwrap(),
                     file_id: 5678,
                     record,
+                    leaving: false,
                 };
                 let listing = Listing {
                     channels,
@@ -1649,6 +1653,7 @@ mod tests {
                     path: AssetPath::new(GAME).unwrap(),
                     file_id: 5678,
                     record: Some(record()),
+                    leaving: false,
                 },
                 sides,
                 pocket_size: Some(3),
