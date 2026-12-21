@@ -1316,6 +1316,8 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
     let mut adopts = Vec::new();
     let mut on_pocket = 0;
     let mut in_the_way = 0;
+    // The games whose file the transfer copies RomM's changed file over.
+    let mut updating = BTreeSet::new();
     // The platforms of the games on the Pocket once this sync is done, whose BIOS files it needs.
     // Games it removes don't count (Architecture §9.5, step 1).
     let mut games_platforms = BTreeSet::new();
@@ -1394,6 +1396,7 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
             Plan::Add => to_copy.push(ToCopy::new(game, choice, CopyKind::Add, platform)),
             Plan::ReAdd => to_copy.push(ToCopy::new(game, choice, CopyKind::ReAdd, platform)),
             Plan::Update(at) => {
+                updating.insert(game.id);
                 to_copy.push(ToCopy::new(game, choice, CopyKind::Update(at), platform));
             }
             Plan::Replace(old) => {
@@ -1471,10 +1474,15 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
         games: to_copy,
     };
     // Before the question about removing games, and the transfer (Architecture §5.2, step 4), on
-    // the files the games were copied from. Games being removed are left for now.
+    // the files the games were copied from. Games being removed are left for now. A game the
+    // transfer updates waits until it's done: RomM's changed file keeps its ID, but its Pocket
+    // channel was on the old contents, so the save goes to a new one only once the new file is on
+    // the Pocket (§10.1).
     let removing = &planned.removing;
     let staying = |id| !removing.contains(&id);
-    let to_sync = save_games(&planned.manifest, staying);
+    let to_sync = save_games(&planned.manifest, |id| {
+        staying(id) && !updating.contains(&id)
+    });
     let sharing = saves::sharing(&planned.manifest, staying);
     let copying = Copying {
         host: &planned.host,
@@ -1541,9 +1549,9 @@ struct PlannedSync {
     dropped: Vec<Dropped>,
     /// The games the manifest recorded when their saves were synced, before the transfer, each
     /// with the RomM file it was copied from. The games the transfer copies or adopts, and those
-    /// it puts another file of on the Pocket, have their saves synced once they're on the Pocket
-    /// (Architecture §5.2, step 7).
-    games_before: HashMap<u64, u64>,
+    /// it puts another or a changed RomM file of on the Pocket, have their saves synced once
+    /// they're on the Pocket (Architecture §5.2, step 7).
+    games_before: HashMap<u64, CopiedFrom>,
     /// Whether saves stopped syncing before the transfer, as when RomM refuses them or the manifest
     /// can't be written, so they aren't synced after it either.
     saves_stopped: bool,
@@ -1801,10 +1809,10 @@ fn transfer(run: &Run, planned: PlannedSync, pocket_sync: &mut impl PocketSync) 
         return ui::menu(&run.strings);
     }
     // The saves of the games just put on the Pocket (Architecture §5.2, step 7): a save a removed
-    // game left, one RomM has from before, or the save of a game now on another RomM file, which
-    // goes to a Pocket channel on that file.
-    let on_pocket_now = |id| games_before.get(&id) != recorded_files(&manifest).get(&id);
-    let new_games = save_games(&manifest, on_pocket_now);
+    // game left, one RomM has from before, or the save of a game now on another or a changed RomM
+    // file, which goes to a Pocket channel on that file.
+    let copied_now = recorded_files(&manifest);
+    let new_games = save_games(&manifest, |id| games_before.get(&id) != copied_now.get(&id));
     let sharing = saves::sharing(&manifest, |_| true);
     let mut on_card = Some(manifest.clone());
     let copying = Copying {
@@ -1827,11 +1835,33 @@ fn transfer(run: &Run, planned: PlannedSync, pocket_sync: &mut impl PocketSync) 
     }
 }
 
+/// The RomM file a game was copied from, as far as its Pocket channel follows it: RomM keys a
+/// channel to a file's contents, or its name and size when it has no hash (Architecture §10.1).
+#[derive(PartialEq)]
+struct CopiedFrom {
+    id: u64,
+    size: u64,
+    md5: Option<String>,
+    /// Its name, only when RomM has no hash for it: a hashed file renamed keeps its channel.
+    unhashed_name: Option<String>,
+}
+
 /// The RomM file each game in `manifest` was copied from, by the game's ID.
-fn recorded_files(manifest: &Manifest) -> HashMap<u64, u64> {
+fn recorded_files(manifest: &Manifest) -> HashMap<u64, CopiedFrom> {
     manifest
         .games_by_id()
-        .filter_map(|(id, record)| Some((id, record.file()?.romm_file_id)))
+        .filter_map(|(id, record)| {
+            let file = record.file()?;
+            let md5 = file.romm_file_md5.clone();
+            let unhashed_name = md5.is_none().then(|| file.romm_file_name.clone());
+            let copied_from = CopiedFrom {
+                id: file.romm_file_id,
+                size: file.romm_file_size,
+                md5,
+                unhashed_name,
+            };
+            Some((id, copied_from))
+        })
         .collect()
 }
 
@@ -6191,6 +6221,38 @@ mod tests {
             &pocket_sync.lines,
             &english().fill(Key::Updating, &updating),
         );
+    }
+
+    #[test]
+    fn a_save_follows_a_file_romm_changed_in_place_only_once_the_new_file_is_on_the_pocket() {
+        let root = card_with_tetris_recorded(|game| {
+            game["files"][0]["romm_file_md5"] = json!("0".repeat(32));
+            game["save"] = tetris_save_record(TETRIS_SAVE_PATH, 31);
+        });
+        test_json::write_text(&root.path().join(TETRIS_SAVE_PATH), "progress");
+        let mut pocket_sync = romm_listing_games();
+        pocket_sync.respond("GET", CONFIG, 200, REGION_CONFIG);
+        pocket_sync.respond("GET", TETRIS_FILE, 206, TETRIS_BYTES);
+        pocket_sync.respond("GET", TETRIS_CHANNELS, 200, "[]");
+        // Keyed to the file's old contents, the recorded channel is on no file now.
+        let mut moved = tetris_channel(31, Some(snapshot_json(991, Some(PROGRESS_MD5))));
+        moved["rom_file_id"] = extism_pdk::json::Value::Null;
+        let moved = json!([moved]).to_string();
+        pocket_sync.respond("GET", &recorded_channel_url(), 200, moved);
+        pocket_sync.respond("POST", SNAPSHOTS, 201, new_channel_snapshot().to_string());
+        let question = synced_with(&root, &mut pocket_sync);
+        assert_eq!(question, ui::menu(&english()), "{:#?}", pocket_sync.lines);
+        let sent = &pocket_sync.sent;
+        let download = sent.iter().position(|sent| sent.url == TETRIS_FILE);
+        let save_calls = sent
+            .iter()
+            .position(|sent| sent.url.contains("api/channels"));
+        assert!(
+            download < save_calls,
+            "its save waits until the new file is on the Pocket"
+        );
+        assert_pushed_to_a_new_channel_on_tetris_file(&pocket_sync);
+        assert_eq!(tetris_record(&root)["save"], new_channel_save_record());
     }
 
     const OLD_TETRIS: &str = "Assets/gb/common/Tetris.gb";
