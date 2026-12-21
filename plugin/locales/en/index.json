@@ -85,6 +85,14 @@
       "off": "Skip them",
       "now_on": "copied",
       "now_off": "skipped"
+    },
+    "saves": {
+      "name": "Saves",
+      "query": "The Pocket's saves, synced with RomM: {now}. Sync them, or skip them? Skipping leaves every save as it is, on the Pocket and in RomM, and games leaving the Pocket aren't synced one last time. Syncing again carries on from the last sync, asking about any save that changed on both sides.",
+      "on": "Sync them",
+      "off": "Skip them",
+      "now_on": "synced",
+      "now_off": "skipped"
     }
   },
   "log": {
@@ -161,6 +169,7 @@
     "copying_without_core": "Games for platforms without a core on this Pocket are copied too, as set in Settings ({setting}: {state}).",
     "unzipping_unlisted_zips": "Zips RomM didn't list the contents of are downloaded and looked inside, as set in Settings ({setting}: {state}).",
     "not_copying_bios": "BIOS files aren't copied, as set in Settings ({setting}: {state}).",
+    "not_syncing_saves": "Saves aren't synced, as set in Settings ({setting}: {state}). Games leaving the Pocket keep their saves on it, unsynced.",
     "system_not_synced": "{game}: RomM Sync doesn't sync {system} games.",
     "no_core": "{game}: this Pocket has no core for {platform}.",
     "region_order_unread": "Couldn't read RomM's region order, so RomM Sync uses RomM's usual one: {order}.",

@@ -155,10 +155,10 @@ The same Pocket on a second computer needs no setup: the card carries the addres
 1. **Preflight:** check the card looks like a Pocket card (`Cores/`, `Assets/`, `Platforms/`); load the card's files, including the address and sign-in in `server.json`; check the server; delete leftover `.part` files in the plugin's folders; empty `host/tmp/`. A manifest recorded with another device than `server.json`'s asks the new-device question before anything else ([13](#13-safety-rules), rule 8).
 2. **(M6) Claim install requests** and add the playable games to the Pocket collection ([section 11](#11-install-on-device)).
 3. **Plan games:** fetch the Pocket collection's games with their files and compare them with the manifest, the card and the installed cores. This gives add, update, rename, remove, re-add and skip lists ([9.3](#93-planning)), and the BIOS files the games need ([9.5](#95-bios-files)). Games skipped because something is already where they go are counted in one line, which points to **Repair** in Settings ([5.5](#55-options-and-settings)): it records those a stopped sync copied.
-4. **Saves:** sync the saves of games in the manifest, including games about to be removed, on the RomM files they were copied from. A game whose RomM file changed under the same ID waits for step 7, or for a later sync when this one doesn't copy that file ([10.1](#101-where-saves-live)). Ask about each save conflict ([5.4](#54-save-conflicts)). A game to be removed whose save's last sync doesn't finish, as when its conflict is skipped, stays on the card for now (**Hold**, [9.3](#93-planning)).
+4. **Saves:** unless saves are skipped in Settings ([5.5](#55-options-and-settings)), sync the saves of games in the manifest, including games about to be removed, on the RomM files they were copied from. A game whose RomM file changed under the same ID waits for step 7, or for a later sync when this one doesn't copy that file ([10.1](#101-where-saves-live)). Ask about each save conflict ([5.4](#54-save-conflicts)). A game to be removed whose save's last sync doesn't finish, as when its conflict is skipped, stays on the card for now (**Hold**, [9.3](#93-planning)).
 5. **Confirm, when removing games:** a sync that removes games asks first, saying how many it removes and what it copies: "The Analogue Pocket collection no longer has some of the games RomM Sync put on this Pocket, so this sync removes them from the Pocket (games: 3). Their saves stay on the Pocket. It also makes the other changes RomM asks for (new games: 12, updated: 1, renamed: 1, BIOS files: 2, 180 MB to download). Show details lists them in the log. **Sync / Show details / Cancel**". **Show details** writes the lists to the log and asks again; **Cancel** changes nothing more, the saves synced in step 4 staying synced, and goes back to the menu. A sync that removes nothing doesn't ask: it logs how many games and BIOS files it copies, and how big, and goes on.
 6. **Transfer:** removals first (frees space), then renames, then BIOS files ([9.5](#95-bios-files)), then updates and additions, staged in `host/tmp/` ([9.4](#94-transfer-pipeline)). BIOS files come before any game download, and are copied even when there are no games to copy.
-7. **Saves for new games:** once the manifest records them, written as Finish would, run the save decisions ([10.3](#103-decisions)) for games added in this run, and for games now on another or a changed RomM file ([10.1](#101-where-saves-live)), asking about any conflict as in step 4. A game re-added because its file went missing keeps its save record and was handled in step 4, unless its RomM file changed.
+7. **Saves for new games:** unless saves are skipped in Settings, once the manifest records them, written as Finish would, run the save decisions ([10.3](#103-decisions)) for games added in this run, and for games now on another or a changed RomM file ([10.1](#101-where-saves-live)), asking about any conflict as in step 4. A game re-added because its file went missing keeps its save record and was handled in step 4, unless its RomM file changed.
 8. **(M6) Report install requests:** `done`, `already_installed` or `failed` with a reason.
 9. **Finish:** write the manifest, when the sync changed it, set `last_synced_at` in `device.json`, empty `host/tmp/`, log a summary, and return to the menu. A sync that stops partway (card full, sign-in rejected, Stop, card pulled out) writes no manifest, and the log says Repair records what it copied ([13](#13-safety-rules), rule 3). It still empties `host/tmp/`, unless Pocket Sync's Stop, or a request that got no response, ended the call: then the next run empties it. `last_synced_at` isn't written yet ([19](#19-open-questions), question 8).
 
@@ -200,6 +200,7 @@ The menu's **Settings**, once connected, offers:
 - **Games without a core:** **Skip them**, or **Copy anyway**, saved as `copy_games_without_core` in `server.json` ([9.1](#91-systems)).
 - **Zips RomM didn't list:** **Skip them**, or **Look inside**, saved as `unzip_unlisted_zips` in `server.json` ([9.2](#92-choosing-what-to-copy)).
 - **BIOS files:** **Copy them**, or **Skip them**, saved as `copy_bios_files` in `server.json` ([9.5](#95-bios-files)).
+- **Saves:** **Sync them**, or **Skip them**, saved as `sync_saves` in `server.json` ([section 10](#10-save-sync)). Skipped, a sync leaves every save as it is, on the Pocket and in RomM, reads none and backs none up, and games leaving the Pocket aren't synced one last time, though their saves stay on the card as always; the log says so. Syncing again carries on from the save records, asking about any save that changed on both sides meanwhile.
 - **Repair:** Sync now with checking turned on, for a card a sync was stopped on, or one that may be damaged. It asks first: "Repair checks every game and BIOS file RomM Sync syncs against the manifest and RomM, reading each one back from the card, which can take a few minutes. It replaces damaged files, records files identical to RomM's, and cleans up after stopped syncs." **Repair** syncs as Sync now does, with the same plan, transfer and question before removing games, then shows the menu; **Back** goes back to Settings. On top of a sync, Repair:
   - deletes the `<name>.romm-sync.part` files stopped copies left anywhere in `Assets/` ([13](#13-safety-rules), rule 2);
   - drops the manifest's records whose path can't be one of the plugin's files ([7.3](#73-rules)), leaving the files alone, and of several games recorded at one path, keeps the one whose record matches the file there, or else the first by RomM game ID;
@@ -279,7 +280,8 @@ Every file has a `schema` number, so a later plugin can tell an older file. `dev
   "collection": { "id": 12, "name": "Analogue Pocket" },
   "copy_games_without_core": false,
   "unzip_unlisted_zips": false,
-  "copy_bios_files": true
+  "copy_bios_files": true,
+  "sync_saves": true
 }
 ```
 
@@ -291,6 +293,7 @@ Every file has a `schema` number, so a later plugin can tell an older file. `dev
 - `copy_games_without_core`, when `true`, copies games whose platform has no core installed too ([9.1](#91-systems)). Missing or anything else means `false`.
 - `unzip_unlisted_zips`, when `true`, downloads zips RomM didn't list the contents of and looks inside them ([9.2](#92-choosing-what-to-copy), step 4). Missing or anything else means `false`, and those games are skipped.
 - `copy_bios_files` copies the BIOS files the Pocket's games need from RomM's firmware ([9.5](#95-bios-files)) unless it's `false`. Missing or anything else means `true`. When it's `false`, BIOS files already copied stay on the card.
+- `sync_saves` syncs the Pocket's saves with RomM ([section 10](#10-save-sync)) unless it's `false`. Missing or anything else means `true`.
 - Unpair deletes the whole file ([5.5](#55-options-and-settings)); `device.json` stays.
 - Changing the address (in Options, or by hand) keeps every other field, including fields the plugin doesn't know. The plugin reads the file again each time it needs it, so edits made while it waits are used.
 - A `server.json` with no address in `host` (missing, empty or not text) asks for the address, and entering one keeps the file's other fields. One that can't be read stops the run, wherever it's read, and is left alone, since it may hold the sign-in.
@@ -546,6 +549,8 @@ Some cores won't play a game without a BIOS file, such as jotego's Neo Geo Pocke
 Built so far: all of the above. Games a sync removes don't count in step 1. Nor does a game kept back because its save's last sync didn't finish (**Hold**, [9.3](#93-planning)), since that's decided after the BIOS files are matched; it was on the Pocket already, so its BIOS files usually are too.
 
 ## 10. Save sync
+
+Settings' **Saves** turns all of this off: skipped, no save is read, synced or backed up ([5.5](#55-options-and-settings)).
 
 ### 10.1 Where saves live
 
