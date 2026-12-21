@@ -40,7 +40,7 @@ cargo run --manifest-path ../pocket-plugin/Cargo.toml -p demo_host -- \
 - Up and Down highlight a button, and Enter sends it. Nothing is highlighted at first: pressing Enter then clears the question without sending an answer, and only Esc gets out.
 - Esc sends `Kill` and quits.
 - `demo_host` checks for answers once a second, so replies can take a moment.
-- `target/run/host` stands in for the plugin's private `host/` folder. `cargo clean` deletes it.
+- `target/run/host` stands in for the plugin's private `host/` folder, where save backups go, in `backups/saves/`. `cargo clean` deletes it.
 
 ## In Pocket Sync
 

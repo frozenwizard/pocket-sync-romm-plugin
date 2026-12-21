@@ -4,6 +4,14 @@ A [Pocket Sync](https://github.com/neil-morrison44/pocket-sync) plugin that sync
 
 It requires **RomM 5.5 or newer**, which keeps saves in the channels and snapshots the plugin syncs with. Connecting to an older server stops with a message saying so.
 
+## What it syncs
+
+- **Games** in one RomM collection, the Pocket collection, copied to the Pocket for the cores installed on it, updated or renamed as RomM's copies change, and removed, after asking, when they leave the collection. A removed game's save stays on the Pocket.
+- **BIOS files** the Pocket's games need, from RomM's firmware.
+- **Saves**, both ways: each game's Pocket save goes to a RomM save channel of this Pocket's own, and a save changed in RomM comes back to the Pocket. When both copies changed since the last sync, the plugin asks which to keep, and keeps the other too, pinned in RomM or backed up. Every save it replaces or deletes on the Pocket is backed up first on the computer, in the plugin's folder of Pocket Sync's data, under `backups/saves/`.
+
+Settings turns BIOS files and saves off, and chooses what happens to games without a core and zips RomM didn't list.
+
 ## Layout
 
 | Path | What it is |
