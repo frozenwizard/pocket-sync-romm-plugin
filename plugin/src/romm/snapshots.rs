@@ -36,7 +36,9 @@ pub struct Channel {
     pub id: String,
     /// Its label: a Pocket channel's is the Pocket's (`pocket_label`).
     pub label: String,
-    /// The RomM file it's on, or `None` when its game was deleted from RomM.
+    /// The RomM file it's on, or `None` when no file of its game matches it any more: after the
+    /// game is deleted from RomM, or its file's contents change under the same ID
+    /// (docs/research/romm-api.md, "Save channels and snapshots").
     #[serde(default)]
     pub rom_file_id: Option<u64>,
     /// When it was made, as RFC 3339 in UTC: of several Pocket channels on one file, the oldest is
@@ -56,9 +58,36 @@ pub struct Snapshot {
     pub channel_id: String,
     /// When it was made, as RFC 3339 in UTC: a save conflict's question says it (Architecture §5.4).
     pub created_at: String,
+    /// The emulator its push named: `analogue-pocket` for the plugin's.
+    #[serde(default)]
+    pub emulator: Option<String>,
     /// Its save, or `None` when it has none, as after someone deleted the save in RomM.
     #[serde(default)]
     pub save: Option<SnapshotSave>,
+}
+
+impl Snapshot {
+    /// Whether its save is a Pocket save (Architecture §10.3): a single file in its emulator's own
+    /// format that no other emulator wrote. RomM keeps the first save row it gets for some bytes,
+    /// so a push of bytes another emulator sent first holds that emulator's row: a snapshot the
+    /// Pocket pushed counts whatever its save names. A save naming no emulator, as one uploaded in
+    /// RomM's web page, counts too.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "save sync (M4 step 5) reads RomM's copy")
+    )]
+    pub fn holds_pocket_save(&self) -> bool {
+        let Some(save) = &self.save else {
+            return false;
+        };
+        let names = |field: &Option<String>, value: &str| field.as_deref() == Some(value);
+        let another =
+            |emulator: &Option<String>| emulator.as_deref().is_some_and(|e| e != EMULATOR);
+        names(&save.shape, SHAPE)
+            && names(&save.format, FORMAT)
+            && (names(&self.emulator, EMULATOR)
+                || !another(&self.emulator) && !another(&save.emulator))
+    }
 }
 
 /// The save a snapshot holds.
@@ -75,24 +104,9 @@ pub struct SnapshotSave {
     /// `native` for the emulator's own format, or `neutral`.
     #[serde(default)]
     pub format: Option<String>,
-    /// The emulator that wrote it: `analogue-pocket` for the Pocket's.
+    /// The emulator whose push first sent its bytes, if it named one.
     #[serde(default)]
     pub emulator: Option<String>,
-}
-
-impl SnapshotSave {
-    /// Whether it's a Pocket save: a single file in the Pocket's own format from `analogue-pocket`,
-    /// as `push` sends them (Architecture §10.3). A save that leaves one of these out isn't: RomM
-    /// stores what a client sends, and every save the plugin pushes, or a restore in RomM copies,
-    /// names all three (docs/research/romm-api.md, "Save channels and snapshots").
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "save sync (M4 step 5) reads RomM's copy")
-    )]
-    pub fn is_pocket_save(&self) -> bool {
-        let is = |field: &Option<String>, value: &str| field.as_deref() == Some(value);
-        is(&self.shape, SHAPE) && is(&self.format, FORMAT) && is(&self.emulator, EMULATOR)
-    }
 }
 
 /// The channels RomM listed on some files (`channels_on_files`).
@@ -299,7 +313,8 @@ pub fn channel(
     }
 }
 
-/// Pushes `push`'s save to its channel as a `SINGLE`, `native` save (Architecture §10.4).
+/// Pushes `push`'s save to its channel as a `SINGLE`, `native` save (Architecture §10.4). RomM
+/// answers `404` when the snapshot it builds on is gone, pruned past the newest ten (§8.2).
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "save sync (M4 step 5) uploads the Pocket's copy")
@@ -566,19 +581,32 @@ mod tests {
     }
 
     #[test]
-    fn a_save_is_a_pocket_save_when_its_one_native_file_from_the_pocket() {
-        let save = |shape: &str, format: &str, emulator: &str| -> SnapshotSave {
-            let save = json!({"id": 1, "content_hash": "x", "shape": shape, "format": format,
-                "emulator": emulator});
-            json::from_value(save).unwrap()
+    fn a_pocket_save_is_one_native_file_no_other_emulator_wrote() {
+        // A snapshot whose push named `pushed` and whose save names the rest; `None` leaves a
+        // field out.
+        let snapshot = |pushed: Option<&str>, save: [Option<&str>; 3]| -> Snapshot {
+            let mut snapshot = snapshot_json(991, Some("x"));
+            snapshot["emulator"] = json!(pushed);
+            for (field, value) in ["shape", "format", "emulator"].into_iter().zip(save) {
+                snapshot["save"][field] = json!(value);
+            }
+            json::from_value(snapshot).unwrap()
         };
-        assert!(save("SINGLE", "native", "analogue-pocket").is_pocket_save());
-        assert!(!save("MULTI", "native", "analogue-pocket").is_pocket_save());
-        assert!(!save("SINGLE", "neutral", "analogue-pocket").is_pocket_save());
-        assert!(!save("SINGLE", "native", "mgba").is_pocket_save());
-        // Another client's push that names none of them.
-        let unlabelled: SnapshotSave = json::from_value(json!({"id": 1})).unwrap();
-        assert!(!unlabelled.is_pocket_save());
+        let pocket = Some("analogue-pocket");
+        let (single, native) = (Some("SINGLE"), Some("native"));
+        assert!(snapshot(pocket, [single, native, pocket]).holds_pocket_save());
+        // The Pocket pushed bytes mGBA sent first, so RomM kept mGBA's save row.
+        assert!(snapshot(pocket, [single, native, Some("mgba")]).holds_pocket_save());
+        // Uploaded in RomM's web page, naming no emulator.
+        assert!(snapshot(None, [single, native, None]).holds_pocket_save());
+        assert!(!snapshot(Some("mgba"), [single, native, Some("mgba")]).holds_pocket_save());
+        assert!(!snapshot(Some("mgba"), [single, native, None]).holds_pocket_save());
+        assert!(!snapshot(None, [single, native, Some("mgba")]).holds_pocket_save());
+        assert!(!snapshot(pocket, [Some("MULTI"), native, pocket]).holds_pocket_save());
+        assert!(!snapshot(pocket, [single, Some("neutral"), pocket]).holds_pocket_save());
+        assert!(!snapshot(pocket, [None, native, pocket]).holds_pocket_save());
+        assert!(!snapshot(pocket, [single, None, pocket]).holds_pocket_save());
+        assert!(!self::snapshot(992, None).holds_pocket_save());
     }
 
     #[test]
