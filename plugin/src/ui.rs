@@ -62,7 +62,7 @@ pub const UNPAIR_FROM_SETTINGS: &str = "unpair-from-settings";
 pub const GAMES_WITHOUT_CORE: &str = "games-without-core";
 pub const UNLISTED_ZIPS: &str = "unlisted-zips";
 pub const BIOS_FILES: &str = "bios-files";
-pub const SYNC_SAVES: &str = "sync-saves";
+pub const SAVES: &str = "saves";
 pub const COLLECTION: &str = "collection";
 pub const CONFIRM_SYNC: &str = "confirm-sync";
 pub const REPAIR: &str = "repair";
@@ -700,13 +700,13 @@ fn setting_question(setting: Setting) -> SettingQuestion {
             now_off: Key::BiosFilesNowOff,
         },
         Setting::Saves => SettingQuestion {
-            name: SYNC_SAVES,
-            setting: Key::SyncSavesName,
-            query: Key::SyncSavesQuery,
-            on: Key::SyncSavesOn,
-            off: Key::SyncSavesOff,
-            now_on: Key::SyncSavesNowOn,
-            now_off: Key::SyncSavesNowOff,
+            name: SAVES,
+            setting: Key::SavesName,
+            query: Key::SavesQuery,
+            on: Key::SavesOn,
+            off: Key::SavesOff,
+            now_on: Key::SavesNowOn,
+            now_off: Key::SavesNowOff,
         },
     }
 }
