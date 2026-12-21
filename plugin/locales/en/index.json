@@ -249,6 +249,7 @@
     "saves_unread": "Couldn't read the saves RomM has for this Pocket's games, so no saves were synced:",
     "save_shared": "{game}'s save isn't synced: {path} is {other}'s save too, since their files have the same name in one folder.",
     "save_file_gone": "{game}'s save isn't synced: RomM no longer has the file it was copied from.",
+    "save_waits_for_file": "{game}'s save isn't synced until RomM's changed file of it is on the Pocket.",
     "save_uploaded": "{game}'s save was uploaded to RomM.",
     "save_already_in_romm": "{game}'s save is already in RomM, so it's recorded as synced.",
     "save_downloaded": "{game}'s save was copied from RomM to the Pocket.",

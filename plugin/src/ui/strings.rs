@@ -261,6 +261,7 @@ keys! {
     SavesUnread => "log.saves_unread",
     SaveShared => "log.save_shared",
     SaveFileGone => "log.save_file_gone",
+    SaveWaitsForFile => "log.save_waits_for_file",
     SaveUploaded => "log.save_uploaded",
     SaveAlreadyInRomm => "log.save_already_in_romm",
     SaveDownloaded => "log.save_downloaded",
