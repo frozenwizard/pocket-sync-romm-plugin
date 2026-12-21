@@ -9,3 +9,5 @@ Cores/*
 !Cores/.gitkeep
 Platforms/*
 !Platforms/.gitkeep
+# Saves save sync copies from RomM: someone's progress, never committed.
+Saves/

@@ -8,9 +8,11 @@ It requires **RomM 5.5 or newer**, which keeps saves in the channels and snapsho
 
 - **Games** in one RomM collection, the Pocket collection, copied to the Pocket for the cores installed on it, updated or renamed as RomM's copies change, and removed, after asking, when they leave the collection. A removed game's save stays on the Pocket.
 - **BIOS files** the Pocket's games need, from RomM's firmware.
-- **Saves**, both ways: each game's Pocket save goes to a RomM save channel of this Pocket's own, and a save changed in RomM comes back to the Pocket. When both copies changed since the last sync, the plugin asks which to keep, and keeps the other too, pinned in RomM or backed up. Every save it replaces or deletes on the Pocket is backed up first on the computer, in the plugin's folder of Pocket Sync's data, under `backups/saves/`.
+- **Saves**, both ways: each game's save goes to its Pocket channel, a RomM save channel of this Pocket's alone, and a save changed there in RomM, as when you restore an older one, comes back to the Pocket. In v1 saves aren't shared with other Pockets, RomM's web player or other apps. When both copies changed since the last sync, the plugin asks which to keep, and keeps the other too: pinned in RomM, backed up on the computer, or both. Every save it replaces or deletes on the Pocket is backed up first, in the plugin's folder of Pocket Sync's data, under `host/backups/saves/<Pocket ID>/<platform>/<save name>/`. Removing the plugin under **Plugins → Remove** deletes that folder too, so copy the backups somewhere else first.
 
 Settings turns BIOS files and saves off, and chooses what happens to games without a core and zips RomM didn't list.
+
+The card holds the plugin's RomM sign-in, which can read and change your games and saves. If you lose the card, revoke its token in RomM.
 
 ## Layout
 

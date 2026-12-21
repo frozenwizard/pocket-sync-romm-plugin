@@ -22,8 +22,9 @@ cargo build -p plugin --release --target wasm32-wasip1
 - `romm-sync/` holds the Pocket's ID (`device.json`) and the RomM address and sign-in (`server.json`). The sign-in is a secret.
 - `pocket-sync.json` is Pocket Sync's settings for this Pocket.
 - `Assets/`, `Cores/` and `Platforms/` hold the games Sync now copies, and any cores you copy in to try it. They're other people's files, so only the `.gitkeep` files are kept.
+- `Saves/` holds the saves Sync now copies from RomM.
 
-To start again as a new Pocket, delete `test-pocket/romm-sync/`. To copy the games again, delete them from `test-pocket/Assets/` too. The next run gives the Pocket a new ID, asks for the RomM address, and pairs.
+To start again as a new Pocket, delete `test-pocket/romm-sync/`. To copy the games again, delete them from `test-pocket/Assets/` too, and their saves from `test-pocket/Saves/`. The next run gives the Pocket a new ID, asks for the RomM address, and pairs.
 
 ## In demo_host
 
@@ -66,5 +67,5 @@ After each build, close the plugin's window and press play again. Pocket Sync re
 - A blank plugin window means Pocket Sync couldn't load the plugin, most often because `target/wasm32-wasip1/release/plugin.wasm` is gone, after a `cargo clean` for one. Pocket Sync doesn't show the error, and its log doesn't record it. Build again.
 - Your build uses the release's `host/` folder, next to the links.
 - When this repo publishes a new release, Pocket Sync writes it through the links, over your build. Run `cargo clean -p plugin --release --target wasm32-wasip1` and build again.
-- **Plugins → Remove** deletes RomM Sync's folder and the links in it, not your build.
+- **Plugins → Remove** deletes RomM Sync's folder and the links in it, not your build. That includes `host/backups/`, every save backup with it: copy it somewhere else first to keep them.
 - Set up before v0.1.0, with your build linked into pocket-plugin's example? Remove the example under **Plugins → Remove** and follow the steps above.
