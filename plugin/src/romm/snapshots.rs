@@ -82,14 +82,15 @@ pub struct SnapshotSave {
 
 impl SnapshotSave {
     /// Whether it's a Pocket save: a single file in the Pocket's own format from `analogue-pocket`,
-    /// as `push` sends them (Architecture §10.3). A field RomM leaves out doesn't count against it.
+    /// as `push` sends them (Architecture §10.3). A save that leaves one of these out isn't: RomM
+    /// stores what a client sends, and every save the plugin pushes, or a restore in RomM copies,
+    /// names all three (docs/research/romm-api.md, "Save channels and snapshots").
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "save sync (M4 step 5) reads RomM's copy")
     )]
     pub fn is_pocket_save(&self) -> bool {
-        let is =
-            |field: &Option<String>, value: &str| field.as_deref().is_none_or(|it| it == value);
+        let is = |field: &Option<String>, value: &str| field.as_deref() == Some(value);
         is(&self.shape, SHAPE) && is(&self.format, FORMAT) && is(&self.emulator, EMULATOR)
     }
 }
@@ -575,8 +576,9 @@ mod tests {
         assert!(!save("MULTI", "native", "analogue-pocket").is_pocket_save());
         assert!(!save("SINGLE", "neutral", "analogue-pocket").is_pocket_save());
         assert!(!save("SINGLE", "native", "mgba").is_pocket_save());
+        // Another client's push that names none of them.
         let unlabelled: SnapshotSave = json::from_value(json!({"id": 1})).unwrap();
-        assert!(unlabelled.is_pocket_save());
+        assert!(!unlabelled.is_pocket_save());
     }
 
     #[test]
