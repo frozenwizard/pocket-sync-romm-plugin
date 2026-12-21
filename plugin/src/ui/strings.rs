@@ -264,6 +264,8 @@ keys! {
     SaveWaitsForFile => "log.save_waits_for_file",
     SaveFileGoneLeaving => "log.save_file_gone_leaving",
     GameHeld => "log.game_held",
+    GameHeldUnsynced => "log.game_held_unsynced",
+    HeldPathTaken => "log.held_path_taken",
     SaveUploaded => "log.save_uploaded",
     SaveAlreadyInRomm => "log.save_already_in_romm",
     SaveDownloaded => "log.save_downloaded",

@@ -252,6 +252,8 @@
     "save_waits_for_file": "{game}'s save isn't synced until RomM's changed file of it is on the Pocket.",
     "save_file_gone_leaving": "{game} is leaving the Pocket, but RomM no longer has the file it was copied from, so its save can't be synced one last time. The save stays on the Pocket.",
     "game_held": "{game} stays on the Pocket for now: its save conflict wasn't settled, and the sync that settles it removes the game.",
+    "game_held_unsynced": "{game} stays on the Pocket for now: its save couldn't be synced one last time, and the sync that syncs it removes the game.",
+    "held_path_taken": "{game}: skipped for now, since {held} stays at {path} until its save is synced.",
     "save_uploaded": "{game}'s save was uploaded to RomM.",
     "save_already_in_romm": "{game}'s save is already in RomM, so it's recorded as synced.",
     "save_downloaded": "{game}'s save was copied from RomM to the Pocket.",

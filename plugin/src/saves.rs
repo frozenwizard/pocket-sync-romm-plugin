@@ -214,9 +214,6 @@ pub struct SaveGame {
     pub file_id: u64,
     /// Its save record, when the record's path is its file's save.
     pub record: Option<SaveRecord>,
-    /// Whether it's leaving the Pocket: the collection no longer has it, so its save is synced one
-    /// last time before it's removed (Architecture §10.6).
-    pub leaving: bool,
 }
 
 impl SaveGame {
@@ -280,6 +277,36 @@ pub enum Synced {
     WrongDownload,
     /// RomM no longer has the save it listed, as when it changed meanwhile.
     GoneFromRomm,
+}
+
+impl Synced {
+    /// Whether an answer to a save conflict that did this settled it: one copy is kept as the save,
+    /// and the other kept too. One that changed nothing, as when a copy changed again meanwhile,
+    /// didn't, and the next sync asks again.
+    pub fn settles_conflict(&self) -> bool {
+        match self {
+            Synced::KeptPockets { .. }
+            | Synced::KeptDeletion
+            | Synced::UsedRomms { .. }
+            | Synced::UsedRommsDeletion { .. }
+            | Synced::PocketsBecameCurrent
+            | Synced::RecordDropped => true,
+            Synced::Nothing
+            | Synced::Uploaded
+            | Synced::AlreadyInRomm
+            | Synced::Downloaded(_)
+            | Synced::Deleted(_)
+            | Synced::Identical
+            | Synced::NotAFile
+            | Synced::NotPocketSave
+            | Synced::Conflict(_)
+            | Synced::ChangedAgain
+            | Synced::PocketChanged
+            | Synced::LooksLikeZip
+            | Synced::WrongDownload
+            | Synced::GoneFromRomm => false,
+        }
+    }
 }
 
 /// A save conflict to ask about, with what answering it needs (Architecture §5.4, §10.5).
@@ -365,14 +392,15 @@ impl From<ListError> for SaveError {
     }
 }
 
-/// The games among `manifest`'s, those `counts` says count, whose save is another such game's too,
-/// each with the other's name: games whose files have the same name, without the extension, in one
-/// folder, as `Tetris.gb` and `Tetris.gbc` do. Their cores share the one save on the Pocket, which
-/// can't go to two Pocket channels, so it isn't synced. A game being removed doesn't count: its
-/// save isn't synced, and it won't share the save once it's gone.
-pub fn sharing(manifest: &Manifest, counts: impl Fn(u64) -> bool) -> HashMap<u64, String> {
+/// The games among `manifest`'s whose save is another game's too, each with the other's name:
+/// games whose files have the same name, without the extension, in one folder, as `Tetris.gb` and
+/// `Tetris.gbc` do. Their cores share the one save on the Pocket, which can't go to two Pocket
+/// channels, so it isn't synced. A game `leaving` says is being removed won't share a staying
+/// game's save once it's gone, so it doesn't count against that game; its own last sync is
+/// skipped when another game has its save too (Architecture §10.6).
+pub fn sharing(manifest: &Manifest, leaving: impl Fn(u64) -> bool) -> HashMap<u64, String> {
     let mut by_save: HashMap<String, Vec<(u64, &str)>> = HashMap::new();
-    for (id, record) in manifest.games_by_id().filter(|&(id, _)| counts(id)) {
+    for (id, record) in manifest.games_by_id() {
         let Some(game) = record.file().and_then(|file| AssetPath::new(&file.path)) else {
             continue;
         };
@@ -381,11 +409,12 @@ pub fn sharing(manifest: &Manifest, counts: impl Fn(u64) -> bool) -> HashMap<u64
         by_save.entry(save).or_default().push((id, &record.name));
     }
     let mut sharing = HashMap::new();
-    for games in by_save.values().filter(|games| games.len() > 1) {
+    for games in by_save.values() {
         for &(id, _) in games {
-            let other = games.iter().find(|(other, _)| *other != id);
-            let other = other.map_or("", |(_, name)| name);
-            sharing.insert(id, other.to_string());
+            let counts = |other: u64| other != id && (leaving(id) || !leaving(other));
+            if let Some((_, other)) = games.iter().find(|&&(other, _)| counts(other)) {
+                sharing.insert(id, other.to_string());
+            }
         }
     }
     sharing
@@ -1266,7 +1295,6 @@ mod tests {
                     path: AssetPath::new(GAME).unwrap(),
                     file_id: 5678,
                     record,
-                    leaving: false,
                 };
                 let listing = Listing {
                     channels,
@@ -1653,7 +1681,6 @@ mod tests {
                     path: AssetPath::new(GAME).unwrap(),
                     file_id: 5678,
                     record: Some(record()),
-                    leaving: false,
                 },
                 sides,
                 pocket_size: Some(3),
@@ -1944,10 +1971,24 @@ mod tests {
                 3,
                 game_at("Assets/gbc/common/Tetris.gbc", "Tetris DX (gbc)"),
             );
-            let sharing = sharing(&manifest, |_| true);
+            let sharing = sharing(&manifest, |_| false);
             assert_eq!(sharing.get(&1).map(String::as_str), Some("Tetris DX"));
             assert_eq!(sharing.get(&2).map(String::as_str), Some("Tetris"));
             assert_eq!(sharing.get(&3), None);
+        }
+
+        #[test]
+        fn a_game_being_removed_shares_a_save_only_from_its_own_side() {
+            let mut manifest = Manifest::new("c1a2");
+            manifest.record(1, game_at("Assets/gb/common/Tetris.gb", "Tetris"));
+            manifest.record(2, game_at("Assets/gb/common/Tetris.gbc", "Tetris DX"));
+            let sharing = sharing(&manifest, |id| id == 2);
+            assert_eq!(
+                sharing.get(&1),
+                None,
+                "the save is Tetris's alone once Tetris DX goes"
+            );
+            assert_eq!(sharing.get(&2).map(String::as_str), Some("Tetris"));
         }
     }
 }

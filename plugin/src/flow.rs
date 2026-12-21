@@ -1,7 +1,7 @@
 //! The state machine: what each answer leads to, and which question comes next.
 //! See Architecture.md, section 12.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::time::Duration;
 
 use crate::bios::{self, NotFound};
@@ -1492,7 +1492,7 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
         dropped,
         games_before: recorded_files(&manifest),
         saves_stopped: false,
-        held: BTreeSet::new(),
+        held: BTreeMap::new(),
         manifest,
         on_card,
         removing,
@@ -1513,42 +1513,29 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
             .map_or("", |game| game.name.as_str());
         pocket_sync.log(&strings.fill(Key::SaveWaitsForFile, &[("game", name)]));
     }
-    let mut to_sync = save_games(&planned.manifest, |id| !changed_in_romm.contains(&id));
-    for game in &mut to_sync {
-        game.leaving = removing.contains(&game.game_id);
-    }
-    // A game being removed doesn't share a staying game's save, which is that game's alone once it
-    // goes; but its own last sync is skipped when its save is another game's too.
-    let mut sharing = saves::sharing(&planned.manifest, |id| !removing.contains(&id));
-    for (id, other) in saves::sharing(&planned.manifest, |_| true) {
-        if removing.contains(&id) {
-            sharing.insert(id, other);
-        }
-    }
+    let to_sync = SavesToSync {
+        games: save_games(&planned.manifest, |id| !changed_in_romm.contains(&id)),
+        sharing: saves::sharing(&planned.manifest, |id| removing.contains(&id)),
+        removing,
+    };
     let copying = Copying {
         host: &planned.host,
         base: &planned.base,
         sign_in: &planned.sign_in,
     };
     let (manifest, on_card) = (&mut planned.manifest, &mut planned.on_card);
-    let pass = match sync_saves(
-        run,
-        &copying,
-        manifest,
-        on_card,
-        to_sync,
-        &sharing,
-        pocket_sync,
-    ) {
+    let pass = match sync_saves(run, &copying, manifest, on_card, to_sync, pocket_sync) {
         Ok(pass) => pass,
         Err(end) => return end,
     };
     planned.saves_stopped = !pass.go_on;
-    // Held until their save conflicts are settled (§9.3, Hold).
-    planned.held = pass
-        .conflicted
-        .intersection(&planned.removing)
-        .copied()
+    // Held until their saves are synced one last time (§9.3, Hold).
+    planned.held = (planned.removing.iter())
+        .filter(|id| !pass.settled.contains(id))
+        .map(|&id| match pass.conflicted.contains(&id) {
+            true => (id, Hold::Conflict),
+            false => (id, Hold::NotSynced),
+        })
         .collect();
     let then = AfterConflicts::Transfer(Box::new(planned));
     ask_or_go_on(run, pass.conflicts, then, pocket_sync)
@@ -1644,16 +1631,74 @@ fn go_on(run: &mut Run, then: AfterConflicts, pocket_sync: &mut impl PocketSync)
     question
 }
 
-/// Keeps the games of `planned` whose save conflicts aren't settled on the Pocket, out of the games
-/// it removes, saying so for each: they're removed by the sync that settles them (Architecture
-/// §9.3, Hold). A path such a game holds stays taken, so a game planned to go there isn't copied.
+/// Why a game being removed stays on the Pocket for now (Architecture §9.3, Hold).
+enum Hold {
+    /// Its save conflict isn't settled.
+    Conflict,
+    /// Its save's last sync failed, or saves stopped syncing before it.
+    NotSynced,
+}
+
+/// Keeps the games of `planned` whose saves weren't synced one last time on the Pocket, out of the
+/// games it removes, saying so for each: they're removed by the sync that syncs them (Architecture
+/// §9.3, Hold). A path such a game holds stays taken, so a game planned to go there isn't copied
+/// or renamed there, nor recorded there by Repair.
 fn hold_games(strings: &Strings, planned: &mut PlannedSync, pocket_sync: &mut impl PocketSync) {
-    for id in &planned.held {
-        if planned.removing.remove(id)
-            && let Some(record) = planned.manifest.game(*id)
-        {
-            pocket_sync.log(&strings.fill(Key::GameHeld, &[("game", &record.name)]));
+    let mut held_paths = Vec::new();
+    for (id, hold) in &planned.held {
+        if !planned.removing.remove(id) {
+            continue;
         }
+        let Some(record) = planned.manifest.game(*id) else {
+            continue;
+        };
+        let key = match hold {
+            Hold::Conflict => Key::GameHeld,
+            Hold::NotSynced => Key::GameHeldUnsynced,
+        };
+        pocket_sync.log(&strings.fill(key, &[("game", &record.name)]));
+        for file in &record.files {
+            held_paths.push((file.path.clone(), record.name.clone()));
+        }
+    }
+    let holder = |path: &str| {
+        let held = held_paths
+            .iter()
+            .find(|(held, _)| card::same_path(held, path));
+        held.map(|(path, name)| (path.clone(), name.clone()))
+    };
+    let mut blocked = Vec::new();
+    planned
+        .games
+        .retain(|copy| match holder(&copy.choice.path) {
+            Some(held) => {
+                blocked.push((copy.game.log_name(), held));
+                false
+            }
+            None => true,
+        });
+    planned
+        .renames
+        .retain(|rename| match holder(rename.to.as_str()) {
+            Some(held) => {
+                blocked.push((rename.name.clone(), held));
+                false
+            }
+            None => true,
+        });
+    planned.adopts.retain(|adopt| {
+        let path = adopt.record.file().map_or("", |file| file.path.as_str());
+        match holder(path) {
+            Some(held) => {
+                blocked.push((adopt.record.name.clone(), held));
+                false
+            }
+            None => true,
+        }
+    });
+    for (game, (path, held)) in blocked {
+        let values = [("game", game.as_str()), ("held", &held), ("path", &path)];
+        pocket_sync.log(&strings.fill(Key::HeldPathTaken, &values));
     }
 }
 
@@ -1813,7 +1858,7 @@ fn resolve_conflict(
         }
     };
     log_synced(strings, game, &outcome.synced, pocket_sync);
-    let settled = settles(&outcome.synced);
+    let settled = outcome.synced.settles_conflict();
     let go_on = keep_record(
         run,
         manifest,
@@ -1831,20 +1876,6 @@ struct Resolved {
     go_on: bool,
     /// Whether the conflict is settled, so a game held back by it can go.
     settled: bool,
-}
-
-/// Whether an answer that did `synced` settled its save conflict: one copy is kept as the save, and
-/// the other kept too. One that changed nothing, as when a copy changed again meanwhile, didn't.
-fn settles(synced: &Synced) -> bool {
-    matches!(
-        synced,
-        Synced::KeptPockets { .. }
-            | Synced::KeptDeletion
-            | Synced::UsedRomms { .. }
-            | Synced::UsedRommsDeletion { .. }
-            | Synced::PocketsBecameCurrent
-            | Synced::RecordDropped
-    )
 }
 
 /// Acts on `error`, why `game`'s save wasn't synced with RomM at `host`: logs why, and returns
@@ -1936,10 +1967,10 @@ struct PlannedSync {
     /// Whether saves stopped syncing before the transfer, as when RomM refuses them or the manifest
     /// can't be written, so they aren't synced after it either.
     saves_stopped: bool,
-    /// The games being removed whose save conflicts aren't settled yet. Those still unsettled when
-    /// the sync goes on stay on the Pocket, and are removed by the sync that settles them
-    /// (Architecture §9.3, Hold).
-    held: BTreeSet<u64>,
+    /// The games being removed whose saves weren't synced one last time, and why. Those still
+    /// unsynced when the sync goes on, their save conflicts unsettled, stay on the Pocket, and are
+    /// removed by the sync that syncs them (Architecture §9.3, Hold).
+    held: BTreeMap<u64, Hold>,
     /// The manifest, with what RomM changed about games without changing them on the card already
     /// refreshed in it, and the records Repair drops already dropped.
     manifest: Manifest,
@@ -2203,8 +2234,12 @@ fn transfer(
     // game left, one RomM has from before, or the save of a game now on another or a changed RomM
     // file, which goes to a Pocket channel on that file.
     let copied_now = recorded_files(&manifest);
-    let new_games = save_games(&manifest, |id| games_before.get(&id) != copied_now.get(&id));
-    let sharing = saves::sharing(&manifest, |_| true);
+    let none_removed = BTreeSet::new();
+    let new_games = SavesToSync {
+        games: save_games(&manifest, |id| games_before.get(&id) != copied_now.get(&id)),
+        sharing: saves::sharing(&manifest, |_| false),
+        removing: &none_removed,
+    };
     let mut on_card = Some(manifest.clone());
     let copying = Copying {
         host: &host,
@@ -2217,7 +2252,6 @@ fn transfer(
         &mut manifest,
         &mut on_card,
         new_games,
-        &sharing,
         pocket_sync,
     );
     let pass = match synced {
@@ -2301,10 +2335,18 @@ fn save_games(manifest: &Manifest, syncs: impl Fn(u64) -> bool) -> Vec<SaveGame>
                 path: AssetPath::new(&file.path)?,
                 file_id: file.romm_file_id,
                 record: record.save().cloned(),
-                leaving: false,
             })
         })
         .collect()
+}
+
+/// The games whose saves a pass of save sync syncs.
+struct SavesToSync<'a> {
+    games: Vec<SaveGame>,
+    /// The games whose save is another game's too, each with the other's name (`saves::sharing`).
+    sharing: HashMap<u64, String>,
+    /// The games being removed: this is their save's last sync (Architecture §10.6).
+    removing: &'a BTreeSet<u64>,
 }
 
 /// What a pass of save sync left: the save conflicts to ask about, and whether saves go on syncing.
@@ -2312,15 +2354,20 @@ struct SavesPass {
     conflicts: VecDeque<SaveConflict>,
     /// The games with a save conflict, asked about or not, as when saves stopped first.
     conflicted: BTreeSet<u64>,
+    /// The games whose save needs nothing more this sync: synced, or one that can't be, as the log
+    /// says. Not those with a save conflict, nor those whose sync failed or was never reached.
+    settled: BTreeSet<u64>,
     go_on: bool,
 }
 
 impl SavesPass {
-    /// A pass that found no save conflicts, after which saves go on syncing as `go_on` says.
-    fn without_conflicts(go_on: bool) -> Self {
+    /// A pass that found no save conflicts, after which saves go on syncing as `go_on` says, with
+    /// the games `settled` needing nothing more.
+    fn without_conflicts(go_on: bool, settled: BTreeSet<u64>) -> Self {
         SavesPass {
             conflicts: VecDeque::new(),
             conflicted: BTreeSet::new(),
+            settled,
             go_on,
         }
     }
@@ -2365,27 +2412,33 @@ impl SavesCount {
     }
 }
 
-/// Syncs the saves of `games` with RomM at `copying` (Architecture §10). Each change to a save record goes in `manifest`, and in `on_card`,
-/// the manifest as the card holds it, which is written at once, so a run cut off later never
-/// mistakes the plugin's own upload for a change in RomM, and the sync's other changes are still
-/// written only when it finishes (§7.1). A game whose save is another game's too, as `sharing` says,
-/// is skipped. Returns the save conflicts to ask about, and whether saves go on syncing: not once
-/// RomM refuses them, can't list them, or the manifest can't be written, when no conflicts are
-/// returned either. The error is the question the sync ends with, when RomM rejects the sign-in.
+/// Syncs the saves of `to_sync`'s games with RomM at `copying` (Architecture §10). Each change to a
+/// save record goes in `manifest`, and in `on_card`, the manifest as the card holds it, which is
+/// written at once, so a run cut off later never mistakes the plugin's own upload for a change in
+/// RomM, and the sync's other changes are still written only when it finishes (§7.1). A game whose
+/// save is another game's too is skipped. Returns the save conflicts to ask about, and whether saves
+/// go on syncing: not once RomM refuses them, can't list them, or the manifest can't be written,
+/// when no conflicts are returned either. The error is the question the sync ends with, when RomM
+/// rejects the sign-in.
 fn sync_saves(
     run: &Run,
     copying: &Copying,
     manifest: &mut Manifest,
     on_card: &mut Option<Manifest>,
-    games: Vec<SaveGame>,
-    sharing: &HashMap<u64, String>,
+    to_sync: SavesToSync,
     pocket_sync: &mut impl PocketSync,
 ) -> Result<SavesPass, PluginMessage> {
     let strings = &run.strings;
     let host = copying.host;
+    let SavesToSync {
+        games,
+        sharing,
+        removing,
+    } = to_sync;
     let (shared, games): (Vec<SaveGame>, _) = games
         .into_iter()
         .partition(|game| sharing.contains_key(&game.game_id));
+    let mut settled: BTreeSet<u64> = shared.iter().map(|game| game.game_id).collect();
     for game in &shared {
         let other = sharing.get(&game.game_id).map_or("", String::as_str);
         let path = game.save_path();
@@ -2397,7 +2450,7 @@ fn sync_saves(
         pocket_sync.log(&strings.fill(Key::SaveShared, &values));
     }
     if games.is_empty() {
-        return Ok(SavesPass::without_conflicts(true));
+        return Ok(SavesPass::without_conflicts(true, settled));
     }
     let count = games.len().to_string();
     pocket_sync.log(&strings.fill(Key::ReadingSaves, &[("count", &count), ("host", host)]));
@@ -2409,14 +2462,16 @@ fn sync_saves(
         Err(ListError::Rejected) => {
             return Err(list_failed(strings, host, ListError::Rejected, pocket_sync));
         }
+        // Not until the sign-in allows saves, so they can't be synced, as the log says.
         Err(ListError::NotAllowed) => {
             log_saves_off(strings, pocket_sync);
-            return Ok(SavesPass::without_conflicts(false));
+            settled.extend(games.iter().map(|game| game.game_id));
+            return Ok(SavesPass::without_conflicts(false, settled));
         }
         Err(ListError::Request(error)) => {
             pocket_sync.log(strings.get(Key::SavesUnread));
             pocket_sync.log(&request_error(strings, host, error));
-            return Ok(SavesPass::without_conflicts(false));
+            return Ok(SavesPass::without_conflicts(false, settled));
         }
     };
     let sync = SaveSync {
@@ -2435,12 +2490,13 @@ fn sync_saves(
     for game in &games {
         let name = ("game", game.name.as_str());
         if listing.unknown_files.contains(&game.file_id) {
-            let key = match game.leaving {
+            let key = match removing.contains(&game.game_id) {
                 true => Key::SaveFileGoneLeaving,
                 false => Key::SaveFileGone,
             };
             pocket_sync.log(&strings.fill(key, &[name]));
             counted.left += 1;
+            settled.insert(game.game_id);
             continue;
         }
         let outcome = match saves::sync_save(&sync, pocket_sync, &listing, game) {
@@ -2459,9 +2515,14 @@ fn sync_saves(
         log_synced(strings, game, &outcome.synced, pocket_sync);
         counted.add(&outcome.synced);
         let record = outcome.record;
-        if let Synced::Conflict(conflict) = outcome.synced {
-            conflicted.insert(game.game_id);
-            conflicts.push_back(*conflict);
+        match outcome.synced {
+            Synced::Conflict(conflict) => {
+                conflicted.insert(game.game_id);
+                conflicts.push_back(*conflict);
+            }
+            _ => {
+                settled.insert(game.game_id);
+            }
         }
         if !keep_record(run, manifest, on_card, game.game_id, record, pocket_sync) {
             go_on = false;
@@ -2488,6 +2549,7 @@ fn sync_saves(
     Ok(SavesPass {
         conflicts,
         conflicted,
+        settled,
         go_on,
     })
 }
@@ -5037,7 +5099,6 @@ mod tests {
                 path: AssetPath::new(path).unwrap(),
                 file_id,
                 record: manifest.game(game_id).unwrap().save().cloned(),
-                leaving: false,
             },
             sides: saves::Conflict {
                 pocket: Change::Deleted,
@@ -5314,9 +5375,8 @@ mod tests {
         let romm_progress = crate::hash::md5(b"romm progress");
         let current = snapshot_json(1004, Some(&romm_progress));
         let mut pocket_sync = romm_without_tetris(current, "[]", 200);
-        let pin = "https://romm.example.com/api/snapshots/1004";
         let pinned = snapshot_json(1004, Some(&romm_progress)).to_string();
-        pocket_sync.respond("PATCH", pin, 200, pinned);
+        pocket_sync.respond("PATCH", PIN_1004, 200, pinned);
         let more = crate::hash::md5(b"more progress");
         let answer = snapshot_json(1005, Some(&more)).to_string();
         pocket_sync.respond("POST", SNAPSHOTS, 201, answer);
@@ -5333,26 +5393,90 @@ mod tests {
     }
 
     #[test]
-    fn a_save_deleted_on_the_pocket_comes_back_when_its_game_is_added_back() {
-        let root = signed_in_card();
-        install_core(&root, "gb", &["gb"]);
-        // This Pocket's ID, so its Pocket channel's label is `analogue-pocket-6f1c5d0e`.
+    fn a_leaving_game_whose_last_save_sync_fails_stays_on_the_pocket_for_now() {
+        let root = card_with_tetris_save("more progress");
+        let current = snapshot_json(991, Some(PROGRESS_MD5));
+        let mut pocket_sync = romm_without_tetris(current, "[]", 200);
+        pocket_sync.respond("POST", SNAPSHOTS, 500, test_error_response("x"));
+        let question = play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
+        assert_eq!(question, ui::menu(&english()), "{:#?}", pocket_sync.lines);
+        assert!(root.path().join(TETRIS_PATH).exists());
+        assert!(tetris_record(&root).is_object());
+        let held = english().fill(Key::GameHeldUnsynced, &[("game", "Tetris")]);
+        assert_logged(&pocket_sync.lines, &held);
+    }
+
+    #[test]
+    fn a_game_held_on_the_pocket_keeps_its_path_from_a_new_game() {
+        let root = card_with_tetris_save("more progress");
+        let mut pocket_sync = romm_at(HOST);
+        pocket_sync.respond("GET", COLLECTION_URL, 200, POCKET_COLLECTION);
+        // Tetris left the collection, and a new dump of it, another game in RomM whose file has
+        // Tetris's name, came in.
+        let games = r#"{"items": [{"id": 13, "name": "Tetris (new dump)", "platform_slug": "gb",
+            "is_physical": false, "missing_from_fs": false, "files": [
+            {"id": 33, "file_name": "Tetris (World).gb", "file_size_bytes": 15,
+             "md5_hash": "d9bc4267452b61761144c7c847c9ab22", "category": null,
+             "archive_members": null}
+        ]}]}"#;
+        pocket_sync.respond("GET", GAMES, 200, games);
+        pocket_sync.respond("GET", CONFIG, 200, REGION_CONFIG);
+        pocket_sync.respond("GET", TETRIS_CHANNELS, 200, "[]");
+        let current = snapshot_json(1004, Some(&crate::hash::md5(b"romm progress")));
+        let recorded = json!([tetris_channel(31, Some(current))]);
+        pocket_sync.respond("GET", &recorded_channel_url(), 200, recorded.to_string());
+        let answers = ["Connect", "Sync now", "Skip for now"];
+        let question = play(&root, &mut pocket_sync, &answers);
+        assert_eq!(question, ui::menu(&english()), "{:#?}", pocket_sync.lines);
+        let held = [
+            ("game", "Tetris (new dump)"),
+            ("held", "Tetris"),
+            ("path", TETRIS_PATH),
+        ];
+        let taken = english().fill(Key::HeldPathTaken, &held);
+        assert_logged(&pocket_sync.lines, &taken);
+        assert!(
+            !pocket_sync
+                .sent
+                .iter()
+                .any(|sent| sent.url.contains("/roms/13/"))
+        );
+        let on_pocket = fs::read(root.path().join(TETRIS_PATH)).unwrap();
+        assert_eq!(on_pocket, TETRIS_ON_POCKET);
+        let manifest = test_json::read(&manifest_file(&root, ""));
+        assert!(manifest["games"].get("13").is_none(), "{manifest}");
+    }
+
+    #[test]
+    fn a_save_deleted_on_the_pocket_comes_back_when_its_game_is_removed_and_added_back() {
+        // Deleted on the Pocket, with RomM's copy unchanged.
+        let root = card_with_tetris_recorded(|game| {
+            game["save"] = tetris_save_record(TETRIS_SAVE_PATH, 31);
+        });
+        let current = snapshot_json(991, Some(PROGRESS_MD5));
+        let mut pocket_sync = romm_without_tetris(current.clone(), "[]", 200);
+        let question = play(&root, &mut pocket_sync, &["Connect", "Sync now", "Sync"]);
+        assert_eq!(question, ui::menu(&english()), "{:#?}", pocket_sync.lines);
+        // The last sync leaves the deletion as it is, and the record goes with the game.
+        assert!(!root.path().join(TETRIS_SAVE_PATH).exists());
+        let manifest = test_json::read(&manifest_file(&root, ""));
+        assert!(manifest["games"].get("12").is_none(), "{manifest}");
+        // Back in the collection, Tetris finds RomM's copy as a save never synced, in the Pocket
+        // channel labelled `analogue-pocket-6f1c5d0e` after this Pocket's ID.
         let device = json!({"schema": 1, "pocket_id": "6f1c5d0e-2b7a-4c1e-9a3d-0e5f8b2c4d71",
             "last_synced_at": null});
         test_json::write(&test_json::file(&root, "device.json"), &device);
-        let romm_progress = crate::hash::md5(b"romm progress");
-        let current = snapshot_json(1004, Some(&romm_progress));
         let listed = json!([tetris_channel(31, Some(current.clone()))]).to_string();
         let mut pocket_sync = romm_with_tetris_save(current.clone(), &listed, 200);
-        let content = "https://romm.example.com/api/saves/1104/content";
-        pocket_sync.respond("GET", content, 200, "romm progress");
-        let hold = "https://romm.example.com/api/snapshots/1004?hold=true";
+        let content = "https://romm.example.com/api/saves/1091/content";
+        pocket_sync.respond("GET", content, 200, "progress");
+        let hold = "https://romm.example.com/api/snapshots/991?hold=true";
         pocket_sync.respond("GET", hold, 200, current.to_string());
         let question = synced_with(&root, &mut pocket_sync);
         assert_eq!(question, ui::menu(&english()), "{:#?}", pocket_sync.lines);
         let save = fs::read_to_string(root.path().join(TETRIS_SAVE_PATH)).unwrap();
-        assert_eq!(save, "romm progress");
-        assert_eq!(tetris_record(&root)["save"]["romm_snapshot_id"], 1004);
+        assert_eq!(save, "progress");
+        assert_eq!(tetris_record(&root)["save"]["romm_snapshot_id"], 991);
     }
 
     #[test]
