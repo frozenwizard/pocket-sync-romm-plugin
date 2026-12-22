@@ -1,6 +1,7 @@
 //! Talking to the RomM server. See Architecture.md, section 8, and docs/research/romm-api.md.
 
 pub mod pairing;
+pub mod snapshots;
 
 use std::fmt;
 
@@ -134,14 +135,16 @@ impl From<RequestError> for DeleteDeviceError {
     }
 }
 
-/// Why RomM didn't give the collections, games, firmware, systems or file asked for.
+/// Why RomM didn't give the collections, games, firmware, systems, file or saves asked for, or take a
+/// save.
 #[derive(Debug, PartialEq)]
 pub enum ListError {
     /// RomM doesn't accept the token (expired, revoked, its device deleted, or from another
     /// server).
     Rejected,
     /// The token works, but pairing didn't grant the permission asked for: `collections.read`,
-    /// `roms.read`, `firmware.read` or `platforms.read`.
+    /// `roms.read`, `firmware.read`, `platforms.read`, or for saves `assets.read` or
+    /// `assets.write`.
     NotAllowed,
     Request(RequestError),
 }
@@ -641,7 +644,7 @@ pub fn download_piece(
     }
 }
 
-/// Sends `request` for a list and reads its JSON body.
+/// Sends `request` and reads its JSON body: a list, or one item, such as a collection.
 fn get_list<T: DeserializeOwned>(
     pocket_sync: &mut impl PocketSync,
     request: &Request,
@@ -649,9 +652,16 @@ fn get_list<T: DeserializeOwned>(
     let response = send(pocket_sync, request)?;
     match response.status {
         200 => Ok(parse(&response)?),
-        401 => Err(ListError::Rejected),
-        403 => Err(ListError::NotAllowed),
-        status => Err(RequestError::Unexpected(status).into()),
+        status => Err(refused(status)),
+    }
+}
+
+/// Why RomM refused a request, from an answer's `status` that isn't one the call expects.
+fn refused(status: u16) -> ListError {
+    match status {
+        401 => ListError::Rejected,
+        403 => ListError::NotAllowed,
+        status => RequestError::Unexpected(status).into(),
     }
 }
 
