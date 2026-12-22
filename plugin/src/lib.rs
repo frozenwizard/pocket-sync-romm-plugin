@@ -13,6 +13,7 @@ mod repair;
 mod romm;
 mod saves;
 mod staging;
+mod store;
 mod transfer;
 mod ui;
 
