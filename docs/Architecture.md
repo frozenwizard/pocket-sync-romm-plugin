@@ -573,8 +573,10 @@ Each side is compared with the last-synced state in the manifest's save record. 
 
 Something at the save path that isn't a file, such as a folder or a link, isn't a save. It's never read or replaced: the game's save is skipped, and the log says so.
 
+Only a Pocket save counts on RomM's side: a single file in the Pocket's own format (`SINGLE`, `native`) from `analogue-pocket`, as the plugin pushes them. Another client given the Pocket channel, such as a libretro emulator, can make a current save of another kind, which the Pocket's cores can't read. It's never compared or copied to the Pocket: the game's save is skipped, and the log says so, until a Pocket save is current again (restored in RomM, for example).
+
 **RomM's side** (the Pocket channel's current snapshot):
-- **same:** it's the recorded snapshot (`romm_snapshot_id`);
+- **same:** it's the recorded snapshot (`romm_snapshot_id`), or a newer one holding the recorded save (`romm_content_hash`), as restoring that snapshot in RomM makes;
 - **newer:** another snapshot is current, and it has a save;
 - **deleted:** there's a save record, but the Pocket channel is gone or its current has no save;
 - **new:** a Pocket channel whose current has a save, but no save record;
@@ -595,7 +597,7 @@ Something at the save path that isn't a file, such as a folder or a link, isn't 
 | new | new | **ask** (save conflict) |
 | none | none | nothing |
 
-- **Identical contents are never a conflict.** Whenever RomM's current save has the card file's MD5, the plugin records that snapshot as the one the Pocket holds (`hold=true`) and goes on, whatever the table says. That covers the same save on both sides, and a run cut off after an upload, before the manifest was written.
+- **Identical contents are never a conflict.** Whenever RomM's current save has the card file's MD5, the plugin records that snapshot as the one the Pocket holds (`hold=true`) and goes on, whatever the table says, unless neither side changed: the record already says so. That covers the same save on both sides, and a run cut off after an upload, before the manifest was written.
 - RomM's copy only changes when someone pushes, restores or deletes a save there by hand. Restoring an older snapshot in RomM makes a new one, which the Pocket takes as newer.
 - **A save deleted on the Pocket stays deleted.** Its record stays in the manifest with no card file. RomM's copy comes back in two ways: RomM's copy changes (asked, since both sides changed), or the game is removed and later added back ([10.6](#106-removed-games)). If the Pocket writes a new save for the game, that one is "changed" and is uploaded. A **Restore deleted saves** option is planned for later ([section 18](#18-milestones)).
 - **A save deleted in RomM is deleted on the Pocket too,** after a backup to `host/backups/`, unless the Pocket's copy also changed, which makes it a save conflict.
