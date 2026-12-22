@@ -288,7 +288,7 @@
     "save_not_synced": "Couldn't sync {game}'s save:",
     "save_not_backed_up": "Couldn't back up {game}'s save on this computer, so it's left as it is on the Pocket:",
     "save_not_recorded": "Couldn't save romm-sync/manifest.json on the card, so it doesn't record the save just synced, and no more saves are synced in this sync. The next sync records it:",
-    "saves_synced": "Saves uploaded to RomM: {uploaded}, copied from RomM: {downloaded}, deleted from the Pocket: {deleted}, save conflicts: {conflicts}, left as they are: {left} (games: {count})"
+    "saves_synced": "Saves uploaded to RomM: {uploaded}, copied from RomM: {downloaded}, deleted from the Pocket: {deleted}, save conflicts: {conflicts}, couldn't be synced: {not_synced} (games: {count})"
   },
   "save_conflict": {
     "query": "{game}'s save changed on the Pocket and in RomM since the last sync. Pocket: {pocket}. RomM: {romm}. The copy you don't choose is kept too: in RomM, or backed up on this computer.",
