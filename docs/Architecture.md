@@ -772,7 +772,7 @@ Cases worth a test each:
 
 ## 17. Build and release
 
-- **Toolchain:** stable Rust, `rustup target add wasm32-wasip1`, `extism-pdk`. Release builds use `cargo build --release --target wasm32-wasip1`.
+- **Toolchain:** stable Rust, `rustup target add wasm32-wasip1`, `extism-pdk`. Release builds use `cargo build --locked -p plugin --release --target wasm32-wasip1`.
 - **Pure Rust only:** every dependency has to build for `wasm32-wasip1`, e.g. a zip reader with a pure-Rust deflate, and an MD5 crate.
 - **`plugin.json`:**
 
@@ -788,12 +788,12 @@ Cases worth a test each:
   The `logo_url` comes with a logo; until then it's left out.
 
 - **Release:**
-  - A GitHub release with `plugin.wasm` and `plugin.json` attached.
+  - A GitHub release tagged `v` and `plugin/Cargo.toml`'s version, with `plugin.wasm`, `plugin.json`, `SHA256SUMS` and a build provenance attestation.
   - Pocket Sync installs and updates from the latest release, and records its tag as the version. GitHub's latest release is never a draft or a pre-release, so Pocket Sync doesn't see those.
   - The plugin's ID in Pocket Sync is `<owner>-pocket-sync-romm-plugin`, which also names its `host/` folder. Renaming the repo makes it a different plugin and strands every user's save backups in `host/`, so the name is fixed.
 - **CI:**
-  - `.github/workflows/ci.yml` runs format, Clippy for both targets, the unit tests and the `wasm32-wasip1` build on every pull request and every push to `main`;
-  - `.github/workflows/add_to_release.yml` builds and attaches the release files when a release is published;
+  - `.github/workflows/ci.yml` runs format, Clippy for both targets, the unit tests and the `wasm32-wasip1` build on every pull request, every push to `main`, and before a release is built;
+  - `.github/workflows/add_to_release.yml`, when a release is published, checks that the tag matches the version, runs `ci.yml`'s checks, then builds and attaches the release files;
   - later: the `demo_host` flow tests.
 
 ## 18. Milestones

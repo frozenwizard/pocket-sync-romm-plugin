@@ -1,37 +1,98 @@
 name: Add to release
 
+# Checks the release's tag and code, builds the plugin, then adds plugin.wasm, plugin.json and
+# their checksums to the release, with a build provenance attestation.
 on:
   release:
     types: [published]
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
-  build:
-    name: Build & Release Plugin
+  version:
+    name: Tag matches version
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
-
-      - run: rustup target add wasm32-wasip1
-
-      - uses: actions/cache@v6
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          persist-credentials: false
 
-      - run: cargo test
-
-      - run: cargo build -p plugin --target wasm32-wasip1 --release
-
-      - name: "Add WASM & JSON to release"
+      # The tag comes from whoever published the release, so it reaches the script through env,
+      # never written into it with ${{ }}.
+      - env:
+          TAG: ${{ github.event.release.tag_name }}
         run: |
-          gh release upload ${{github.event.release.tag_name}} ./target/wasm32-wasip1/release/plugin.wasm --clobber
-          gh release upload ${{github.event.release.tag_name}} ./target/wasm32-wasip1/release/plugin.json --clobber
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("plugin/Cargo.toml", "rb"))["package"]["version"])')
+          if [[ $TAG != "v$version" ]]; then
+            echo "::error::The tag $TAG doesn't match plugin/Cargo.toml's version $version. Tag the release v$version, or change the version."
+            exit 1
+          fi
+
+  check:
+    name: Check
+    needs: version
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  # The build runs crates' build scripts and macros, so it gets no permission to sign or upload
+  # anything: a crate that's been tampered with can't sign its own file as this repo's release.
+  build:
+    name: Build
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-wasip1
+
+      # No cache: what's released is built from the tagged code alone, so nothing a cache holds can
+      # end up in it.
+      - run: cargo build --locked -p plugin --release --target wasm32-wasip1
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: plugin
+          path: |
+            target/wasm32-wasip1/release/plugin.wasm
+            target/wasm32-wasip1/release/plugin.json
+          if-no-files-found: error
+          retention-days: 1
+
+  # Signs and uploads the build's files, and runs no cargo.
+  release:
+    name: Add to release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # to add the files to the release
+      id-token: write # to sign the attestation
+      attestations: write # to store it
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: plugin
+          path: plugin
+
+      - working-directory: plugin
+        run: sha256sum plugin.wasm plugin.json > SHA256SUMS
+
+      # A build provenance attestation, which gh attestation verify checks a download against.
+      - uses: actions/attest@v4
+        with:
+          subject-path: |
+            plugin/plugin.wasm
+            plugin/plugin.json
+
+      - working-directory: plugin
         env:
-          GITHUB_TOKEN: ${{ github.TOKEN }}
-        shell: bash
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" plugin.wasm plugin.json SHA256SUMS --clobber
