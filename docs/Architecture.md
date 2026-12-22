@@ -168,17 +168,17 @@ Taking a game out of the Pocket collection removes it on the next sync, after th
 
 ### 5.4 Save conflicts
 
-A save conflict is asked only when both the Pocket's copy and RomM's copy changed since the last sync. One question per game, with the facts in the question:
+A save conflict is asked only when both the Pocket's copy and RomM's copy changed since the last sync. One question per game, named `save-conflict:<game ID>`, with the facts in the question:
 
 ```
-Metroid Fusion (USA)
-Pocket:  changed since the last sync (32 KB)
-RomM:    changed since the last sync, 2026-11-17 21:40
+Metroid Fusion (USA)'s save changed on the Pocket and in RomM since the last sync.
+Pocket: changed (32 KB). RomM: changed 2026-11-17 21:40 UTC. The copy you don't choose is
+kept too: in RomM, or backed up on this computer.
 [Keep Pocket's] [Use RomM's] [Skip for now]
 [Keep Pocket's for all the rest] [Use RomM's for all the rest]
 ```
 
-Whichever copy isn't chosen is kept ([10.5](#105-conflicts-and-keeping-the-other-copy)). **Skip for now** leaves both untouched and asks again next sync. A deletion on either side counts as a change and is described in the question.
+Whichever copy isn't chosen is kept ([10.5](#105-conflicts-and-keeping-the-other-copy)). **Skip for now** leaves both untouched and asks again next sync. A deletion on either side counts as a change and is described in the question, as is a save never synced. The question is one paragraph, since Pocket Sync's questions don't take line breaks. RomM's time is shown in UTC, as RomM writes it; a time RomM wrote otherwise is shown as written. A save's size counts 1024 bytes a KB, since saves are powers of two. An answer that isn't one of the buttons shown gets the same question again. Before acting on an answer, the log names the server, since the question may have waited a long while. A conflict left unasked because saves stopped syncing is named in the log. The buttons for all the rest are there only when more conflicts follow, and answer this one and every one left in that part of the sync (before the transfer, or the new games' after it). The conflicts are asked once the other saves are synced; leaving the questions (Kill) drops the ones left, and the next sync asks again.
 
 ### 5.5 Options and Settings
 
@@ -604,7 +604,7 @@ Only a Pocket save counts on RomM's side: a single file in its emulator's own fo
 - **A save deleted in RomM is deleted on the Pocket too,** after a backup to `host/backups/`, unless the Pocket's copy also changed, which makes it a save conflict.
 - Saves are small, so hashing them on the card is acceptable.
 
-Built so far: Sync now and Repair sync saves without asking (M4 step 5), before the question about removing games and, for the games they copy or adopt or put another or a changed RomM file of on the Pocket, after the transfer. A save conflict, including a push RomM answers with `409`, is left as it is and logged. Games being removed aren't synced one last time yet.
+Built so far: Sync now and Repair sync saves (M4 steps 5 and 6), before the question about removing games and, for the games they copy or adopt or put another or a changed RomM file of on the Pocket, after the transfer, and ask about each save conflict, a push RomM answers with `409` included ([5.4](#54-save-conflicts)). Games being removed aren't synced one last time yet, so there's no **Hold** either.
 
 ### 10.4 Upload and download details
 
@@ -618,9 +618,10 @@ Built so far: Sync now and Repair sync saves without asking (M4 step 5), before 
 
 The copy not chosen is pinned in RomM, so pruning never drops it ([8.2](#82-save-rules-that-matter)).
 
-- **"Keep Pocket's":** the Pocket's copy is pushed with RomM's current as `expected_current_id`, so it becomes the current, and RomM's copy, now the snapshot before it, is pinned when it has a save. If the Pocket's side is a deletion, nothing is pushed, the save stays deleted, and RomM's current is recorded as the one the Pocket holds.
-- **"Use RomM's":** the Pocket's copy, if there is one, is backed up to `host/backups/` on this computer and pushed on the recorded snapshot, so RomM keeps it as a branch, which is pinned: it isn't stuck on one computer. When the question came from a `409`, that branch is already there, and is pinned. When the Pocket channel itself was deleted in RomM, there's no channel to keep a branch in, and the backup on this computer is the only copy. Then RomM's copy is written to the card, or, if RomM's side is a deletion, the card file is deleted.
+- **"Keep Pocket's":** RomM's copy, the current, is pinned when it has a save, then the Pocket's copy is pushed with it as `expected_current_id`, so it becomes the current. Pinning first means RomM's copy is never left unpinned behind the Pocket's. With the Pocket channel deleted in RomM, the push makes a new one and nothing is pinned. A `409` here means RomM's copy changed again meanwhile: RomM keeps the push as a branch, and the next sync asks again. If the Pocket's side is a deletion, nothing is pushed and the save stays deleted: RomM's copy, which nothing else would keep from pruning, is pinned, and RomM's current is recorded in the manifest as the one the Pocket holds.
+- **"Use RomM's":** RomM's copy is downloaded and checked first, so nothing changes when it's no good. The Pocket's copy, if there is one, is kept in RomM as a branch, pushed on the recorded snapshot (`null` for a save never synced), which is pinned: it isn't stuck on one computer. When the question came from a `409`, that branch is already there, and is pinned. Then the Pocket's copy is backed up to `host/backups/` on this computer: as the save's only copy, never pruned ([7.2](#72-on-the-computer-host)), when RomM couldn't keep it, because the Pocket channel itself was deleted in RomM, the save starts like a zip and can't be pushed, or RomM no longer has the recorded snapshot to build on (`404`, as once more than 10 newer ones were made). Then RomM's copy is written to the card, and recorded as held, or, if RomM's side is a deletion, the card file is deleted and the record dropped. Should RomM take the push as its current, which only a change in RomM meanwhile could make it do, RomM's copy is pinned, the Pocket's stays, and nothing else changes. A failed attempt leaves its pinned branch, and the next sync asks again.
 - **Skip for now:** nothing moves; the question comes back next sync. A game being removed stays on the card until it's answered.
+- An answer given after the Pocket's copy changed since the question (deleted, or put back) does nothing, and the next sync asks again.
 
 ### 10.6 Removed games
 
@@ -682,7 +683,7 @@ Collection ──► a collection, or Use "Analogue Pocket" (made if missing) �
 Menu ──Sync now──► [manifest of another device] ──Choice──► Other device's records
                 └─► [no collection, or RomM no longer has it] ──Choice──► Collection
                 └─► (M6 Claim) ──► Plan ──► Saves ──Choice per conflict──► [removing games] Confirm ──Choice──►
-                    Transfer ──► New-game saves ──► (M6 Report) ──► Finish ──► Menu
+                    Transfer ──► New-game saves ──Choice per conflict──► (M6 Report) ──► Finish ──► Menu
 Confirm ──► Sync ──► Transfer
         └─► Show details ──Choice──► Confirm
         └─► Cancel ──Choice──► Menu
@@ -701,7 +702,7 @@ Menu ──Settings──► Change collection ──Choice──► Collection
 Menu ──Exit──► Exit
 ```
 
-`Kill` (sent while waiting for an answer) returns `Exit`. There's nothing to save: no sync is under way while a question waits, and a sync writes the manifest only when it finishes. Stop during a long call cuts the plugin off with no warning, which [section 13](#13-safety-rules) covers.
+`Kill` (sent while waiting for an answer) returns `Exit`. There's nothing to save: no game is being copied while a question waits, a save change is written to the manifest as it's made, and the sync's other changes are written only when it finishes, so a sync left at a save conflict question or the question before removing games keeps the saves it synced and nothing else. Stop during a long call cuts the plugin off with no warning, which [section 13](#13-safety-rules) covers.
 
 ## 13. Safety rules
 

@@ -9,7 +9,7 @@ use crate::hash;
 use crate::manifest::{Manifest, SaveRecord};
 use crate::pocket_sync::PocketSync;
 use crate::romm::snapshots::{self, Channel, Listing, Push, Pushed, Snapshot};
-use crate::romm::{BaseUrl, ListError, SignIn};
+use crate::romm::{BaseUrl, ListError, RequestError, SignIn};
 use crate::store::{Backup, Backups};
 
 /// How a save that RomM would take for a zip starts: RomM reads bytes as a zip when an archive
@@ -245,17 +245,73 @@ pub enum Synced {
     NotAFile,
     /// RomM's current save in the Pocket channel isn't a Pocket save, so it isn't synced.
     NotPocketSave,
-    /// Both copies changed since the last sync: a save conflict, left as it is.
-    Conflict(Conflict),
-    /// RomM's copy changed after it was read, so RomM kept the upload as a branch, and left its
-    /// current as it is: a save conflict, left as it is.
-    Branched,
+    /// Both copies changed since the last sync: a save conflict to ask about. Nothing changed.
+    Conflict(Box<SaveConflict>),
+    /// Keep Pocket's: the Pocket's copy was uploaded, and is RomM's current now. RomM's copy was
+    /// pinned first, when there was one, so it's kept.
+    KeptPockets { pinned: bool },
+    /// Keep Pocket's, which deleted its copy: the save stays deleted on the Pocket, and RomM's
+    /// current is recorded as the one it holds. RomM keeps its copy, pinned.
+    KeptDeletion,
+    /// Use RomM's: RomM's copy was copied to the Pocket. The Pocket's copy, when it had one, was
+    /// backed up here, and kept in RomM as a pinned branch when its Pocket channel was there.
+    UsedRomms {
+        backup: Option<PathBuf>,
+        pinned: bool,
+    },
+    /// Use RomM's, which deleted its copy: the save was deleted on the Pocket too, after a backup
+    /// here, and kept in RomM as a pinned branch when its Pocket channel was there.
+    UsedRommsDeletion { backup: PathBuf, pinned: bool },
+    /// Keep Pocket's, but RomM's copy changed again meanwhile, so RomM kept the upload as a branch:
+    /// the next sync asks again.
+    ChangedAgain,
+    /// Use RomM's, but RomM took the Pocket's copy as its current, which only a change in RomM
+    /// meanwhile makes it do: the Pocket's copy stays, and RomM's copy is pinned, so both are kept.
+    PocketsBecameCurrent,
+    /// The Pocket's copy changed since the question was asked, so nothing was done: the next sync
+    /// asks again.
+    PocketChanged,
     /// The Pocket's copy starts as a zip does, which RomM takes for a zip, so it can't be uploaded.
     LooksLikeZip,
     /// RomM's copy doesn't match RomM's own MD5 for it, so it isn't copied to the Pocket.
     WrongDownload,
     /// RomM no longer has the save it listed, as when it changed meanwhile.
     GoneFromRomm,
+}
+
+/// A save conflict to ask about, with what answering it needs (Architecture §5.4, §10.5).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SaveConflict {
+    pub game: SaveGame,
+    /// How each copy changed, which the question says.
+    pub sides: Conflict,
+    /// The size of the Pocket's copy, when it has one, which the question says.
+    pub pocket_size: Option<u64>,
+    /// The game's Pocket channel, or `None` when it has none, as when it was deleted in RomM.
+    pub channel_id: Option<String>,
+    /// That channel's current snapshot, RomM's copy, which may hold no save.
+    pub current: Option<Snapshot>,
+    /// The save record about that channel, whose snapshot the Pocket's copy builds on: the game's
+    /// own record, unless that's about a channel on another file.
+    pub channel_record: Option<SaveRecord>,
+    /// The branch RomM kept of the Pocket's copy, when the conflict came from uploading it.
+    pub branch: Option<Snapshot>,
+}
+
+impl SaveConflict {
+    /// RomM's copy: the channel's current snapshot, when it holds a save.
+    pub fn romms_copy(&self) -> Option<&Snapshot> {
+        self.current
+            .as_ref()
+            .filter(|current| current.save.is_some())
+    }
+}
+
+/// Which copy of a save the user kept in a save conflict (Architecture §10.5).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Keep {
+    Pockets,
+    Romms,
 }
 
 /// What a game's save record becomes once its save is synced.
@@ -360,12 +416,34 @@ pub fn sync_save(
         Action::Nothing => Ok(Outcome::keeping(Synced::Nothing)),
         Action::NotAFile => Ok(Outcome::keeping(Synced::NotAFile)),
         Action::NotPocketSave => Ok(Outcome::keeping(Synced::NotPocketSave)),
-        Action::Conflict(conflict) => Ok(Outcome::keeping(Synced::Conflict(conflict))),
+        Action::Conflict(sides) => {
+            let pocket_size = match at_save_path {
+                AtSavePath::File { .. } => Some(sync.card.save_contents(&game.path)?.len() as u64),
+                AtSavePath::Missing | AtSavePath::NotAFile => None,
+            };
+            let conflict = SaveConflict {
+                game: game.clone(),
+                sides,
+                pocket_size,
+                channel_id: channel_id.map(String::from),
+                current: current.cloned(),
+                channel_record: record,
+                branch: None,
+            };
+            Ok(Outcome::keeping(Synced::Conflict(Box::new(conflict))))
+        }
         Action::DropRecord => Ok(Outcome {
             synced: Synced::RecordDropped,
             record: RecordChange::Drop,
         }),
-        Action::Upload => upload(sync, pocket_sync, game, channel_id, current),
+        Action::Upload => upload(
+            sync,
+            pocket_sync,
+            game,
+            record.as_ref(),
+            channel_id,
+            current,
+        ),
         Action::Download => {
             let current = current.expect("a download is of RomM's current snapshot");
             download(sync, pocket_sync, game, &at_save_path, current)
@@ -438,39 +516,107 @@ fn find_channel(
 }
 
 /// Uploads the Pocket's copy of `game`'s save to its Pocket channel `channel_id`, or a new one
-/// with the Pocket's label, building on `current`, the channel's current snapshot.
+/// with the Pocket's label, building on `current`, the channel's current snapshot. A `409` makes a
+/// save conflict, described as `record`, the save record about that channel, says.
 fn upload(
     sync: &SaveSync,
     pocket_sync: &mut impl PocketSync,
     game: &SaveGame,
+    record: Option<&SaveRecord>,
     channel_id: Option<&str>,
     current: Option<&Snapshot>,
 ) -> Result<Outcome, SaveError> {
-    let contents = sync.card.save_contents(&game.path)?;
-    if contents.starts_with(ZIP_START) {
+    let Some((contents, md5)) = card_copy(sync, game)? else {
         return Ok(Outcome::keeping(Synced::LooksLikeZip));
-    }
-    let md5 = hash::md5(&contents);
-    let save_path = game.save_path();
-    let file_name = save_path.rsplit('/').next().unwrap_or(&save_path);
-    let push = Push {
-        rom_file_id: game.file_id,
-        channel_id,
-        label: &sync.label,
-        expected_current_id: current.map(|current| current.id),
-        file_name,
-        save: &contents,
-        md5: &md5,
     };
-    let (synced, snapshot) = match snapshots::push(pocket_sync, sync.base, sync.sign_in, &push)? {
+    let expected = current.map(|current| current.id);
+    let pushed = push_copy(
+        sync,
+        pocket_sync,
+        game,
+        channel_id,
+        expected,
+        &contents,
+        &md5,
+    )?;
+    let (synced, snapshot) = match pushed {
         Pushed::Current(snapshot) => (Synced::Uploaded, snapshot),
         Pushed::AlreadyCurrent(snapshot) => (Synced::AlreadyInRomm, snapshot),
-        Pushed::Branch { .. } => return Ok(Outcome::keeping(Synced::Branched)),
+        // RomM's copy changed after it was read: a save conflict, whose branch is already there.
+        Pushed::Branch { current, branch } => {
+            let has_save = current
+                .as_ref()
+                .is_some_and(|current| current.save.is_some());
+            let sides = match (record, has_save) {
+                (Some(_), true) => Conflict {
+                    pocket: Change::Changed,
+                    romm: Change::Changed,
+                },
+                (Some(_), false) => Conflict {
+                    pocket: Change::Changed,
+                    romm: Change::Deleted,
+                },
+                (None, true) => Conflict {
+                    pocket: Change::New,
+                    romm: Change::New,
+                },
+                (None, false) => Conflict {
+                    pocket: Change::New,
+                    romm: Change::Deleted,
+                },
+            };
+            let conflict = SaveConflict {
+                game: game.clone(),
+                sides,
+                pocket_size: Some(contents.len() as u64),
+                channel_id: channel_id.map(String::from),
+                channel_record: record.cloned(),
+                current,
+                branch: Some(branch),
+            };
+            return Ok(Outcome::keeping(Synced::Conflict(Box::new(conflict))));
+        }
     };
     Ok(Outcome {
         synced,
         record: RecordChange::Set(record_of(game, &md5, &snapshot)),
     })
+}
+
+/// The Pocket's copy of `game`'s save, read from the card, with its MD5. `None` when it starts as a
+/// zip does, which RomM would take for one (docs/research/romm-api.md, gotcha 19), so it can't be
+/// pushed.
+fn card_copy(sync: &SaveSync, game: &SaveGame) -> Result<Option<(Vec<u8>, String)>, SaveError> {
+    let contents = sync.card.save_contents(&game.path)?;
+    if contents.starts_with(ZIP_START) {
+        return Ok(None);
+    }
+    let md5 = hash::md5(&contents);
+    Ok(Some((contents, md5)))
+}
+
+/// Pushes `contents`, the Pocket's copy of `game`'s save with MD5 `md5`, to Pocket channel
+/// `channel_id`, or a new one with the Pocket's label, building on snapshot `expected`.
+fn push_copy(
+    sync: &SaveSync,
+    pocket_sync: &mut impl PocketSync,
+    game: &SaveGame,
+    channel_id: Option<&str>,
+    expected: Option<u64>,
+    contents: &[u8],
+    md5: &str,
+) -> Result<Pushed, ListError> {
+    let save_path = game.save_path();
+    let push = Push {
+        rom_file_id: game.file_id,
+        channel_id,
+        label: &sync.label,
+        expected_current_id: expected,
+        file_name: save_path.rsplit('/').next().unwrap_or(&save_path),
+        save: contents,
+        md5,
+    };
+    snapshots::push(pocket_sync, sync.base, sync.sign_in, &push)
 }
 
 /// Copies `current`'s save, RomM's copy of `game`'s save, to the Pocket, once it's checked and the
@@ -486,29 +632,279 @@ fn download(
     at_save_path: &AtSavePath,
     current: &Snapshot,
 ) -> Result<Outcome, SaveError> {
-    let save = current
-        .save
-        .as_ref()
-        .expect("a download is of a snapshot's save");
-    let downloaded = snapshots::save_contents(pocket_sync, sync.base, sync.sign_in, save.id)?;
-    let Some(contents) = downloaded else {
-        return Ok(Outcome::keeping(Synced::GoneFromRomm));
+    let contents = match fetch(sync, pocket_sync, current)? {
+        Ok(contents) => contents,
+        Err(not_fetched) => return Ok(Outcome::keeping(not_fetched)),
     };
-    let md5 = hash::md5(&contents);
-    if save
-        .content_hash
-        .as_deref()
-        .is_some_and(|hash| !same_md5(hash, &md5))
-    {
-        return Ok(Outcome::keeping(Synced::WrongDownload));
-    }
     let backup = back_up(sync, game, at_save_path)?;
-    let held = snapshots::hold(pocket_sync, sync.base, sync.sign_in, current.id)?;
-    sync.card.write_save(&game.path, &contents)?;
+    let record = put_on_pocket(sync, pocket_sync, game, current, &contents)?;
     Ok(Outcome {
         synced: Synced::Downloaded(backup),
-        record: RecordChange::Set(record_of(game, &md5, &held)),
+        record: RecordChange::Set(record),
     })
+}
+
+/// The bytes of `current`'s save, RomM's copy, checked against RomM's MD5 for it. The inner error
+/// says why there's no copy to put on the Pocket.
+fn fetch(
+    sync: &SaveSync,
+    pocket_sync: &mut impl PocketSync,
+    current: &Snapshot,
+) -> Result<Result<Vec<u8>, Synced>, SaveError> {
+    let save = (current.save.as_ref()).expect("a download is of a snapshot's save");
+    let downloaded = snapshots::save_contents(pocket_sync, sync.base, sync.sign_in, save.id)?;
+    let Some(contents) = downloaded else {
+        return Ok(Err(Synced::GoneFromRomm));
+    };
+    let md5 = hash::md5(&contents);
+    if (save.content_hash.as_deref()).is_some_and(|hash| !same_md5(hash, &md5)) {
+        return Ok(Err(Synced::WrongDownload));
+    }
+    Ok(Ok(contents))
+}
+
+/// Records `current` as the snapshot the Pocket holds (`hold=true`), then writes `contents`, its
+/// save, as `game`'s save on the Pocket, whose copy is backed up already, and returns the save
+/// record to keep. A refused hold leaves the card as it was; a write that fails after leaves RomM's
+/// record of what the Pocket holds ahead, which nothing relies on, since every push names the
+/// snapshot it builds on (Architecture §10.4).
+fn put_on_pocket(
+    sync: &SaveSync,
+    pocket_sync: &mut impl PocketSync,
+    game: &SaveGame,
+    current: &Snapshot,
+    contents: &[u8],
+) -> Result<SaveRecord, SaveError> {
+    let held = snapshots::hold(pocket_sync, sync.base, sync.sign_in, current.id)?;
+    sync.card.write_save(&game.path, contents)?;
+    Ok(record_of(game, &hash::md5(contents), &held))
+}
+
+/// Answers save conflict `conflict` by keeping the copy `keep` says, and keeping the other too
+/// (Architecture §10.5). When the Pocket's copy changed since the question was asked, nothing is
+/// done, and the next sync asks again.
+pub fn resolve(
+    sync: &SaveSync,
+    pocket_sync: &mut impl PocketSync,
+    conflict: &SaveConflict,
+    keep: Keep,
+) -> Result<Outcome, SaveError> {
+    // Read again: what's on the card is what's kept or replaced.
+    let at_save_path = sync.card.read_save(&conflict.game.path)?;
+    let pocket_deleted = conflict.sides.pocket == Change::Deleted;
+    match (at_save_path, keep) {
+        (AtSavePath::NotAFile, _) => Ok(Outcome::keeping(Synced::NotAFile)),
+        (AtSavePath::Missing, _) if !pocket_deleted => Ok(Outcome::keeping(Synced::PocketChanged)),
+        (AtSavePath::File { .. }, _) if pocket_deleted => {
+            Ok(Outcome::keeping(Synced::PocketChanged))
+        }
+        (AtSavePath::Missing, Keep::Pockets) => keep_deletion(sync, pocket_sync, conflict),
+        (AtSavePath::File { .. }, Keep::Pockets) => keep_pockets(sync, pocket_sync, conflict),
+        (at_save_path, Keep::Romms) => use_romms(sync, pocket_sync, conflict, &at_save_path),
+    }
+}
+
+/// Keep Pocket's, whose copy was deleted: nothing is pushed, the save stays deleted, and RomM's
+/// copy, which the Pocket's deletion would otherwise leave to pruning, is pinned. RomM's current is
+/// recorded as the one the Pocket holds, so the next sync doesn't ask again.
+fn keep_deletion(
+    sync: &SaveSync,
+    pocket_sync: &mut impl PocketSync,
+    conflict: &SaveConflict,
+) -> Result<Outcome, SaveError> {
+    let (Some(record), Some(channel_id), Some(current)) = (
+        &conflict.channel_record,
+        &conflict.channel_id,
+        conflict.romms_copy(),
+    ) else {
+        return Ok(Outcome::keeping(Synced::Nothing));
+    };
+    snapshots::pin(pocket_sync, sync.base, sync.sign_in, current.id)?;
+    let content_hash = (current.save.as_ref()).and_then(|save| save.content_hash.clone());
+    let record = SaveRecord {
+        romm_channel_id: channel_id.clone(),
+        romm_snapshot_id: current.id,
+        romm_content_hash: content_hash.unwrap_or_else(|| record.romm_content_hash.clone()),
+        ..record.clone()
+    };
+    Ok(Outcome {
+        synced: Synced::KeptDeletion,
+        record: RecordChange::Set(record),
+    })
+}
+
+/// Keep Pocket's: RomM's copy is pinned, when it has one, so pruning never drops it, then the
+/// Pocket's copy is pushed with RomM's current as the snapshot it builds on, so it becomes the
+/// current.
+fn keep_pockets(
+    sync: &SaveSync,
+    pocket_sync: &mut impl PocketSync,
+    conflict: &SaveConflict,
+) -> Result<Outcome, SaveError> {
+    let game = &conflict.game;
+    let Some((contents, md5)) = card_copy(sync, game)? else {
+        return Ok(Outcome::keeping(Synced::LooksLikeZip));
+    };
+    let romms = conflict.romms_copy();
+    // First, so RomM's copy is never left unpinned behind the Pocket's.
+    if let Some(romms) = romms {
+        snapshots::pin(pocket_sync, sync.base, sync.sign_in, romms.id)?;
+    }
+    let channel_id = conflict.channel_id.as_deref();
+    let expected = conflict.current.as_ref().map(|current| current.id);
+    let snapshot = match push_copy(
+        sync,
+        pocket_sync,
+        game,
+        channel_id,
+        expected,
+        &contents,
+        &md5,
+    )? {
+        Pushed::Current(snapshot) | Pushed::AlreadyCurrent(snapshot) => snapshot,
+        Pushed::Branch { .. } => return Ok(Outcome::keeping(Synced::ChangedAgain)),
+    };
+    Ok(Outcome {
+        synced: Synced::KeptPockets {
+            pinned: romms.is_some(),
+        },
+        record: RecordChange::Set(record_of(game, &md5, &snapshot)),
+    })
+}
+
+/// Use RomM's: RomM's copy is fetched and checked first, so nothing changes when there's no good
+/// copy to use. The Pocket's copy, if there is one, is kept in RomM as a pinned branch, pushed on the
+/// recorded snapshot, or the branch a `409` made already, then backed up on this computer: as the
+/// save's only copy when RomM couldn't keep it, as when its Pocket channel was deleted or the
+/// recorded snapshot pruned. Then RomM's copy is put on the Pocket, or, when RomM's side is a
+/// deletion, the Pocket's copy is deleted.
+fn use_romms(
+    sync: &SaveSync,
+    pocket_sync: &mut impl PocketSync,
+    conflict: &SaveConflict,
+    at_save_path: &AtSavePath,
+) -> Result<Outcome, SaveError> {
+    let game = &conflict.game;
+    let romms = conflict.romms_copy();
+    let fetched = match romms {
+        Some(romms) => match fetch(sync, pocket_sync, romms)? {
+            Ok(contents) => Some(contents),
+            Err(not_fetched) => return Ok(Outcome::keeping(not_fetched)),
+        },
+        None => None,
+    };
+    let pockets = match at_save_path {
+        AtSavePath::File { .. } => Some(sync.card.save_contents(&game.path)?),
+        AtSavePath::Missing | AtSavePath::NotAFile => None,
+    };
+    let mut pinned = false;
+    let mut in_romm = false;
+    if let (Some(contents), Some(channel_id)) = (&pockets, &conflict.channel_id) {
+        let branch = match &conflict.branch {
+            Some(branch) => Some(branch.id),
+            None => match push_branch(sync, pocket_sync, conflict, channel_id, contents)? {
+                Branched::Kept(branch) => Some(branch),
+                Branched::AlreadyInRomm => {
+                    in_romm = true;
+                    None
+                }
+                Branched::NotKept => None,
+                Branched::BecameCurrent => {
+                    if let Some(romms) = romms {
+                        snapshots::pin(pocket_sync, sync.base, sync.sign_in, romms.id)?;
+                    }
+                    return Ok(Outcome::keeping(Synced::PocketsBecameCurrent));
+                }
+            },
+        };
+        if let Some(branch) = branch {
+            snapshots::pin(pocket_sync, sync.base, sync.sign_in, branch)?;
+            pinned = true;
+        }
+    }
+    let backup = match &pockets {
+        Some(contents) => {
+            let backup = match pinned || in_romm {
+                true => Backup::Copy,
+                false => Backup::OnlyCopy,
+            };
+            let time = (sync.now)();
+            let backed_up = sync
+                .backups
+                .back_up(sync.pocket, &game.path, contents, &time, backup);
+            Some(backed_up.map_err(SaveError::Backup)?)
+        }
+        None => None,
+    };
+    match (romms, fetched) {
+        (Some(romms), Some(contents)) => {
+            let record = put_on_pocket(sync, pocket_sync, game, romms, &contents)?;
+            Ok(Outcome {
+                synced: Synced::UsedRomms { backup, pinned },
+                record: RecordChange::Set(record),
+            })
+        }
+        _ => match backup {
+            Some(backup) => {
+                sync.card.delete_save(&game.path)?;
+                Ok(Outcome {
+                    synced: Synced::UsedRommsDeletion { backup, pinned },
+                    record: RecordChange::Drop,
+                })
+            }
+            None => Ok(Outcome {
+                synced: Synced::RecordDropped,
+                record: RecordChange::Drop,
+            }),
+        },
+    }
+}
+
+/// What became of the Pocket's copy pushed as a branch (`push_branch`).
+enum Branched {
+    /// RomM kept it as this branch.
+    Kept(u64),
+    /// RomM's current already holds it, or one RomM counts as the same.
+    AlreadyInRomm,
+    /// RomM couldn't keep it: it starts like a zip, or the recorded snapshot it builds on was
+    /// pruned (`404`).
+    NotKept,
+    /// RomM took it as its current, which only a change in RomM meanwhile makes it do.
+    BecameCurrent,
+}
+
+/// Pushes `contents`, the Pocket's copy of `conflict`'s save, to Pocket channel `channel_id` on the
+/// recorded snapshot (`null` for a save never synced), which isn't the current, so RomM keeps it as
+/// a branch.
+fn push_branch(
+    sync: &SaveSync,
+    pocket_sync: &mut impl PocketSync,
+    conflict: &SaveConflict,
+    channel_id: &str,
+    contents: &[u8],
+) -> Result<Branched, SaveError> {
+    if contents.starts_with(ZIP_START) {
+        return Ok(Branched::NotKept);
+    }
+    let md5 = hash::md5(contents);
+    let expected = (conflict.channel_record.as_ref()).map(|record| record.romm_snapshot_id);
+    let game = &conflict.game;
+    match push_copy(
+        sync,
+        pocket_sync,
+        game,
+        Some(channel_id),
+        expected,
+        contents,
+        &md5,
+    ) {
+        Ok(Pushed::Branch { branch, .. }) => Ok(Branched::Kept(branch.id)),
+        Ok(Pushed::AlreadyCurrent(_)) => Ok(Branched::AlreadyInRomm),
+        Ok(Pushed::Current(_)) => Ok(Branched::BecameCurrent),
+        // RomM can't see the snapshot it builds on: pruned, as past the newest 10.
+        Err(ListError::Request(RequestError::Unexpected(404))) => Ok(Branched::NotKept),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Backs up the Pocket's copy of `game`'s save, when `at_save_path` says there is one, before save
@@ -1149,11 +1545,21 @@ mod tests {
                 Some((5, Some("x"))),
             );
             let outcome = pocket.sync_save(&mut pocket_sync, Some(record()), vec![on_file]);
-            let conflict = Conflict {
+            let Ok(Outcome {
+                synced: Synced::Conflict(conflict),
+                record: RecordChange::Keep,
+            }) = outcome
+            else {
+                panic!("{outcome:?}");
+            };
+            let sides = Conflict {
                 pocket: Change::New,
                 romm: Change::New,
             };
-            assert_eq!(outcome, Ok(Outcome::keeping(Synced::Conflict(conflict))));
+            assert_eq!(conflict.sides, sides);
+            assert_eq!(conflict.channel_record, None);
+            assert_eq!(conflict.channel_id.as_deref(), Some("new"));
+            assert_eq!(conflict.pocket_size, Some(3));
         }
 
         #[test]
@@ -1175,7 +1581,7 @@ mod tests {
         }
 
         #[test]
-        fn an_upload_over_a_current_that_changed_meanwhile_is_left_as_a_conflict() {
+        fn an_upload_over_a_current_that_changed_meanwhile_is_a_conflict_with_its_branch() {
             let pocket = Pocket::new();
             pocket.put_save(b"new");
             let mut pocket_sync = FakePocketSync::default();
@@ -1187,7 +1593,20 @@ mod tests {
             pocket_sync.respond("POST", SNAPSHOTS, 409, branch.to_string());
             let channels = vec![pocket_channel(991, &hash::md5(b"old"))];
             let outcome = pocket.sync_save(&mut pocket_sync, Some(record()), channels);
-            assert_eq!(outcome, Ok(Outcome::keeping(Synced::Branched)));
+            let Ok(Outcome {
+                synced: Synced::Conflict(conflict),
+                record: RecordChange::Keep,
+            }) = outcome
+            else {
+                panic!("{outcome:?}");
+            };
+            let sides = Conflict {
+                pocket: Change::Changed,
+                romm: Change::Changed,
+            };
+            assert_eq!(conflict.sides, sides);
+            assert_eq!(conflict.branch.map(|branch| branch.id), Some(1004));
+            assert_eq!(conflict.current.map(|current| current.id), Some(1003));
         }
 
         #[test]
@@ -1213,6 +1632,288 @@ mod tests {
             let outcome = pocket.sync_save(&mut pocket_sync, Some(record()), Vec::new());
             assert!(matches!(outcome, Err(SaveError::Backup(_))), "{outcome:?}");
             assert_eq!(pocket.save(), Some(b"old".to_vec()));
+        }
+
+        /// Metroid Fusion's save conflict, how `sides` says, with RomM's channel `channel_id`, its
+        /// current snapshot `current`, and the branch `branch` a push made.
+        fn conflict(
+            sides: Conflict,
+            channel_id: Option<&str>,
+            current: Option<Snapshot>,
+            branch: Option<Snapshot>,
+        ) -> SaveConflict {
+            SaveConflict {
+                game: SaveGame {
+                    game_id: 1234,
+                    name: "Metroid Fusion".into(),
+                    path: AssetPath::new(GAME).unwrap(),
+                    file_id: 5678,
+                    record: Some(record()),
+                },
+                sides,
+                pocket_size: Some(3),
+                channel_id: channel_id.map(String::from),
+                current,
+                channel_record: Some(record()),
+                branch,
+            }
+        }
+
+        fn snapshot(id: u64, md5: Option<&str>) -> Snapshot {
+            json::from_value(snapshot_json(id, CHANNEL, md5)).unwrap()
+        }
+
+        const BOTH_CHANGED: Conflict = Conflict {
+            pocket: Change::Changed,
+            romm: Change::Changed,
+        };
+
+        const DELETED_IN_ROMM: Conflict = Conflict {
+            pocket: Change::Changed,
+            romm: Change::Deleted,
+        };
+
+        #[test]
+        fn use_romms_pins_the_branch_a_conflicting_upload_made_without_pushing_again() {
+            let pocket = Pocket::new();
+            pocket.put_save(b"new");
+            let mut pocket_sync = FakePocketSync::default();
+            let content = "https://romm.example.com/api/saves/1103/content";
+            pocket_sync.respond("GET", content, 200, "romm");
+            let branch = snapshot(1004, Some(&hash::md5(b"new")));
+            let pin = "https://romm.example.com/api/snapshots/1004";
+            pocket_sync.respond(
+                "PATCH",
+                pin,
+                200,
+                snapshot_json(1004, CHANNEL, None).to_string(),
+            );
+            let hold = "https://romm.example.com/api/snapshots/1003?hold=true";
+            let held = snapshot_json(1003, CHANNEL, Some(&hash::md5(b"romm")));
+            pocket_sync.respond("GET", hold, 200, held.to_string());
+            let current = Some(snapshot(1003, Some(&hash::md5(b"romm"))));
+            let conflict = conflict(BOTH_CHANGED, Some(CHANNEL), current, Some(branch));
+            let outcome = resolve(&pocket.sync(), &mut pocket_sync, &conflict, Keep::Romms);
+            let outcome = outcome.unwrap();
+            assert!(
+                matches!(
+                    outcome.synced,
+                    Synced::UsedRomms {
+                        backup: Some(_),
+                        pinned: true
+                    }
+                ),
+                "{outcome:?}"
+            );
+            assert_eq!(
+                outcome.record,
+                RecordChange::Set(synced(b"romm", CHANNEL, 1003))
+            );
+            assert!(pocket_sync.sent.iter().all(|sent| sent.method != "POST"));
+            assert_eq!(pocket.save(), Some(b"romm".to_vec()));
+        }
+
+        #[test]
+        fn use_romms_with_its_pocket_channel_deleted_keeps_only_the_backup() {
+            let pocket = Pocket::new();
+            pocket.put_save(b"new");
+            let mut pocket_sync = FakePocketSync::default();
+            let conflict = conflict(DELETED_IN_ROMM, None, None, None);
+            let outcome = resolve(&pocket.sync(), &mut pocket_sync, &conflict, Keep::Romms);
+            let outcome = outcome.unwrap();
+            assert!(
+                matches!(
+                    outcome.synced,
+                    Synced::UsedRommsDeletion { pinned: false, .. }
+                ),
+                "{outcome:?}"
+            );
+            assert_eq!(outcome.record, RecordChange::Drop);
+            assert!(pocket_sync.sent.is_empty());
+            assert_eq!(pocket.save(), None);
+            assert_eq!(pocket.backups(), [b"new".to_vec()]);
+        }
+
+        #[test]
+        fn use_romms_of_a_save_deleted_in_romm_deletes_it_after_keeping_it_as_a_pinned_branch() {
+            let pocket = Pocket::new();
+            pocket.put_save(b"new");
+            let mut pocket_sync = FakePocketSync::default();
+            let branch = json!({
+                "current": snapshot_json(1003, CHANNEL, None),
+                "branch": snapshot_json(1004, CHANNEL, Some(&hash::md5(b"new"))),
+                "reason": "moved"
+            });
+            pocket_sync.respond("POST", SNAPSHOTS, 409, branch.to_string());
+            let pin = "https://romm.example.com/api/snapshots/1004";
+            pocket_sync.respond("PATCH", pin, 200, branch["branch"].to_string());
+            let emptied = Some(snapshot(1003, None));
+            let conflict = conflict(DELETED_IN_ROMM, Some(CHANNEL), emptied, None);
+            let outcome = resolve(&pocket.sync(), &mut pocket_sync, &conflict, Keep::Romms);
+            let outcome = outcome.unwrap();
+            assert!(
+                matches!(
+                    outcome.synced,
+                    Synced::UsedRommsDeletion { pinned: true, .. }
+                ),
+                "{outcome:?}"
+            );
+            assert_eq!(pushed_manifest(&pocket_sync)["expected_current_id"], 991);
+            assert_eq!(pocket.save(), None);
+            assert_eq!(pocket.backups(), [b"new".to_vec()]);
+        }
+
+        #[test]
+        fn keep_pockets_with_its_pocket_channel_deleted_makes_a_new_one_and_pins_nothing() {
+            let pocket = Pocket::new();
+            pocket.put_save(b"new");
+            let mut pocket_sync = FakePocketSync::default();
+            let made = "0194c7a1-5b2d-7e3f-8a4b-6c5d7e8f9a0b";
+            let answer = snapshot_json(1, made, Some(&hash::md5(b"new")));
+            pocket_sync.respond("POST", SNAPSHOTS, 201, answer.to_string());
+            let conflict = conflict(DELETED_IN_ROMM, None, None, None);
+            let outcome = resolve(&pocket.sync(), &mut pocket_sync, &conflict, Keep::Pockets);
+            let expected = Outcome {
+                synced: Synced::KeptPockets { pinned: false },
+                record: RecordChange::Set(synced(b"new", made, 1)),
+            };
+            assert_eq!(outcome, Ok(expected));
+            let manifest = pushed_manifest(&pocket_sync);
+            assert_eq!(manifest.get("channel_id"), None);
+            assert_eq!(manifest["expected_current_id"], Value::Null);
+            assert!(pocket_sync.sent.iter().all(|sent| sent.method != "PATCH"));
+        }
+
+        #[test]
+        fn use_romms_over_a_pruned_recorded_snapshot_keeps_the_pockets_copy_as_the_only_backup() {
+            let pocket = Pocket::new();
+            pocket.put_save(b"new");
+            let mut pocket_sync = FakePocketSync::default();
+            let content = "https://romm.example.com/api/saves/1103/content";
+            pocket_sync.respond("GET", content, 200, "romm");
+            // RomM can't see snapshot 991 any more, which the push builds on.
+            pocket_sync.respond("POST", SNAPSHOTS, 404, test_error_response("Not found"));
+            let hold = "https://romm.example.com/api/snapshots/1003?hold=true";
+            let held = snapshot_json(1003, CHANNEL, Some(&hash::md5(b"romm")));
+            pocket_sync.respond("GET", hold, 200, held.to_string());
+            let current = Some(snapshot(1003, Some(&hash::md5(b"romm"))));
+            let conflict = conflict(BOTH_CHANGED, Some(CHANNEL), current, None);
+            let outcome = resolve(&pocket.sync(), &mut pocket_sync, &conflict, Keep::Romms);
+            let outcome = outcome.unwrap();
+            let Synced::UsedRomms {
+                backup: Some(backup),
+                pinned: false,
+            } = &outcome.synced
+            else {
+                panic!("{outcome:?}");
+            };
+            assert!(
+                backup.to_string_lossy().ends_with("-only.sav"),
+                "{backup:?}"
+            );
+            assert_eq!(pocket.save(), Some(b"romm".to_vec()));
+            assert!(pocket_sync.sent.iter().all(|sent| sent.method != "PATCH"));
+        }
+
+        #[test]
+        fn use_romms_that_romm_takes_as_its_current_pins_romms_copy_and_changes_nothing() {
+            let pocket = Pocket::new();
+            pocket.put_save(b"new");
+            let mut pocket_sync = FakePocketSync::default();
+            let content = "https://romm.example.com/api/saves/1103/content";
+            pocket_sync.respond("GET", content, 200, "romm");
+            let made_current = snapshot_json(1004, CHANNEL, Some(&hash::md5(b"new")));
+            pocket_sync.respond("POST", SNAPSHOTS, 201, made_current.to_string());
+            let pin = "https://romm.example.com/api/snapshots/1003";
+            pocket_sync.respond(
+                "PATCH",
+                pin,
+                200,
+                snapshot_json(1003, CHANNEL, None).to_string(),
+            );
+            let current = Some(snapshot(1003, Some(&hash::md5(b"romm"))));
+            let conflict = conflict(BOTH_CHANGED, Some(CHANNEL), current, None);
+            let outcome = resolve(&pocket.sync(), &mut pocket_sync, &conflict, Keep::Romms);
+            assert_eq!(outcome, Ok(Outcome::keeping(Synced::PocketsBecameCurrent)));
+            assert!(pocket_sync.sent.iter().any(|sent| sent.url == pin));
+            assert_eq!(pocket.save(), Some(b"new".to_vec()));
+        }
+
+        #[test]
+        fn an_answer_after_the_pockets_copy_changed_does_nothing_and_asks_next_sync() {
+            let pocket = Pocket::new();
+            // The question said the Pocket's copy changed, but it's gone now.
+            let mut pocket_sync = FakePocketSync::default();
+            let current = Some(snapshot(1003, Some(&hash::md5(b"romm"))));
+            let conflict = conflict(BOTH_CHANGED, Some(CHANNEL), current, None);
+            for keep in [Keep::Pockets, Keep::Romms] {
+                let outcome = resolve(&pocket.sync(), &mut pocket_sync, &conflict, keep);
+                assert_eq!(outcome, Ok(Outcome::keeping(Synced::PocketChanged)));
+            }
+            assert!(pocket_sync.sent.is_empty());
+        }
+
+        #[test]
+        fn a_conflicting_upload_on_a_new_file_is_described_as_never_synced() {
+            let pocket = Pocket::new();
+            pocket.put_save(b"new");
+            let mut pocket_sync = FakePocketSync::default();
+            let url = format!("https://romm.example.com/api/channels?channel_id={CHANNEL}");
+            let moved = json!([{"id": CHANNEL, "label": LABEL, "rom_file_id": 9999,
+                "created_at": "2026-11-17T09:00:00+00:00", "current": null}]);
+            pocket_sync.respond("GET", &url, 200, moved.to_string());
+            let branch = json!({
+                "current": snapshot_json(6, "new", Some("x")),
+                "branch": snapshot_json(7, "new", Some(&hash::md5(b"new"))),
+                "reason": "moved"
+            });
+            pocket_sync.respond("POST", SNAPSHOTS, 409, branch.to_string());
+            // A Pocket channel on the game's file, emptied in RomM, so the save is uploaded to it.
+            let on_file = channel(
+                "new",
+                LABEL,
+                5678,
+                "2026-11-18T09:00:00+00:00",
+                Some((5, None)),
+            );
+            let outcome = pocket.sync_save(&mut pocket_sync, Some(record()), vec![on_file]);
+            let Ok(Outcome {
+                synced: Synced::Conflict(conflict),
+                ..
+            }) = outcome
+            else {
+                panic!("{outcome:?}");
+            };
+            let sides = Conflict {
+                pocket: Change::New,
+                romm: Change::New,
+            };
+            assert_eq!(conflict.sides, sides);
+            assert_eq!(conflict.channel_record, None);
+        }
+
+        #[test]
+        fn keep_pockets_over_a_current_that_changed_again_asks_next_sync() {
+            let pocket = Pocket::new();
+            pocket.put_save(b"new");
+            let mut pocket_sync = FakePocketSync::default();
+            let pin = "https://romm.example.com/api/snapshots/1003";
+            pocket_sync.respond(
+                "PATCH",
+                pin,
+                200,
+                snapshot_json(1003, CHANNEL, Some("x")).to_string(),
+            );
+            let branch = json!({
+                "current": snapshot_json(1005, CHANNEL, Some("y")),
+                "branch": snapshot_json(1006, CHANNEL, Some(&hash::md5(b"new"))),
+                "reason": "moved"
+            });
+            pocket_sync.respond("POST", SNAPSHOTS, 409, branch.to_string());
+            let current = Some(snapshot(1003, Some("x")));
+            let conflict = conflict(BOTH_CHANGED, Some(CHANNEL), current, None);
+            let outcome = resolve(&pocket.sync(), &mut pocket_sync, &conflict, Keep::Pockets);
+            assert_eq!(outcome, Ok(Outcome::keeping(Synced::ChangedAgain)));
         }
 
         fn game_at(path: &str, name: &str) -> GameRecord {

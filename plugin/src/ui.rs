@@ -65,6 +65,9 @@ pub const BIOS_FILES: &str = "bios-files";
 pub const COLLECTION: &str = "collection";
 pub const CONFIRM_SYNC: &str = "confirm-sync";
 pub const REPAIR: &str = "repair";
+/// The start of a save conflict question's name, which ends with the game's RomM ID:
+/// `save-conflict:1234` (Architecture §12).
+pub const SAVE_CONFLICT: &str = "save-conflict";
 
 /// The buttons of a `Choice` question.
 pub trait Choices: Copy + 'static {
@@ -397,6 +400,95 @@ pub fn confirm_sync(strings: &Strings, summary: &SyncSummary) -> PluginMessage {
         _ => Key::ConfirmSyncQueryWithChanges,
     };
     choice::<ConfirmSyncChoice>(strings, CONFIRM_SYNC, strings.fill(key, &values))
+}
+
+/// A button on a save conflict question (Architecture §5.4).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SaveConflictChoice {
+    KeepPockets,
+    UseRomms,
+    SkipForNow,
+    /// Keep Pocket's, for this game and every save conflict left in this sync.
+    KeepPocketsForAll,
+    /// Use RomM's, for this game and every save conflict left in this sync.
+    UseRommsForAll,
+}
+
+impl SaveConflictChoice {
+    /// The buttons about this game alone, shown when no other conflicts follow.
+    const FOR_THIS_GAME: &'static [Self] = &[
+        SaveConflictChoice::KeepPockets,
+        SaveConflictChoice::UseRomms,
+        SaveConflictChoice::SkipForNow,
+    ];
+}
+
+impl Choices for SaveConflictChoice {
+    const ALL: &'static [Self] = &[
+        SaveConflictChoice::KeepPockets,
+        SaveConflictChoice::UseRomms,
+        SaveConflictChoice::SkipForNow,
+        SaveConflictChoice::KeepPocketsForAll,
+        SaveConflictChoice::UseRommsForAll,
+    ];
+
+    fn label(self) -> Key {
+        match self {
+            SaveConflictChoice::KeepPockets => Key::KeepPockets,
+            SaveConflictChoice::UseRomms => Key::UseRomms,
+            SaveConflictChoice::SkipForNow => Key::SkipForNow,
+            SaveConflictChoice::KeepPocketsForAll => Key::KeepPocketsForAll,
+            SaveConflictChoice::UseRommsForAll => Key::UseRommsForAll,
+        }
+    }
+}
+
+/// Whether `name` is a save conflict question's.
+pub fn is_save_conflict(name: &str) -> bool {
+    name.strip_prefix(SAVE_CONFLICT)
+        .is_some_and(|rest| rest.starts_with(':'))
+}
+
+/// Asks which copy of game `game_id`'s save to keep, naming the game `name`, when both changed
+/// since the last sync, saying how: `pocket` and `romm`, in words (Architecture §5.4). The buttons
+/// for all the rest are there only when `more` conflicts follow.
+pub fn save_conflict(
+    strings: &Strings,
+    game_id: u64,
+    name: &str,
+    pocket: &str,
+    romm: &str,
+    more: bool,
+) -> PluginMessage {
+    let values = [("game", name), ("pocket", pocket), ("romm", romm)];
+    let query = strings.fill(Key::SaveConflictQuery, &values);
+    let labels = conflict_buttons(more).iter().map(|choice| choice.label());
+    question(
+        strings,
+        &format!("{SAVE_CONFLICT}:{game_id}"),
+        query,
+        labels,
+    )
+}
+
+/// The button labelled `value` on a save conflict question, among those it shows when `more`
+/// conflicts follow, or not (Architecture §12: an answer that matches none of its buttons gets the
+/// same question again).
+pub fn chosen_conflict(strings: &Strings, value: &str, more: bool) -> Option<SaveConflictChoice> {
+    let buttons = conflict_buttons(more);
+    labelled(
+        strings,
+        buttons.iter().map(|&choice| (choice, choice.label())),
+        value,
+    )
+}
+
+/// The buttons of a save conflict question: those for all the rest too when `more` conflicts follow.
+fn conflict_buttons(more: bool) -> &'static [SaveConflictChoice] {
+    match more {
+        true => SaveConflictChoice::ALL,
+        false => SaveConflictChoice::FOR_THIS_GAME,
+    }
 }
 
 /// How many collections the collection question offers at once.
@@ -798,6 +890,12 @@ mod tests {
         labels_find_their_choice::<MenuChoice>();
         labels_find_their_choice::<SettingsChoice>();
         labels_find_their_choice::<ConfirmSyncChoice>();
+        labels_find_their_choice::<SaveConflictChoice>();
+        let english = Strings::new("en-US");
+        let for_all = english.get(Key::UseRommsForAll);
+        assert_eq!(chosen_conflict(&english, for_all, false), None);
+        let use_romms = Some(SaveConflictChoice::UseRommsForAll);
+        assert_eq!(chosen_conflict(&english, for_all, true), use_romms);
         labels_find_their_choice::<RepairChoice>();
         let english = Strings::new("en-US");
         for setting in Setting::ALL {
