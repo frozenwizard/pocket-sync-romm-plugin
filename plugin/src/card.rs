@@ -70,14 +70,17 @@ pub enum Setting {
     UnlistedZips,
     /// `copy_bios_files`: the BIOS files the Pocket's games need are copied from RomM's firmware.
     BiosFiles,
+    /// `sync_saves`: the Pocket's saves are synced with RomM (Architecture §10).
+    Saves,
 }
 
 impl Setting {
     /// Every setting, in the order Settings shows them.
-    pub const ALL: [Setting; 3] = [
+    pub const ALL: [Setting; 4] = [
         Setting::GamesWithoutCore,
         Setting::UnlistedZips,
         Setting::BiosFiles,
+        Setting::Saves,
     ];
 
     /// Its field in `romm-sync/server.json`.
@@ -86,6 +89,7 @@ impl Setting {
             Setting::GamesWithoutCore => "copy_games_without_core",
             Setting::UnlistedZips => "unzip_unlisted_zips",
             Setting::BiosFiles => "copy_bios_files",
+            Setting::Saves => "sync_saves",
         }
     }
 
@@ -93,7 +97,7 @@ impl Setting {
     pub fn usual(self) -> bool {
         match self {
             Setting::GamesWithoutCore | Setting::UnlistedZips => false,
-            Setting::BiosFiles => true,
+            Setting::BiosFiles | Setting::Saves => true,
         }
     }
 }
@@ -1762,7 +1766,7 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_setting_has_its_usual_value_and_bios_files_are_off_only_when_false() {
+    fn a_missing_setting_has_its_usual_value_and_bios_files_and_saves_are_off_only_when_false() {
         let root = test_card();
         let card = Card::new(root.path());
         for setting in Setting::ALL {
@@ -1777,6 +1781,8 @@ mod tests {
         ] {
             test_json::write(&server_file(&root), &json!({"copy_bios_files": value}));
             assert_eq!(card.setting(Setting::BiosFiles), Ok(copied), "{value}");
+            test_json::write(&server_file(&root), &json!({"sync_saves": value}));
+            assert_eq!(card.setting(Setting::Saves), Ok(copied), "{value}");
         }
     }
 

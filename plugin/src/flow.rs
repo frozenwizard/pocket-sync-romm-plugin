@@ -63,7 +63,7 @@ const FEATURES: [(Key, &[Permission]); 4] = [
     (Key::GamesOff, GAMES_PERMISSIONS),
     (Key::BiosOff, BIOS_PERMISSIONS),
     (Key::CollectionOff, &[Permission::CollectionsWrite]),
-    (Key::SavesOff, SAVES_PERMISSIONS),
+    (Key::SavesNotAllowed, SAVES_PERMISSIONS),
 ];
 
 /// The collection the collection question offers first, made in RomM when the user has none
@@ -460,8 +460,7 @@ fn answer(
             let choice = ui::chosen_conflict(strings, value, more)?;
             answer_conflict(run, choice, pocket_sync)?
         }
-        ui::GAMES_WITHOUT_CORE | ui::UNLISTED_ZIPS | ui::BIOS_FILES => {
-            let setting = ui::setting_asked(name)?;
+        name if let Some(setting) = ui::setting_asked(name) => {
             match ui::chosen_setting(strings, setting, value)? {
                 SettingChoice::Set(on) => change_setting(run, setting, on, pocket_sync),
                 SettingChoice::Back => settings_question(run, pocket_sync),
@@ -776,6 +775,25 @@ fn saved_server(
     let host = saved_host(run, pocket_sync)?;
     let sign_in = saved_sign_in(run, pocket_sync)?;
     Ok(host.zip(sign_in))
+}
+
+/// Setting `setting`, as `server.json` saves it, for a sync, which says so with `key`'s line when
+/// it isn't the usual value (Architecture §5.5). The error is the question the run ends with, when
+/// `server.json` can't be read.
+fn sync_setting(
+    run: &Run,
+    setting: Setting,
+    key: Key,
+    pocket_sync: &mut impl PocketSync,
+) -> Result<bool, PluginMessage> {
+    let on = match run.card.setting(setting) {
+        Ok(on) => on,
+        Err(error) => return Err(server_file_unreadable(&run.strings, error, pocket_sync)),
+    };
+    if on != setting.usual() {
+        pocket_sync.log(&ui::setting_line(&run.strings, key, setting, on));
+    }
+    Ok(on)
 }
 
 /// Says `server.json` can't be read and why, and ends the run.
@@ -1232,26 +1250,23 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
         Ok(installed) => installed,
         Err(end) => return end,
     };
-    let unzip_unlisted = match run.card.setting(Setting::UnlistedZips) {
+    let unzipping = Key::UnzippingUnlistedZips;
+    let unzip_unlisted = match sync_setting(run, Setting::UnlistedZips, unzipping, pocket_sync) {
         Ok(unzip_unlisted) => unzip_unlisted,
-        Err(error) => return server_file_unreadable(strings, error, pocket_sync),
+        Err(end) => return end,
     };
-    if unzip_unlisted {
-        let key = Key::UnzippingUnlistedZips;
-        pocket_sync.log(&ui::setting_line(strings, key, Setting::UnlistedZips, true));
-    }
-    let copy_bios = match run.card.setting(Setting::BiosFiles) {
+    let copy_bios = match sync_setting(run, Setting::BiosFiles, Key::NotCopyingBios, pocket_sync) {
         Ok(copy_bios) => copy_bios,
-        Err(error) => return server_file_unreadable(strings, error, pocket_sync),
+        Err(end) => return end,
+    };
+    let saves_on = match sync_setting(run, Setting::Saves, Key::NotSyncingSaves, pocket_sync) {
+        Ok(saves_on) => saves_on,
+        Err(end) => return end,
     };
     let saved_collection = match run.card.pocket_collection() {
         Ok(saved_collection) => saved_collection,
         Err(error) => return server_file_unreadable(strings, error, pocket_sync),
     };
-    if !copy_bios {
-        let key = Key::NotCopyingBios;
-        pocket_sync.log(&ui::setting_line(strings, key, Setting::BiosFiles, false));
-    }
     let Some(base) = check_server(strings, &host, pocket_sync) else {
         return ui::connect(strings, &host);
     };
@@ -1506,15 +1521,21 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
     // the files the games were copied from, a game being removed included: its save is synced one
     // last time (§10.6).
     let removing = &planned.removing;
-    for id in &changed_in_romm {
-        let name = planned
-            .manifest
-            .game(*id)
-            .map_or("", |game| game.name.as_str());
-        pocket_sync.log(&strings.fill(Key::SaveWaitsForFile, &[("game", name)]));
+    // No games when saves are skipped in Settings; the sync then leaves them alone after the
+    // transfer too.
+    let mut games = Vec::new();
+    if saves_on {
+        for id in &changed_in_romm {
+            let name = planned
+                .manifest
+                .game(*id)
+                .map_or("", |game| game.name.as_str());
+            pocket_sync.log(&strings.fill(Key::SaveWaitsForFile, &[("game", name)]));
+        }
+        games = save_games(&planned.manifest, |id| !changed_in_romm.contains(&id));
     }
     let to_sync = SavesToSync {
-        games: save_games(&planned.manifest, |id| !changed_in_romm.contains(&id)),
+        games,
         sharing: saves::sharing(&planned.manifest, |id| removing.contains(&id)),
         removing,
     };
@@ -1528,15 +1549,17 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
         Ok(pass) => pass,
         Err(end) => return end,
     };
-    planned.saves_stopped = !pass.go_on;
-    // Held until their saves are synced one last time (§9.3, Hold).
-    planned.held = (planned.removing.iter())
-        .filter(|id| !pass.settled.contains(id))
-        .map(|&id| match pass.conflicted.contains(&id) {
-            true => (id, Hold::Conflict),
-            false => (id, Hold::NotSynced),
-        })
-        .collect();
+    planned.saves_stopped = !pass.go_on || !saves_on;
+    // Held until their saves are synced one last time (§9.3, Hold), unless saves are skipped.
+    if saves_on {
+        planned.held = (planned.removing.iter())
+            .filter(|id| !pass.settled.contains(id))
+            .map(|&id| match pass.conflicted.contains(&id) {
+                true => (id, Hold::Conflict),
+                false => (id, Hold::NotSynced),
+            })
+            .collect();
+    }
     let then = AfterConflicts::Transfer(Box::new(planned));
     ask_or_go_on(run, pass.conflicts, then, pocket_sync)
 }
@@ -1893,7 +1916,7 @@ fn save_failed(
             Err(list_failed(strings, host, ListError::Rejected, pocket_sync))
         }
         SaveError::Romm(ListError::NotAllowed) => {
-            log_saves_off(strings, pocket_sync);
+            log_saves_not_allowed(strings, pocket_sync);
             Ok(false)
         }
         error => {
@@ -1965,7 +1988,7 @@ struct PlannedSync {
     /// §5.2, step 7).
     games_before: HashMap<u64, CopiedFrom>,
     /// Whether saves stopped syncing before the transfer, as when RomM refuses them or the manifest
-    /// can't be written, so they aren't synced after it either.
+    /// can't be written, or are skipped in Settings, so they aren't synced after it either.
     saves_stopped: bool,
     /// The games being removed whose saves weren't synced one last time, and why. Those still
     /// unsynced when the sync goes on, their save conflicts unsettled, stay on the Pocket, and are
@@ -2464,7 +2487,7 @@ fn sync_saves(
         }
         // Not until the sign-in allows saves, so they can't be synced, as the log says.
         Err(ListError::NotAllowed) => {
-            log_saves_off(strings, pocket_sync);
+            log_saves_not_allowed(strings, pocket_sync);
             settled.extend(games.iter().map(|game| game.game_id));
             return Ok(SavesPass::without_conflicts(false, settled));
         }
@@ -2583,9 +2606,9 @@ fn record_save(
 }
 
 /// Says syncing saves is off, and the permissions it needs.
-fn log_saves_off(strings: &Strings, pocket_sync: &mut impl PocketSync) {
+fn log_saves_not_allowed(strings: &Strings, pocket_sync: &mut impl PocketSync) {
     let needs = names(SAVES_PERMISSIONS);
-    pocket_sync.log(&strings.fill(Key::SavesOff, &[("permissions", &needs)]));
+    pocket_sync.log(&strings.fill(Key::SavesNotAllowed, &[("permissions", &needs)]));
 }
 
 /// Says what became of `game`'s save, unless nothing did.
@@ -5223,12 +5246,7 @@ mod tests {
             &pocket_sync.lines,
             &english().fill(Key::SaveShared, &shared),
         );
-        assert!(
-            pocket_sync
-                .sent
-                .iter()
-                .all(|sent| !sent.url.contains("api/channels"))
-        );
+        assert_no_saves_read(&pocket_sync);
     }
 
     #[test]
@@ -5479,6 +5497,79 @@ mod tests {
         assert_eq!(tetris_record(&root)["save"]["romm_snapshot_id"], 991);
     }
 
+    /// Turns syncing saves off in the card at `root`'s `server.json`, as Settings does.
+    fn skip_saves(root: &TempDir) {
+        Card::new(root.path())
+            .save_setting(Setting::Saves, false)
+            .unwrap();
+    }
+
+    #[test]
+    fn saves_skipped_in_settings_are_left_alone_and_the_games_sync() {
+        let root = card_with_tetris_save("more progress");
+        skip_saves(&root);
+        let mut pocket_sync = romm_with_collection();
+        let question = synced_with(&root, &mut pocket_sync);
+        assert_eq!(question, ui::menu(&english()), "{:#?}", pocket_sync.lines);
+        assert_no_saves_read(&pocket_sync);
+        assert_eq!(
+            tetris_record(&root)["save"],
+            tetris_save_record(TETRIS_SAVE_PATH, 31)
+        );
+        let key = Key::NotSyncingSaves;
+        let skipped = ui::setting_line(&english(), key, Setting::Saves, false);
+        assert_logged(&pocket_sync.lines, &skipped);
+    }
+
+    /// Checks that Sync now asked RomM for no saves.
+    fn assert_no_saves_read(pocket_sync: &FakePocketSync) {
+        let sent = &pocket_sync.sent;
+        assert!(!sent.iter().any(|sent| sent.url.contains("api/channels")));
+    }
+
+    #[test]
+    fn a_game_added_while_saves_are_skipped_gets_no_save_from_romm() {
+        let root = signed_in_card();
+        install_core(&root, "gb", &["gb"]);
+        skip_saves(&root);
+        let current = snapshot_json(1004, Some(&crate::hash::md5(b"romm progress")));
+        let listed = json!([tetris_channel(31, Some(current.clone()))]).to_string();
+        let mut pocket_sync = romm_with_tetris_save(current, &listed, 200);
+        let question = synced_with(&root, &mut pocket_sync);
+        assert_eq!(question, ui::menu(&english()), "{:#?}", pocket_sync.lines);
+        assert!(downloaded_tetris(&pocket_sync));
+        assert_no_saves_read(&pocket_sync);
+        assert!(!root.path().join(TETRIS_SAVE_PATH).exists());
+    }
+
+    #[test]
+    fn saves_synced_again_carry_on_from_their_records() {
+        let (root, mut pocket_sync) = tetris_save_conflict();
+        skip_saves(&root);
+        let question = synced_with(&root, &mut pocket_sync);
+        assert_eq!(question, ui::menu(&english()), "{:#?}", pocket_sync.lines);
+        assert_no_saves_read(&pocket_sync);
+        let card = Card::new(root.path());
+        card.save_setting(Setting::Saves, true).unwrap();
+        // Both copies changed since the record, while saves were skipped.
+        let question = synced_with(&root, &mut pocket_sync);
+        assert_eq!(question.name(), Some("save-conflict:12"), "{question:?}");
+    }
+
+    #[test]
+    fn a_game_leaving_while_saves_are_skipped_goes_with_its_save_unsynced() {
+        let root = card_with_tetris_save("more progress");
+        skip_saves(&root);
+        let current = snapshot_json(991, Some(PROGRESS_MD5));
+        let mut pocket_sync = romm_without_tetris(current, "[]", 200);
+        let question = play(&root, &mut pocket_sync, &["Connect", "Sync now", "Sync"]);
+        assert_eq!(question, ui::menu(&english()), "{:#?}", pocket_sync.lines);
+        assert_no_saves_read(&pocket_sync);
+        assert!(!root.path().join(TETRIS_PATH).exists());
+        let save = fs::read_to_string(root.path().join(TETRIS_SAVE_PATH)).unwrap();
+        assert_eq!(save, "more progress");
+    }
+
     #[test]
     fn a_game_being_removed_doesnt_keep_a_save_it_shares_from_syncing() {
         let root = card_with_tetris_save("progress");
@@ -5521,7 +5612,7 @@ mod tests {
         assert_eq!(question, ui::menu(&english()), "{:#?}", pocket_sync.lines);
         assert!(root.path().join(TETRIS_PATH).exists());
         let needs = names(SAVES_PERMISSIONS);
-        let off = english().fill(Key::SavesOff, &[("permissions", &needs)]);
+        let off = english().fill(Key::SavesNotAllowed, &[("permissions", &needs)]);
         assert_logged(&pocket_sync.lines, &off);
     }
 
@@ -6778,7 +6869,8 @@ mod tests {
         let (asked, _) = in_settings(&root, &["BIOS files"]);
         assert_eq!(asked, ui::setting(&english(), Setting::BiosFiles, true));
         let (question, pocket_sync) = in_settings(&root, &["BIOS files", "Skip them"]);
-        assert_eq!(question, settings_with(|_| false));
+        // Saves, left out of `server.json`, are synced as usual.
+        assert_eq!(question, settings_with(|setting| setting == Setting::Saves));
         let saved = english().fill(
             Key::SettingSaved,
             &[("setting", "BIOS files"), ("state", "skipped")],

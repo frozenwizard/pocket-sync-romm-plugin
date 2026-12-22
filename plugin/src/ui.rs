@@ -62,6 +62,7 @@ pub const UNPAIR_FROM_SETTINGS: &str = "unpair-from-settings";
 pub const GAMES_WITHOUT_CORE: &str = "games-without-core";
 pub const UNLISTED_ZIPS: &str = "unlisted-zips";
 pub const BIOS_FILES: &str = "bios-files";
+pub const SAVES: &str = "saves";
 pub const COLLECTION: &str = "collection";
 pub const CONFIRM_SYNC: &str = "confirm-sync";
 pub const REPAIR: &str = "repair";
@@ -698,6 +699,15 @@ fn setting_question(setting: Setting) -> SettingQuestion {
             now_on: Key::BiosFilesNowOn,
             now_off: Key::BiosFilesNowOff,
         },
+        Setting::Saves => SettingQuestion {
+            name: SAVES,
+            setting: Key::SavesName,
+            query: Key::SavesQuery,
+            on: Key::SavesOn,
+            off: Key::SavesOff,
+            now_on: Key::SavesNowOn,
+            now_off: Key::SavesNowOff,
+        },
     }
 }
 
@@ -923,7 +933,8 @@ mod tests {
         assert_eq!(
             query,
             "What would you like to change? Collection: Favourites. Games without a core: \
-             skipped. Zips RomM didn't list: downloaded and looked inside. BIOS files: skipped."
+             skipped. Zips RomM didn't list: downloaded and looked inside. BIOS files: skipped. \
+             Saves: skipped."
         );
         let choices = |setting| match super::setting(&english, setting, false) {
             PluginMessage::Choice { choices, .. } => choices,
@@ -937,6 +948,7 @@ mod tests {
             choices(Setting::BiosFiles),
             ["Copy them", "Skip them", "Back"]
         );
+        assert_eq!(choices(Setting::Saves), ["Sync them", "Skip them", "Back"]);
     }
 
     /// The labels of `count` collections, `Collection 0`…, with IDs from 100.
