@@ -2396,16 +2396,16 @@ impl SavesPass {
     }
 }
 
-/// How many saves a sync changed, how many save conflicts it found to ask about, and how many it
-/// left as they are, for the log.
+/// How many saves a sync changed, how many save conflicts it found to ask about, and how many
+/// couldn't be synced, for the log. A save with nothing to sync isn't counted.
 #[derive(Default)]
 struct SavesCount {
     uploaded: usize,
     downloaded: usize,
     deleted: usize,
     conflicts: usize,
-    /// Left as they are: saves that can't be synced, and errors.
-    left: usize,
+    /// Saves that couldn't be synced, each with a log line saying why, and errors.
+    not_synced: usize,
 }
 
 impl SavesCount {
@@ -2427,7 +2427,7 @@ impl SavesCount {
             | Synced::NotPocketSave
             | Synced::LooksLikeZip
             | Synced::WrongDownload
-            | Synced::GoneFromRomm => self.left += 1,
+            | Synced::GoneFromRomm => self.not_synced += 1,
             // Recorded, with nothing copied either way.
             Synced::Nothing | Synced::AlreadyInRomm | Synced::RecordDropped | Synced::Identical => {
             }
@@ -2518,14 +2518,14 @@ fn sync_saves(
                 false => Key::SaveFileGone,
             };
             pocket_sync.log(&strings.fill(key, &[name]));
-            counted.left += 1;
+            counted.not_synced += 1;
             settled.insert(game.game_id);
             continue;
         }
         let outcome = match saves::sync_save(&sync, pocket_sync, &listing, game) {
             Ok(outcome) => outcome,
             Err(error) => {
-                counted.left += 1;
+                counted.not_synced += 1;
                 match save_failed(strings, host, game, error, pocket_sync)? {
                     true => continue,
                     false => {
@@ -2562,7 +2562,7 @@ fn sync_saves(
         ("downloaded", counted.downloaded.to_string()),
         ("deleted", counted.deleted.to_string()),
         ("conflicts", counted.conflicts.to_string()),
-        ("left", counted.left.to_string()),
+        ("not_synced", counted.not_synced.to_string()),
         ("count", count),
     ];
     let values = values
@@ -3680,6 +3680,7 @@ mod tests {
     use crate::romm::pairing::{
         BACKOFF, POLL_INTERVAL, test_init_response, test_token_response, viewer_permissions,
     };
+    use crate::romm::snapshots::{TestSave, test_channel_json, test_snapshot_json};
     use crate::romm::{test_error_response, test_sign_in};
     use extism_pdk::json::json;
     use std::fs;
@@ -4895,7 +4896,7 @@ mod tests {
             ("downloaded", "0"),
             ("deleted", "0"),
             ("conflicts", "0"),
-            ("left", "0"),
+            ("not_synced", "0"),
             ("count", "1"),
         ];
         assert_logged(lines, &english().fill(Key::SavesSynced, &counts));
@@ -4965,7 +4966,7 @@ mod tests {
             ("downloaded", "0"),
             ("deleted", "0"),
             ("conflicts", "1"),
-            ("left", "0"),
+            ("not_synced", "0"),
             ("count", "1"),
         ];
         assert_logged(
@@ -5644,13 +5645,13 @@ mod tests {
 
     /// RomM's snapshot `id`, with a save of MD5 `md5` when it has one.
     fn snapshot_json(id: u64, md5: Option<&str>) -> extism_pdk::json::Value {
-        let save = md5.map(|md5| {
-            json!({"id": id + 100, "file_name": "Tetris (World).sav", "file_size_bytes": 8,
-                   "content_hash": md5, "shape": "SINGLE", "format": "native",
-                   "emulator": "analogue-pocket"})
+        // The size of `progress`, the save tests put on the Pocket for Tetris.
+        let save = md5.map(|md5| TestSave {
+            card_name: "Tetris (World).sav",
+            size: 8,
+            md5,
         });
-        json!({"id": id, "channel_id": TETRIS_CHANNEL, "created_at": "2026-11-17T21:40:00+00:00",
-               "save": save})
+        test_snapshot_json(id, TETRIS_CHANNEL, 12, save)
     }
 
     /// Tetris's Pocket channel on RomM file `file_id`, with current snapshot `current`.
@@ -5658,8 +5659,8 @@ mod tests {
         file_id: u64,
         current: Option<extism_pdk::json::Value>,
     ) -> extism_pdk::json::Value {
-        json!({"id": TETRIS_CHANNEL, "label": "analogue-pocket-6f1c5d0e", "rom_file_id": file_id,
-               "created_at": "2026-11-17T09:00:00+00:00", "current": current})
+        let (label, made) = ("analogue-pocket-6f1c5d0e", "2026-11-17T09:00:00+00:00");
+        test_channel_json(TETRIS_CHANNEL, label, 12, Some(file_id), made, current)
     }
 
     /// `romm_listing`, with RomM's config giving its usual region order, and Tetris's file.

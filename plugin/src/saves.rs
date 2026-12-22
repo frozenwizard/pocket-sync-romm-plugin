@@ -1216,6 +1216,7 @@ mod tests {
         use crate::card;
         use crate::manifest::{FileRecord, GameRecord, Source};
         use crate::pocket_sync::FakePocketSync;
+        use crate::romm::snapshots::{TestSave, test_channel_json, test_snapshot_json};
         use crate::romm::{RequestError, base_url, test_error_response, test_sign_in};
         use extism_pdk::json::{self, Value, json};
         use std::fs;
@@ -1226,6 +1227,8 @@ mod tests {
         const GAME: &str = "Assets/gba/common/Metroid Fusion (USA).gba";
         const SAVE: &str = "Saves/gba/common/Metroid Fusion (USA).sav";
         const SNAPSHOTS: &str = "https://romm.example.com/api/snapshots";
+        /// When Metroid Fusion's Pocket channel was made.
+        const MADE: &str = "2026-11-17T09:00:00+00:00";
 
         /// A Pocket card and its computer's backups, with RomM at `romm.example.com`.
         struct Pocket {
@@ -1306,11 +1309,12 @@ mod tests {
 
         /// RomM's snapshot `id` in channel `channel`, with a save of MD5 `md5` when it has one.
         fn snapshot_json(id: u64, channel: &str, md5: Option<&str>) -> Value {
-            let save = md5.map(|md5| {
-                json!({"id": id + 100, "content_hash": md5, "shape": "SINGLE",
-                "format": "native", "emulator": "analogue-pocket"})
+            let save = md5.map(|md5| TestSave {
+                card_name: "Metroid Fusion (USA).sav",
+                size: 32768,
+                md5,
             });
-            json!({"id": id, "channel_id": channel, "created_at": "2026-11-17T21:40:00+00:00", "save": save})
+            test_snapshot_json(id, channel, 1234, save)
         }
 
         /// Channel `id`, labelled `label`, on RomM file `file`, made at `created_at`, with its
@@ -1323,21 +1327,14 @@ mod tests {
             current: Option<(u64, Option<&str>)>,
         ) -> Channel {
             let current = current.map(|(snapshot, md5)| snapshot_json(snapshot, id, md5));
-            let channel = json!({"id": id, "label": label, "rom_file_id": file,
-                "created_at": created_at, "current": current});
+            let channel = test_channel_json(id, label, 1234, Some(file), created_at, current);
             json::from_value(channel).unwrap()
         }
 
         /// Metroid Fusion's Pocket channel, with current snapshot `snapshot`, holding a save of MD5
         /// `md5`.
         fn pocket_channel(snapshot: u64, md5: &str) -> Channel {
-            channel(
-                CHANNEL,
-                LABEL,
-                5678,
-                "2026-11-17T09:00:00+00:00",
-                Some((snapshot, Some(md5))),
-            )
+            channel(CHANNEL, LABEL, 5678, MADE, Some((snapshot, Some(md5))))
         }
 
         /// The record of the Pocket holding snapshot 991, whose save is `old`.
@@ -1566,8 +1563,8 @@ mod tests {
             pocket.put_save(b"old");
             let mut pocket_sync = FakePocketSync::default();
             let url = format!("https://romm.example.com/api/channels?channel_id={CHANNEL}");
-            let moved = json!([{"id": CHANNEL, "label": LABEL, "rom_file_id": null,
-                "created_at": "2026-11-17T09:00:00+00:00", "current": null}]);
+            let moved = test_channel_json(CHANNEL, LABEL, 1234, None, MADE, None);
+            let moved = json!([moved]);
             pocket_sync.respond("GET", &url, 200, moved.to_string());
             let on_file = channel(
                 "new",
@@ -1891,8 +1888,8 @@ mod tests {
             pocket.put_save(b"new");
             let mut pocket_sync = FakePocketSync::default();
             let url = format!("https://romm.example.com/api/channels?channel_id={CHANNEL}");
-            let moved = json!([{"id": CHANNEL, "label": LABEL, "rom_file_id": 9999,
-                "created_at": "2026-11-17T09:00:00+00:00", "current": null}]);
+            let moved = test_channel_json(CHANNEL, LABEL, 1234, Some(9999), MADE, None);
+            let moved = json!([moved]);
             pocket_sync.respond("GET", &url, 200, moved.to_string());
             let branch = json!({
                 "current": snapshot_json(6, "new", Some("x")),

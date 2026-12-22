@@ -483,7 +483,7 @@ RomM 5.5 (#5198) keeps saves in **channels**. A channel is one playthrough of on
 
 ```json
 {
-  "id": 4, "file_name": "Metroid Fusion (USA).sav", "file_size_bytes": 65536,
+  "id": 4, "file_name": "Metroid Fusion (USA) [2026-12-22_11-54-46-783].sav", "file_size_bytes": 65536,
   "content_hash": "3f2a…", "identity_hash": "…", "shape": "SINGLE", "format": "native",
   "emulator": "analogue-pocket", "emulator_version": null, "core": null, "core_version": null,
   "download_path": "/api/saves/4/content?timestamp=…&name=…", "screenshot": null
@@ -510,6 +510,7 @@ RomM 5.5 (#5198) keeps saves in **channels**. A channel is one playthrough of on
 - `expected_current_id` is the current the push builds on; `null` expects an empty channel. Left out, RomM takes the current the device last saw, then the snapshot it holds, then an empty channel (`_expected_and_parent`, `write.py:245`).
 - `parent_snapshot_id` defaults to `expected_current_id`. States the manifest doesn't list carry over from the parent.
 - The `save` part may be left out when RomM already has that hash for the game. When it doesn't, the answer is `400` `{"missing": ["save"]}`.
+- **RomM renames the save it keeps:** the save's `file_name` is the `save` part's file name with the upload time added, in the server's time zone, to the millisecond. A push of `Mario Golf (U) [C][!].sav` from a real Pocket became `Mario Golf (U) [C][!] [2026-12-22_11-54-46-783].sav`, its snapshot's `created_at` being `2026-12-22T17:54:46+00:00` (RomM 5.5.2, on a server at UTC−6). The bytes and `content_hash` are unchanged.
 - `emulator` must be usable as one folder name (`check_emulator_folder_name`, `utils/uploads.py:77`), up to 50 characters.
 
 Answers (`endpoints/snapshots.py:638-660, 778-797`; `handler/snapshots/write.py:750-855`):

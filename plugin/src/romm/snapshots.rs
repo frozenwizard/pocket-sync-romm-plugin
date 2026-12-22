@@ -366,6 +366,97 @@ pub fn pin(
     }
 }
 
+/// The save in a snapshot `test_snapshot_json` makes: the card file it holds.
+#[cfg(test)]
+pub struct TestSave<'a> {
+    /// The card file's name, which the push gave it.
+    pub card_name: &'a str,
+    pub size: u64,
+    pub md5: &'a str,
+}
+
+/// RomM's `SnapshotSchema` for snapshot `id` in channel `channel` on game `rom_id`, holding `save`
+/// when it has one, as RomM 5.5.2 returns one the Pocket (`test_sign_in`'s device `c1a2`) pushed
+/// at 2026-11-17T21:40:00Z and holds. Its shape is a real snapshot's from a real Pocket's push:
+/// RomM keeps the save under the card file's name with the upload time added, in the server's time
+/// zone (UTC here), and answers `states` with an object (docs/research/romm-api.md, "Save
+/// channels and snapshots").
+#[cfg(test)]
+pub fn test_snapshot_json(
+    id: u64,
+    channel: &str,
+    rom_id: u64,
+    save: Option<TestSave>,
+) -> extism_pdk::json::Value {
+    use extism_pdk::json::json;
+    const CREATED_AT: &str = "2026-11-17T21:40:00+00:00";
+    let device =
+        json!({"id": "c1a2", "name": "Analogue Pocket", "client": "romm-sync", "is_own": true});
+    let save = save.map(|save| {
+        let save_id = id + 100;
+        let stem = save
+            .card_name
+            .strip_suffix(".sav")
+            .unwrap_or(save.card_name);
+        let file_name = format!("{stem} [2026-11-17_21-40-00-417].sav");
+        // RomM encodes every byte but letters, digits and `-._~`, as Python's `quote` does.
+        let name: String = file_name
+            .bytes()
+            .map(|byte| match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                    char::from(byte).to_string()
+                }
+                byte => format!("%{byte:02X}"),
+            })
+            .collect();
+        json!({
+            "id": save_id, "file_name": file_name, "file_size_bytes": save.size,
+            "content_hash": save.md5, "identity_hash": save.md5, "shape": SHAPE,
+            "format": FORMAT, "emulator": EMULATOR, "emulator_version": null, "core": null,
+            "core_version": null,
+            "download_path": format!(
+                "/api/saves/{save_id}/content?timestamp=2026-11-17%2021%3A40%3A00&name={name}"
+            ),
+            "screenshot": null
+        })
+    });
+    json!({
+        "id": id, "digest": format!("sha256:{id:064x}"), "kind": "channel",
+        "parent_snapshot_id": null, "channel_id": channel, "author_user_id": 1,
+        "device": device, "emulator": EMULATOR, "rom_id": rom_id,
+        "rom_sha1": format!("{rom_id:040x}"), "save_target": null, "is_hardcore": false,
+        "is_pinned": false, "pin_count": 0, "is_public": false, "created_at": CREATED_AT,
+        "held_by": [{"device": device, "synced_at": CREATED_AT}], "save": save, "states": {},
+        "thumbnail": null
+    })
+}
+
+/// RomM's `ChannelSchema` for the user's channel `id`, labelled `label`, on game `rom_id`'s file
+/// `rom_file_id` (`None` when no file of the game matches it any more), made at `created_at`, with
+/// current snapshot `current` (`test_snapshot_json`'s), as RomM 5.5.2 returns it.
+#[cfg(test)]
+pub fn test_channel_json(
+    id: &str,
+    label: &str,
+    rom_id: u64,
+    rom_file_id: Option<u64>,
+    created_at: &str,
+    current: Option<extism_pdk::json::Value>,
+) -> extism_pdk::json::Value {
+    use extism_pdk::json::json;
+    let updated_at = current
+        .as_ref()
+        .map_or(json!(created_at), |current| current["created_at"].clone());
+    json!({
+        "id": id, "label": label, "is_public": false, "is_hardcore": false, "is_own": true,
+        "owner_username": "someone",
+        "current_snapshot_id": current.as_ref().map(|current| current["id"].clone()),
+        "rom_id": rom_id, "rom_file_id": rom_file_id, "created_at": created_at,
+        "updated_at": updated_at, "snapshot_count": u64::from(current.is_some()),
+        "current": current
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,19 +476,12 @@ mod tests {
 
     /// RomM's `SnapshotSchema` for snapshot `id`, with a save of MD5 `md5` when there is one.
     fn snapshot_json(id: u64, md5: Option<&str>) -> Value {
-        let save = md5.map(|md5| {
-            json!({
-                "id": id + 100, "file_name": "Metroid Fusion (USA).sav", "file_size_bytes": 65536,
-                "content_hash": md5, "identity_hash": "x", "shape": "SINGLE", "format": "native",
-                "emulator": "analogue-pocket", "download_path": "/api/saves/4/content?x"
-            })
+        let save = md5.map(|md5| TestSave {
+            card_name: "Metroid Fusion (USA).sav",
+            size: 32768,
+            md5,
         });
-        json!({
-            "id": id, "digest": "sha256:x", "kind": "channel", "parent_snapshot_id": null,
-            "channel_id": CHANNEL, "emulator": "analogue-pocket", "rom_id": 1234,
-            "created_at": "2026-11-17T21:40:00+00:00", "is_pinned": false, "held_by": [],
-            "save": save, "states": [], "thumbnail": null
-        })
+        test_snapshot_json(id, CHANNEL, 1234, save)
     }
 
     fn snapshot(id: u64, md5: Option<&str>) -> Snapshot {
@@ -406,13 +490,15 @@ mod tests {
 
     /// RomM's `ChannelSchema` for channel `id` on file `file`, with current snapshot `current`.
     fn channel_json(id: &str, file: u64, current: Option<Value>) -> Value {
-        json!({
-            "id": id, "label": "analogue-pocket-6f1c5d0e", "is_public": false,
-            "is_hardcore": false, "is_own": true, "owner_username": "someone",
-            "current_snapshot_id": current.as_ref().map(|current| current["id"].clone()),
-            "rom_id": 1234, "rom_file_id": file, "created_at": "2026-11-17T09:00:00+00:00",
-            "updated_at": "2026-11-17T21:40:00+00:00", "snapshot_count": 3, "current": current
-        })
+        let label = "analogue-pocket-6f1c5d0e";
+        test_channel_json(
+            id,
+            label,
+            1234,
+            Some(file),
+            "2026-11-17T09:00:00+00:00",
+            current,
+        )
     }
 
     fn listing_url(files: impl Iterator<Item = u64>) -> String {
