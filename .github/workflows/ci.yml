@@ -1,10 +1,12 @@
 name: CI
 
-# The checks in CONTRIBUTING.md, on every pull request and every push to main.
+# The checks in CONTRIBUTING.md, on every pull request and every push to main, and before a release
+# is built (add_to_release.yml calls this workflow).
 on:
   pull_request:
   push:
     branches: [main]
+  workflow_call:
 
 permissions:
   contents: read
