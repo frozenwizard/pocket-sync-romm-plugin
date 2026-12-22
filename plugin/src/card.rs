@@ -273,10 +273,6 @@ pub enum SaveMove {
 }
 
 /// What's at a game's save path on the Pocket: the Pocket's side of save sync (Architecture §10.3).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "save sync (M4 step 5) reads the Pocket's saves")
-)]
 #[derive(Debug, PartialEq)]
 pub enum AtSavePath {
     /// Nothing: the game hasn't been played, or its save was deleted.
@@ -705,10 +701,6 @@ impl Card {
     /// What's at the save path of the game at `game`, with the MD5 of a save there, read from the
     /// card: save sync compares it with the save record (Architecture §10.3). Saves are small, so
     /// reading each one every sync is cheap. The error says why it can't be read.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "save sync (M4 step 5) reads the Pocket's saves")
-    )]
     pub fn read_save(&self, game: &AssetPath) -> Result<AtSavePath, FileError> {
         let path = self.root.join(game.save(SAVE_EXTENSION));
         let metadata = match path.symlink_metadata() {
@@ -721,6 +713,35 @@ impl Card {
         }
         let md5 = hash::md5_of(fs::File::open(path)?)?;
         Ok(AtSavePath::File { md5 })
+    }
+
+    /// The save of the game at `game`, read whole from the card, which `read_save` found is a file:
+    /// save sync uploads it or backs it up. Saves are small, so holding one in memory is cheap. The
+    /// error says why it can't be read.
+    pub fn save_contents(&self, game: &AssetPath) -> Result<Vec<u8>, FileError> {
+        Ok(fs::read(self.root.join(game.save(SAVE_EXTENSION)))?)
+    }
+
+    /// Writes `contents`, RomM's copy of the save of the game at `game`, as its save on the card,
+    /// replacing the Pocket's copy, which save sync backed up first (Architecture §10.4). It goes to
+    /// `<save>.romm-sync.part` first, and is renamed into place once all of it is written, so a
+    /// card pulled out mid-write never holds half a save. The error says why it can't be written.
+    pub fn write_save(&self, game: &AssetPath, contents: &[u8]) -> Result<(), FileError> {
+        let path = self.root.join(game.save(SAVE_EXTENSION));
+        let size = contents.len() as u64;
+        write_then(&path, GAME_PART, contents, size, |part| {
+            fs::rename(part, &path)
+        })
+    }
+
+    /// Deletes the save of the game at `game` from the card, which save sync backed up first: the
+    /// save was deleted in RomM (Architecture §10.3). One already gone is no error. The error says
+    /// why it can't be deleted.
+    pub fn delete_save(&self, game: &AssetPath) -> Result<(), FileError> {
+        match fs::remove_file(self.root.join(game.save(SAVE_EXTENSION))) {
+            Err(error) if error.kind() != ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        }
     }
 
     /// Deletes the `.part` files a cut-off write left in the plugin's folder (Architecture §13,
@@ -742,13 +763,13 @@ impl Card {
         }
     }
 
-    /// Deletes the `<name>.romm-sync.part` files cut-off game and BIOS file copies left anywhere in
-    /// `Assets/`: Unpair, which removes everything the plugin put on the Pocket, and Repair, which
-    /// cleans up after stopped syncs. Returns how many were deleted. Best effort: one that can't be
-    /// deleted, or a folder that can't be read, is left. Links aren't followed, so nothing outside
-    /// `Assets/` is touched.
+    /// Deletes the `<name>.romm-sync.part` files cut-off copies left anywhere in `Assets/`, of games
+    /// and BIOS files, and in `Saves/`, of saves copied from RomM: Unpair, which removes everything
+    /// the plugin put on the Pocket, and Repair, which cleans up after stopped syncs. Returns how
+    /// many were deleted. Best effort: one that can't be deleted, or a folder that can't be read, is
+    /// left. Links aren't followed, so nothing outside those folders is touched.
     pub fn remove_leftover_game_parts(&self) -> usize {
-        remove_parts_in(&self.root.join(ASSETS))
+        remove_parts_in(&self.root.join(ASSETS)) + remove_parts_in(&self.root.join(SAVES))
     }
 
     /// The path of `name` in the plugin's folder.
@@ -1526,24 +1547,26 @@ mod tests {
     }
 
     #[test]
-    fn leftover_game_copies_are_removed_from_every_folder_in_assets_and_nothing_else() {
+    fn leftover_copies_are_removed_from_every_folder_in_assets_and_saves_and_nothing_else() {
         let root = test_card();
         let card = Card::new(root.path());
         let assets = root.path().join(ASSETS);
         let parts = [
             assets.join("gb/common/Tetris (World).gb.romm-sync.part"),
             assets.join("ngpc/janisc.NGPC/boot0.rom.romm-sync.part"),
+            root.path()
+                .join("Saves/gb/common/Tetris (World).sav.romm-sync.part"),
         ];
         let kept = [
             assets.join("gb/common/Tetris (World).gb"),
             assets.join("gb/common/notes.part"),
-            root.path()
-                .join("Saves/gb/common/Tetris (World).sav.romm-sync.part"),
+            root.path().join("Saves/gb/common/Tetris (World).sav"),
+            root.path().join("Platforms/gb.json.romm-sync.part"),
         ];
         for file in parts.iter().chain(&kept) {
             test_json::write_text(file, "x");
         }
-        assert_eq!(card.remove_leftover_game_parts(), 2);
+        assert_eq!(card.remove_leftover_game_parts(), 3);
         assert!(parts.iter().all(|part| !part.exists()));
         assert!(kept.iter().all(|file| file.is_file()));
     }

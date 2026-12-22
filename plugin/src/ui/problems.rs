@@ -66,6 +66,24 @@ pub fn staging_problem(strings: &Strings, problem: IoProblem) -> String {
     strings.get(key).into()
 }
 
+/// Why a save can't be backed up in `host/backups/` on the computer, in words. The card's own
+/// words, such as `the card is full`, would point at the wrong disk.
+pub fn backup_problem(strings: &Strings, problem: IoProblem) -> String {
+    let key = match problem {
+        IoProblem::Full => Key::BackupFull,
+        IoProblem::NotAllowed => Key::BackupNotAllowed,
+        IoProblem::Other(Some(code)) => {
+            return strings.fill(Key::BackupError, &[("code", &code.to_string())]);
+        }
+        IoProblem::NotFound
+        | IoProblem::ReadOnly
+        | IoProblem::Exists
+        | IoProblem::WrongSize
+        | IoProblem::Other(None) => Key::BackupUnknownError,
+    };
+    strings.get(key).into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,6 +147,25 @@ mod tests {
             ),
         ] {
             assert_eq!(file_error(&english, &error), words, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn a_problem_backing_up_a_save_says_its_the_computers() {
+        let english = Strings::new("en");
+        for (problem, words) in [
+            (IoProblem::Full, "this computer's disk is full"),
+            (
+                IoProblem::NotAllowed,
+                "RomM Sync isn't allowed to write in its folder on this computer",
+            ),
+            (
+                IoProblem::Other(Some(28)),
+                "error 28 writing on this computer",
+            ),
+            (IoProblem::ReadOnly, "an error writing on this computer"),
+        ] {
+            assert_eq!(backup_problem(&english, problem), words, "{problem:?}");
         }
     }
 

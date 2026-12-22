@@ -305,6 +305,22 @@ impl Manifest {
         self.games.remove(&game_id);
     }
 
+    /// Records `save` as game `game_id`'s save record once save sync synced it, or drops the record
+    /// when `save` is `None` (Architecture §10.3). Nothing changes when the manifest doesn't record
+    /// the game.
+    pub fn set_save(&mut self, game_id: u64, save: Option<SaveRecord>) {
+        if let Some(record) = self.games.get_mut(&game_id) {
+            record.save = save;
+        }
+    }
+
+    /// Takes `written`'s revision: the manifest as the card holds it, just written with a save
+    /// change while a sync goes on (Architecture §7.1), so the write when the sync finishes counts
+    /// on from it rather than back.
+    pub fn take_revision(&mut self, written: &Manifest) {
+        self.revision = written.revision;
+    }
+
     /// The record of the BIOS file at `path` on the card, when the plugin put it there.
     pub fn bios_file(&self, path: &str) -> Option<&BiosRecord> {
         self.bios_files.get(path)
@@ -550,6 +566,33 @@ mod tests {
         let game = &test_json::read(&test_json::file(&root, FILE))["games"]["1234"];
         assert_eq!(game.get("save"), None);
         assert_eq!(load(&card), Ok(Some(Recovered::File(manifest))));
+    }
+
+    #[test]
+    fn save_sync_records_or_drops_a_games_save_record() {
+        let mut manifest = metroid_fusion();
+        let mut synced = metroid_fusion_save();
+        synced.romm_snapshot_id = 1004;
+        manifest.set_save(1234, Some(synced.clone()));
+        assert_eq!(metroid_fusion_record(&manifest).save(), Some(&synced));
+        manifest.set_save(1234, None);
+        assert_eq!(metroid_fusion_record(&manifest).save(), None);
+        // A game the manifest doesn't record gets no record.
+        manifest.set_save(99, Some(synced));
+        assert_eq!(manifest.game(99), None);
+    }
+
+    #[test]
+    fn a_manifest_takes_the_revision_of_the_one_written_while_a_sync_goes_on() {
+        let root = card::test_card();
+        let card = Card::new(root.path());
+        let mut on_card = metroid_fusion();
+        let mut planned = on_card.clone();
+        save(&card, &mut on_card).unwrap();
+        save(&card, &mut on_card).unwrap();
+        planned.take_revision(&on_card);
+        save(&card, &mut planned).unwrap();
+        assert_eq!(planned.revision, 3);
     }
 
     #[test]

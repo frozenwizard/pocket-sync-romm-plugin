@@ -27,41 +27,24 @@ const WINDOWS_DEVICES: [&str; 22] = [
 
 /// `host/backups/saves/`, where the Pocket saves the plugin replaced, deleted or kept from a save
 /// conflict are backed up.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "save sync (M4 step 5) backs up the saves it replaces"
-    )
-)]
 pub struct Backups {
     folder: PathBuf,
 }
 
 /// What a backup is to its save.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "save sync (M4 steps 5 and 6) backs up the saves it replaces"
-    )
-)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Backup {
     /// One of its copies: the save is kept in RomM too. Only the newest of these are kept.
     Copy,
     /// Its only copy, as when a save conflict's Pocket channel was deleted in RomM, so there's no
     /// branch to keep it in (Architecture §10.5). Never pruned.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "save conflicts (M4 step 6) keep only copies")
+    )]
     OnlyCopy,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "save sync (M4 step 5) backs up the saves it replaces"
-    )
-)]
 impl Backups {
     /// The backups in `folder`, the plugin's `host/backups/` on the computer.
     pub fn new(folder: impl Into<PathBuf>) -> Self {
