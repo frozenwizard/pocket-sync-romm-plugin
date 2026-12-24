@@ -242,6 +242,7 @@ keys! {
     EndFailed => "log.end_failed",
     MarkedFailed => "log.marked_failed",
     ReAdding => "log.re_adding",
+    ReAddingFiles => "log.re_adding_files",
     CopyingGame => "log.copying_game",
     CopyingGameFromZip => "log.copying_game_from_zip",
     CopyingGameFromUnlistedZip => "log.copying_game_from_unlisted_zip",

@@ -4,7 +4,7 @@
 //! rule 1).
 
 use crate::card::{self, Card, Deletion, FileError};
-use crate::manifest::Manifest;
+use crate::manifest::{GameRecord, Manifest};
 
 /// How many of the games and BIOS files a manifest records have a file on the Pocket.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -56,6 +56,7 @@ pub fn remove_game(card: &Card, manifest: &mut Manifest, game_id: u64) -> Remove
     for file in &game.files {
         all_gone &= removed.delete(card, &file.path).is_some();
     }
+    delete_empty_folders(card, game);
     if all_gone {
         manifest.forget(game_id);
         removed.games = 1;
@@ -72,6 +73,7 @@ pub fn remove_all(card: &Card, manifest: &Manifest) -> Removed {
         for file in &game.files {
             a_file_deleted |= removed.delete(card, &file.path) == Some(Deletion::Deleted);
         }
+        delete_empty_folders(card, game);
         removed.games += usize::from(a_file_deleted);
     }
     for (path, _) in manifest.bios_files() {
@@ -80,6 +82,13 @@ pub fn remove_all(card: &Card, manifest: &Manifest) -> Removed {
         }
     }
     removed
+}
+
+/// Deletes the folder of `game`, when it's a Neo Geo game's own and its files' going left it empty.
+fn delete_empty_folders(card: &Card, game: &GameRecord) {
+    for file in &game.files {
+        card.delete_empty_set_folder(&file.path);
+    }
 }
 
 impl Removed {
@@ -106,7 +115,7 @@ mod tests {
     use super::*;
     use crate::card::{self, IoProblem};
     use crate::hash::md5;
-    use crate::manifest::{BiosRecord, FileRecord, GameRecord, Source};
+    use crate::manifest::{BiosRecord, FileRecord, Source};
     use std::fs;
     use tempfile::TempDir;
 

@@ -232,6 +232,7 @@
     "end_failed": " ❌",
     "marked_failed": "❌ {line}",
     "re_adding": "{game}'s file was deleted from the Pocket, so it's copied again.",
+    "re_adding_files": "Files of {game} were deleted from the Pocket, so they're copied again: {files}.",
     "copying_game": "Copying {game} to {path}…",
     "copying_game_from_zip": "Copying {game} to {path}, unzipped from {zip}…",
     "copying_game_from_unlisted_zip": "Copying {game} from {zip}, looking inside it since RomM didn't list what's in it…",

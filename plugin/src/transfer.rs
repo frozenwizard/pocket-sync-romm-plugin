@@ -11,8 +11,8 @@ use std::time::Duration;
 use zip::ZipArchive;
 use zip::result::ZipError;
 
-use crate::card::{AssetPath, BiosFile, Card, FileError, IoProblem};
-use crate::choose::{self, Choice, Unpack};
+use crate::card::{self, AssetPath, BiosFile, Card, FileError, IoProblem};
+use crate::choose::{self, Choice, RommFile, Unpack};
 use crate::hash::{Fingerprint, Fingerprinter, same_md5};
 use crate::manifest::{BiosRecord, FileRecord, GameRecord, Source};
 use crate::pocket_sync::PocketSync;
@@ -168,22 +168,81 @@ pub fn copy_game(
         }
     };
     let path = place(copier.card, &from, checked.size, destination.over, &path)?;
-    let record = FileRecord {
-        path,
-        size: checked.size,
-        md5: checked.md5,
-        romm_file_id: file.id,
-        romm_file_name: file.name.clone(),
-        romm_file_size: file.size,
-        romm_file_md5: file.md5.clone(),
-        source,
-    };
+    let record = file_record(file, path, checked, source);
     Ok(GameRecord::new(
         game.log_name(),
         destination.platform.into(),
         vec![record],
         destination.added_at.into(),
     ))
+}
+
+/// Copies `files` of Neo Geo game `game` onto the Pocket, each where nothing is, and returns the
+/// game's record for the manifest: `recorded`'s files too, when it's on the Pocket already and
+/// `files` are those gone from the card. `added_at` is when it was first put on the Pocket. Every
+/// file is downloaded into `host/tmp/<game ID>/` and checked before any is written to the card. When
+/// one can't be written, those written before it are deleted, so the card never keeps part of a
+/// game that wasn't recorded (Architecture §9.6, step 6).
+pub fn copy_set(
+    pocket_sync: &mut impl PocketSync,
+    copier: &Copier,
+    game: &Game,
+    files: &[Choice],
+    recorded: Option<&GameRecord>,
+    added_at: &str,
+) -> Result<GameRecord, CopyError> {
+    let staged = stage(copier, &game.id.to_string())?;
+    let mut checked = Vec::new();
+    for (index, choice) in files.iter().enumerate() {
+        let file = &choice.file;
+        let download = romm::game_file(copier.base, copier.sign_in, game.id, file.id, &file.name);
+        let to = staged.path(&format!("{DOWNLOADED}-{index}"));
+        let md5 = file.md5.as_deref();
+        let fingerprint = download_checked(pocket_sync, copier, &download, file.size, md5, &to)?;
+        checked.push((choice, to, fingerprint));
+    }
+    let mut records = recorded.map_or(Vec::new(), |record| record.files.clone());
+    let mut written: Vec<String> = Vec::new();
+    for (choice, from, fingerprint) in checked {
+        let placed = place(copier.card, &from, fingerprint.size, None, &choice.path);
+        let path = placed.inspect_err(|_| {
+            for path in &written {
+                // One that can't be deleted is in the way at the next sync, and Repair's to adopt.
+                let _ = copier.card.delete_managed(path);
+            }
+            copier.card.delete_empty_set_folder(&choice.path);
+        })?;
+        written.push(path.clone());
+        let record = file_record(&choice.file, path, fingerprint, Source::File);
+        match records
+            .iter_mut()
+            .find(|old| card::same_path(&old.path, &record.path))
+        {
+            Some(old) => *old = record,
+            None => records.push(record),
+        }
+    }
+    Ok(GameRecord::new(
+        game.log_name(),
+        card::NEO_GEO_PLATFORM.into(),
+        records,
+        added_at.into(),
+    ))
+}
+
+/// The record of RomM's `file`, written to the card at `path` as `written` describes, from
+/// `source`.
+fn file_record(file: &RommFile, path: String, written: Fingerprint, source: Source) -> FileRecord {
+    FileRecord {
+        path,
+        size: written.size,
+        md5: written.md5,
+        romm_file_id: file.id,
+        romm_file_name: file.name.clone(),
+        romm_file_size: file.size,
+        romm_file_md5: file.md5.clone(),
+        source,
+    }
 }
 
 /// Copies BIOS file `bios`, which is RomM's firmware file `firmware`, onto the Pocket as it is, and
