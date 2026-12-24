@@ -54,6 +54,14 @@ _Avoid_: emulator
 A file a core needs besides the game, such as a console's boot ROM, named by a fixed `filename` in the core's `data.json`. RomM keeps them as its systems' firmware.
 _Avoid_: firmware (RomM's word, and Pocket Sync's word for the Pocket's own system software), BIOS on its own
 
+**Instance JSON**:
+A file a core comes with in `Assets/<platform>/<author>.<core>/`, one for each game it plays, naming the game's folder and the files to load from it. Neo Geo cores load every game through one, and name its save after it. The plugin only reads them.
+_Avoid_: setup JSON, game JSON
+
+**Darksoft set**:
+A Neo Geo game as a folder of decrypted files with fixed names (`prom`, `srom`, `m1rom`, `vroma0`, `crom0`, sometimes `prom1`), the layout of Darksoft's packs and the one the Pocket's Neo Geo cores load. In RomM, a game made of several files, or a zip of them.
+_Avoid_: romset, MAME set (a different format the cores can't load)
+
 **Pocket collection**:
 The one regular RomM collection a Pocket mirrors: the games in it are the games that belong on the Pocket. Games sent to the Pocket with Install on device are added to it.
 _Avoid_: home collection, followed collections, device collection
