@@ -71,7 +71,6 @@ keys! {
     ServerSettings => "settings.server_settings",
     SettingUsualValue => "settings.usual_value",
     SettingOtherValue => "settings.other_value",
-    SentenceSeparator => "sentence_separator",
     SettingDetail => "settings.detail",
     Games => "settings.games",
     ChangeCollection => "settings.change_collection",

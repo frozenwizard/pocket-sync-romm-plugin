@@ -582,7 +582,7 @@ pub fn collection(
     }
     PluginMessage::Choice {
         name: COLLECTION.into(),
-        query: sentences.join(strings.get(Key::SentenceSeparator)),
+        query: sentences.join("\n"),
         choices: collection_buttons(strings, labels, page)
             .into_iter()
             .map(|(_, label)| label)
@@ -1236,7 +1236,7 @@ mod tests {
             panic!("{second:?}");
         };
         assert!(
-            query.ends_with("It mirrors Favourites now. Page 2 of 2."),
+            query.ends_with("onto the Pocket.\nIt mirrors Favourites now.\nPage 2 of 2."),
             "{query}"
         );
         let second = buttons(second);

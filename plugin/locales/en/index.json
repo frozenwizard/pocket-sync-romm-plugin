@@ -1,10 +1,10 @@
 {
   "server": {
-    "query": "What's the address of your RomM server? It starts with http:// or https://, such as https://romm.example.com",
-    "change_query": "What's the new address of your RomM server? It's now {host}"
+    "query": "What's the address of your RomM server?\nIt starts with http:// or https://, such as https://romm.example.com",
+    "change_query": "What's the new address of your RomM server?\nIt's now {host}"
   },
   "bad_server": {
-    "query": "That isn't a server address RomM Sync can use. It starts with http:// or https:// and names the server, such as https://romm.example.com or http://192.168.1.5:8080.",
+    "query": "That isn't a server address RomM Sync can use.\nIt starts with http:// or https:// and names the server, such as https://romm.example.com or http://192.168.1.5:8080.",
     "try_again": "Try again",
     "cancel": "Cancel"
   },
@@ -20,13 +20,13 @@
     "back": "Back"
   },
   "unpair": {
-    "query": "Unpair this Pocket from RomM? Its device is deleted in RomM, and the RomM address and sign-in are deleted from the Pocket. The Pocket keeps its ID and its saves.",
-    "query_with_files": "Unpair this Pocket from RomM? Its device is deleted in RomM, and the RomM address and sign-in are deleted from the Pocket, with the games and BIOS files RomM Sync put on it (games: {games}, BIOS files: {bios_files}). The Pocket keeps its ID and its saves.",
-    "query_manifest_unreadable": "Unpair this Pocket from RomM? Its device is deleted in RomM, and the RomM address and sign-in are deleted from the Pocket. RomM Sync can't read romm-sync/manifest.json, its record of the games and BIOS files it put on the Pocket, so they stay, and the manifest is deleted. The Pocket keeps its ID and its saves."
+    "query": "Unpair this Pocket from RomM?\nIts device is deleted in RomM, and the RomM address and sign-in are deleted from the Pocket.\nThe Pocket keeps its ID and its saves.",
+    "query_with_files": "Unpair this Pocket from RomM?\nIts device is deleted in RomM, and the RomM address and sign-in are deleted from the Pocket, with the games and BIOS files RomM Sync put on it (games: {games}, BIOS files: {bios_files}).\nThe Pocket keeps its ID and its saves.",
+    "query_manifest_unreadable": "Unpair this Pocket from RomM?\nIts device is deleted in RomM, and the RomM address and sign-in are deleted from the Pocket.\nRomM Sync can't read romm-sync/manifest.json, its record of the games and BIOS files it put on the Pocket, so they stay, and the manifest is deleted.\nThe Pocket keeps its ID and its saves."
   },
   "new_device": {
-    "query": "Pairing gave this Pocket a new device in RomM instead of the one it synced with before: that one was deleted in RomM, or {host} is a different RomM server. Pair as new device to sync with the new one: the games and BIOS files RomM Sync already put on the Pocket stay, but it no longer updates or removes them. Or unpair to delete the new device, and remove those files. Nothing is saved until you choose.",
-    "other_device_records_query": "The games and BIOS files RomM Sync put on this Pocket were recorded with a different RomM device than the one it's paired with now: that one was deleted in RomM, or {host} is a different RomM server. Pair as new device to sync with the one it's paired with now: those files stay on the Pocket, but RomM Sync no longer updates or removes them. Or unpair to delete this Pocket's device in RomM, and remove those files. Nothing changes until you choose.",
+    "query": "Pairing gave this Pocket a new device in RomM instead of the one it synced with before: that one was deleted in RomM, or {host} is a different RomM server.\nPair as new device to sync with the new one: the games and BIOS files RomM Sync already put on the Pocket stay, but it no longer updates or removes them.\nOr unpair to delete the new device, and remove those files.\nNothing is saved until you choose.",
+    "other_device_records_query": "The games and BIOS files RomM Sync put on this Pocket were recorded with a different RomM device than the one it's paired with now: that one was deleted in RomM, or {host} is a different RomM server.\nPair as new device to sync with the one it's paired with now: those files stay on the Pocket, but RomM Sync no longer updates or removes them.\nOr unpair to delete this Pocket's device in RomM, and remove those files.\nNothing changes until you choose.",
     "pair": "Pair as new device"
   },
   "menu": {
@@ -36,17 +36,16 @@
     "exit": "Exit"
   },
   "confirm_sync": {
-    "query": "The {collection} collection no longer has some of the games RomM Sync put on this Pocket, so this sync removes them from the Pocket (games: {count}). Their saves stay on the Pocket. Show details lists them in the log.",
-    "query_with_changes": "The {collection} collection no longer has some of the games RomM Sync put on this Pocket, so this sync removes them from the Pocket (games: {count}). Their saves stay on the Pocket. It also makes the other changes RomM asks for (new games: {games}, updated: {updates}, renamed: {renames}, BIOS files: {bios_files}, {size} to download). Show details lists them in the log.",
+    "query": "The {collection} collection no longer has some of the games RomM Sync put on this Pocket, so this sync removes them from the Pocket (games: {count}).\nTheir saves stay on the Pocket.\nShow details lists them in the log.",
+    "query_with_changes": "The {collection} collection no longer has some of the games RomM Sync put on this Pocket, so this sync removes them from the Pocket (games: {count}).\nTheir saves stay on the Pocket.\nIt also makes the other changes RomM asks for (new games: {games}, updated: {updates}, renamed: {renames}, BIOS files: {bios_files}, {size} to download).\nShow details lists them in the log.",
     "sync": "Sync",
     "show_details": "Show details"
   },
   "repair": {
-    "query": "Repair checks every game and BIOS file RomM Sync syncs against the manifest and RomM, reading each one back from the card, which can take a few minutes. It replaces damaged files, records files identical to RomM's, and cleans up after stopped syncs."
+    "query": "Repair checks every game and BIOS file RomM Sync syncs against the manifest and RomM, reading each one back from the card, which can take a few minutes.\nIt replaces damaged files, records files identical to RomM's, and cleans up after stopped syncs."
   },
-  "sentence_separator": " ",
   "collection": {
-    "query": "Which of your RomM collections should this Pocket mirror? The games in it are copied onto the Pocket.",
+    "query": "Which of your RomM collections should this Pocket mirror?\nThe games in it are copied onto the Pocket.",
     "now": "It mirrors {collection} now.",
     "page": "Page {page} of {pages}.",
     "use_analogue_pocket": "Use \"Analogue Pocket\"",
@@ -301,7 +300,7 @@
     "saves_synced": "Saves uploaded to RomM: {uploaded}, copied from RomM: {downloaded}, deleted from the Pocket: {deleted}, save conflicts: {conflicts}, couldn't be synced: {not_synced} (games: {count})"
   },
   "save_conflict": {
-    "query": "{game}'s save changed on the Pocket and in RomM since the last sync. Pocket: {pocket}. RomM: {romm}. The copy you don't choose is kept too: in RomM, or backed up on this computer.",
+    "query": "{game}'s save changed on the Pocket and in RomM since the last sync.\nPocket: {pocket}\nRomM: {romm}\nThe copy you don't choose is kept too: in RomM, or backed up on this computer.",
     "pocket_changed": "changed ({size})",
     "pocket_deleted": "deleted",
     "pocket_new": "a save it never synced ({size})",
