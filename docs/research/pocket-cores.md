@@ -76,7 +76,7 @@ A save is a `nonvolatile` slot: the Pocket loads it with the game and writes it 
 - **Extension.** The save "will take on the extension of the first extension in the nonvolatile data slot's extension list", so `["sav", "srm"]` writes `.sav`.
 - **Folder.** With bit 1 set, a core-specific save goes in `Saves/<platform>/<author>.<core>/`. Otherwise it goes in the platform's folder, `Saves/<platform>/common/` (the docs give only the core-specific path).
 
-Every core in the openFPGA library inventory (`_data/cores/*.yml`, `main` on 2026-12-02, newest release of each) for the plugin's platforms has its game in slot 0, and each save slot has `sav` as its first extension and bit 1 clear. So a Pocket save is `Saves/<platform>/common/<file stem>.sav`, named after the game's file, as [Architecture §10.1](../Architecture.md#101-where-saves-live) has it. The inventory drops `nonvolatile` and bit 2, so the survey takes a slot without a fixed `filename` to be a save by its name ("Save", "Save RAM", "NVRAM"), and can't show that it's named after the game. Other slots without a fixed `filename` hold files written beside a game that aren't synced: mincer_ray.GBA's `.rtc` clock, BitBird.GBA's `.gbkstat` play time and clock, Mirlo64's `.mpk` Controller Pak, and palettes and borders.
+Every core in the openFPGA library inventory (`_data/cores/*.yml`, `main` on 2026-12-02, newest release of each) for the plugin's platforms has its game in slot 0, apart from obsidian.Vectrex, and each save slot has `sav` as its first extension and bit 1 clear. So a Pocket save is `Saves/<platform>/common/<file stem>.sav`, named after the game's file, as [Architecture §10.1](../Architecture.md#101-where-saves-live) has it. The inventory drops `nonvolatile` and bit 2, so the survey takes a slot without a fixed `filename` to be a save by its name ("Save", "Save RAM", "NVRAM"), and can't show that it's named after the game. Other slots without a fixed `filename` hold files written beside a game that aren't synced: mincer_ray.GBA's `.rtc` clock, BitBird.GBA's `.gbkstat` play time and clock, Mirlo64's `.mpk` Controller Pak, and palettes and borders.
 
 ### BIOS files
 
@@ -196,7 +196,9 @@ From the [openFPGA library](https://github.com/openfpga-library/analogue-pocket)
 
 Not mapped:
 
-- Arcade, Neo Geo (`ng`) and CD systems (`pcecd`, `megacd`, `ngcd`, `playstation`, `saturn`, `cdi`): Architecture §2 leaves them out.
+- Arcade and CD systems (`pcecd`, `megacd`, `ngcd`, `playstation`, `saturn`, `cdi`): Architecture §2 leaves them out.
+- obsidian.Vectrex 0.9.4 has an instance JSON in slot 0, to load a game with its screen overlay, and the game in slot 1. Its README says a `.vec` in `Assets/vectrex/common/`, where the plugin puts it, can be picked by hand instead, without the overlay. Not tested on a Pocket.
+- Neo Geo (`ng`) isn't in this table: its games load through instance JSONs, as Darksoft sets only. See [neo-geo.md](neo-geo.md).
 - Computers that load disks and tapes: C64, VIC-20, MSX, Amstrad CPC, ZX Spectrum, Atari ST, Amiga, BBC Micro, PC/XT, Macintosh, X68000.
 - Super Game Boy (`sgb`): its own platform. Game Boy games go to `gb`.
 - GameKing (`game_king`) and GameTank (`gametank`): RomM has no system for them.
