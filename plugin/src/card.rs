@@ -16,6 +16,7 @@ use crate::hash;
 use crate::romm::SignIn;
 
 mod cores;
+mod neo_geo;
 
 pub use cores::{BiosFile, Core, Extensions, UnreadableCore};
 
@@ -793,6 +794,15 @@ pub fn in_assets(path: &str) -> bool {
         && !path.contains('\\')
         && path.len() > ASSETS.len() + 1
         && parts.all(|part| !matches!(part, "" | "." | ".."))
+}
+
+/// Whether `name` is a plain file name the card can hold: not empty, `.` or `..`, and with no
+/// folder separator, control character or other character FAT32 and exFAT can't hold.
+fn plain_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..")
+        && !name
+            .chars()
+            .any(|c| c.is_control() || NOT_ON_CARD.contains(&c))
 }
 
 /// Whether paths `a` and `b` name the same file on the card. FAT32 and exFAT don't tell capitals

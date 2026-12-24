@@ -10,7 +10,7 @@ use extism_pdk::json::Value;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use super::{CORES, Card, FileError, NOT_ON_CARD, read_json};
+use super::{CORES, Card, FileError, plain_name, read_json};
 
 /// A data slot whose file belongs to this core only, in `Assets/<platform>/<core>/`, not to its
 /// platform (bit 1 of `parameters`).
@@ -162,15 +162,6 @@ impl DataSlot {
             path: format!("Assets/{platform}/{owner}/{name}"),
         })
     }
-}
-
-/// Whether `name` is a plain file name the card can hold: not empty, `.` or `..`, and with no
-/// folder separator, control character or other character FAT32 and exFAT can't hold.
-fn plain_name(name: &str) -> bool {
-    !matches!(name, "" | "." | "..")
-        && !name
-            .chars()
-            .any(|c| c.is_control() || NOT_ON_CARD.contains(&c))
 }
 
 /// A number as cores write them: `129`, `"129"` or `"0x81"`. Anything else counts as 0.
