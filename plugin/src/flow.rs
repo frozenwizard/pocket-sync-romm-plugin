@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use crate::bios::{self, NotFound};
 use crate::card::{
-    self, AssetPath, BiosFile, Card, FileError, InstanceJsonProblem, InstanceJsons, IoProblem,
-    NEO_GEO_CORE, NEO_GEO_PLATFORM, PocketCollection, PocketId, PocketIdError, Recovered,
-    RejectedInstanceJson, SaveMove, Setting, Unreadable, UnreadableCore,
+    self, AssetPath, BiosFile, Card, FileError, FileMove, InstanceJsonProblem, InstanceJsons,
+    IoProblem, NEO_GEO_CORE, NEO_GEO_PLATFORM, PocketCollection, PocketId, PocketIdError,
+    Recovered, RejectedInstanceJson, SaveMove, Setting, Unreadable, UnreadableCore,
 };
 use crate::choose::neo_geo::{NoInstanceJsons, SetChoice, choose_sets};
 use crate::choose::{self, Choice, ROMM_REGION_ORDER, Skip, Unpack};
@@ -33,7 +33,7 @@ use crate::saves::{
 };
 use crate::staging::Staging;
 use crate::store::Backups;
-use crate::transfer::{self, Copier, CopyError, Destination, GameError, Stop};
+use crate::transfer::{self, Copier, CopyError, Destination, GameError, SetError, Stop};
 use crate::ui::{
     self, BadServerChoice, CollectionChoice, ConfirmSyncChoice, ConnectChoice, HostMessage, Key,
     ListChoice, MenuChoice, NewDeviceChoice, OptionsChoice, PluginMessage, RepairChoice,
@@ -1416,7 +1416,7 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
                     continue;
                 }
             };
-            let records = &mut manifest;
+            let (id, records) = (game.id, &mut manifest);
             let planned = plan_neo_geo_game(
                 strings,
                 game,
@@ -1428,8 +1428,11 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
             );
             match planned {
                 SetPlanned::Copy(copy) => to_copy.push(copy),
+                SetPlanned::Rename(rename) => renames.push(rename),
                 SetPlanned::OnPocket => on_pocket += 1,
-                SetPlanned::Skipped => continue,
+                SetPlanned::Skipped if manifest.game(id).is_none() => continue,
+                // It stays on the Pocket as it is.
+                SetPlanned::Skipped => {}
             }
             games_platforms.insert(NEO_GEO_PLATFORM.to_string());
             continue;
@@ -1482,9 +1485,11 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
             Plan::Rename { from, to } => renames.push(ToRename {
                 game_id: game.id,
                 name,
-                from,
-                to,
-                romm_file_name: choice.file.name,
+                rename: Rename::File {
+                    from,
+                    to,
+                    romm_file_name: choice.file.name,
+                },
             }),
             Plan::RenameBlocked(path) => {
                 let values = [("game", name.as_str()), ("path", path.as_str())];
@@ -1656,6 +1661,7 @@ fn choose_neo_geo_games(
 /// What a sync does with a Neo Geo game.
 enum SetPlanned {
     Copy(ToCopy),
+    Rename(ToRename),
     OnPocket,
     /// Nothing, as the log says.
     Skipped,
@@ -1678,8 +1684,27 @@ fn plan_neo_geo_game(
         record.name = name.clone();
     }
     match plan::plan_set(game.id, &choice, manifest, removing, card) {
-        SetPlan::Add => return SetPlanned::Copy(ToCopy::set(game, choice.files, false)),
-        SetPlan::ReAdd(files) => return SetPlanned::Copy(ToCopy::set(game, files, true)),
+        SetPlan::Add => {
+            return SetPlanned::Copy(ToCopy::set(game, choice.files, SetCopyKind::Add));
+        }
+        SetPlan::ReAdd(files) => {
+            return SetPlanned::Copy(ToCopy::set(game, files, SetCopyKind::ReAdd));
+        }
+        SetPlan::Update(files) => {
+            return SetPlanned::Copy(ToCopy::set(game, files, SetCopyKind::Update));
+        }
+        SetPlan::Rename(moves) => {
+            let folder = choice.folder_path;
+            return SetPlanned::Rename(ToRename {
+                game_id: game.id,
+                name,
+                rename: Rename::Set { moves, folder },
+            });
+        }
+        SetPlan::RenameBlocked(path) => {
+            let values = [("game", name.as_str()), ("path", path.as_str())];
+            pocket_sync.log(&strings.fill(Key::FolderRenameBlocked, &values));
+        }
         SetPlan::OnPocket => return SetPlanned::OnPocket,
         // Without the line pointing to Repair, which doesn't adopt Neo Geo games yet.
         SetPlan::InTheWay(path) => {
@@ -1845,15 +1870,15 @@ fn hold_games(strings: &Strings, planned: &mut PlannedSync, pocket_sync: &mut im
             None => true,
         }
     });
-    planned
-        .renames
-        .retain(|rename| match holder(rename.to.as_str()) {
+    planned.renames.retain(
+        |rename| match rename.targets().into_iter().find_map(holder) {
             Some(held) => {
                 blocked.push((rename.name.clone(), held));
                 false
             }
             None => true,
-        });
+        },
+    );
     planned.adopts.retain(|adopt| {
         let path = adopt.record.file().map_or("", |file| file.path.as_str());
         match holder(path) {
@@ -2172,8 +2197,22 @@ enum GameCopy {
         /// The Pocket platform it's recorded for.
         platform: String,
     },
-    /// These files of a Neo Geo game: all of them, or when `again`, those gone from the card.
-    Set { files: Vec<Choice>, again: bool },
+    /// These files of a Neo Geo game, copied as `kind` says.
+    Set {
+        files: Vec<Choice>,
+        kind: SetCopyKind,
+    },
+}
+
+/// How a Neo Geo game's files are copied onto the Pocket.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SetCopyKind {
+    /// All of them, for the first time: `SetPlan::Add`.
+    Add,
+    /// Those gone from the card: `SetPlan::ReAdd`.
+    ReAdd,
+    /// Those that changed in RomM, over the game's own, and any missing: `SetPlan::Update`.
+    Update,
 }
 
 /// How a game is copied onto the Pocket.
@@ -2211,9 +2250,9 @@ impl ToCopy {
         ToCopy { game, copy }
     }
 
-    /// Files `files` of Neo Geo game `game`, copied `again` when they're gone from the card.
-    fn set(game: Game, files: Vec<Choice>, again: bool) -> Self {
-        let copy = GameCopy::Set { files, again };
+    /// Files `files` of Neo Geo game `game`, copied as `kind` says.
+    fn set(game: Game, files: Vec<Choice>, kind: SetCopyKind) -> Self {
+        let copy = GameCopy::Set { files, kind };
         ToCopy { game, copy }
     }
 
@@ -2229,21 +2268,83 @@ impl ToCopy {
     fn updates(&self) -> bool {
         match &self.copy {
             GameCopy::File { kind, .. } => !matches!(kind, CopyKind::Add | CopyKind::ReAdd),
-            GameCopy::Set { .. } => false,
+            GameCopy::Set { kind, .. } => *kind == SetCopyKind::Update,
         }
     }
 }
 
-/// A game RomM renamed, to rename on the Pocket with its saves: `Plan::Rename`.
+/// A game RomM renamed, to rename on the Pocket.
 struct ToRename {
     game_id: u64,
     /// The game's name, for the log.
     name: String,
-    /// Its path on the card now, and the one it's renamed to.
-    from: AssetPath,
-    to: AssetPath,
-    /// RomM's new name for its file, for the manifest.
-    romm_file_name: String,
+    rename: Rename,
+}
+
+/// What's renamed of a game.
+enum Rename {
+    /// Its one file, with its saves: `Plan::Rename`.
+    File {
+        /// Its path on the card now, and the one it's renamed to.
+        from: AssetPath,
+        to: AssetPath,
+        /// RomM's new name for its file, for the manifest.
+        romm_file_name: String,
+    },
+    /// A Neo Geo game's folder: `SetPlan::Rename`.
+    Set {
+        moves: Vec<FileMove>,
+        /// The folder they're moved to.
+        folder: String,
+    },
+}
+
+impl ToRename {
+    /// The paths its files are renamed to.
+    fn targets(&self) -> Vec<&str> {
+        match &self.rename {
+            Rename::File { to, .. } => vec![to.as_str()],
+            Rename::Set { moves, .. } => moves.iter().map(|moved| moved.to.as_str()).collect(),
+        }
+    }
+}
+
+impl Rename {
+    /// What the log says of it.
+    fn lines(&self) -> RenameLines<'_> {
+        match self {
+            Rename::File { to, .. } => RenameLines {
+                renaming: Key::RenamingGame,
+                blocked: Key::RenameBlocked,
+                path: to.as_str(),
+            },
+            Rename::Set { folder, .. } => RenameLines {
+                renaming: Key::RenamingFolder,
+                blocked: Key::FolderRenameBlocked,
+                path: folder,
+            },
+        }
+    }
+
+    /// Renames it on `card`. The error says at which new path it failed, and why.
+    fn on_card(&self, card: &Card) -> Result<(), (String, FileError)> {
+        match self {
+            Rename::File { from, to, .. } => card
+                .rename_managed(from, to)
+                .map_err(|error| (to.as_str().into(), error)),
+            Rename::Set { moves, .. } => card.rename_set(moves),
+        }
+    }
+}
+
+/// What the log says of a rename.
+struct RenameLines<'a> {
+    /// The line saying it's under way.
+    renaming: Key,
+    /// The line saying something is already at its new path.
+    blocked: Key,
+    /// The game's new file or folder, for `renaming`.
+    path: &'a str,
 }
 
 /// A game whose file on the Pocket is identical to RomM's, recorded as `record` without copying it:
@@ -2524,11 +2625,12 @@ fn recorded_files(manifest: &Manifest) -> HashMap<u64, CopiedFrom> {
 
 /// The games of `manifest` whose saves a sync syncs, as `syncs` says of each ID, with their save
 /// records, each on the RomM file it was copied from, whose Pocket channel holds its save
-/// (Architecture §10.1). A game recorded outside `Assets/` has no save the plugin touches.
+/// (Architecture §10.1). A game recorded outside `Assets/` has no save the plugin touches, and a Neo
+/// Geo game none it syncs yet.
 fn save_games(manifest: &Manifest, syncs: impl Fn(u64) -> bool) -> Vec<SaveGame> {
     manifest
         .games_by_id()
-        .filter(|&(id, _)| syncs(id))
+        .filter(|&(id, record)| syncs(id) && record.platform != NEO_GEO_PLATFORM)
         .filter_map(|(id, record)| {
             let file = record.file()?;
             Some(SaveGame {
@@ -2991,31 +3093,54 @@ fn rename_games(
     let strings = &run.strings;
     let mut renamed = 0;
     for to_rename in renames {
-        let (name, to) = (to_rename.name.as_str(), to_rename.to.as_str());
-        pocket_sync.write(&strings.fill(Key::RenamingGame, &[("game", name), ("path", to)]));
-        let renamed_file = run.card.rename_managed(&to_rename.from, &to_rename.to);
-        end_line(strings, renamed_file.is_ok(), pocket_sync);
-        match renamed_file {
+        let (game, rename) = (("game", to_rename.name.as_str()), &to_rename.rename);
+        let lines = rename.lines();
+        pocket_sync.write(&strings.fill(lines.renaming, &[game, ("path", lines.path)]));
+        let done = rename.on_card(&run.card);
+        end_line(strings, done.is_ok(), pocket_sync);
+        match done {
             Ok(()) => {
-                let save = move_saves(run, name, &to_rename.from, &to_rename.to, pocket_sync);
-                if let Some(record) = manifest.game_mut(to_rename.game_id) {
-                    record.record_rename(&to_rename.to, &to_rename.romm_file_name, save);
-                }
+                record_rename(run, manifest, to_rename, pocket_sync);
                 renamed += 1;
             }
-            Err(FileError::Io(IoProblem::Exists)) => {
-                let values = [("game", name), ("path", to)];
-                pocket_sync.log(&strings.fill(Key::RenameBlocked, &values));
+            Err((path, FileError::Io(IoProblem::Exists))) => {
+                pocket_sync.log(&strings.fill(lines.blocked, &[game, ("path", &path)]));
             }
-            Err(error) => {
-                let values = [("game", name)];
-                log_file_error(strings, Key::GameNotRenamed, &values, &error, pocket_sync);
+            Err((_, error)) => {
+                log_file_error(strings, Key::GameNotRenamed, &[game], &error, pocket_sync);
             }
         }
     }
     let (renamed, total) = (renamed.to_string(), renames.len().to_string());
     let values = [("renamed", renamed.as_str()), ("total", total.as_str())];
     pocket_sync.log(&strings.fill(Key::GamesRenamed, &values));
+}
+
+/// Records `to_rename`, just renamed on the card, in `manifest`, moving its saves first.
+fn record_rename(
+    run: &Run,
+    manifest: &mut Manifest,
+    to_rename: &ToRename,
+    pocket_sync: &mut impl PocketSync,
+) {
+    let record = manifest.game_mut(to_rename.game_id);
+    match &to_rename.rename {
+        Rename::File {
+            from,
+            to,
+            romm_file_name,
+        } => {
+            let save = move_saves(run, &to_rename.name, from, to, pocket_sync);
+            if let Some(record) = record {
+                record.record_rename(to, romm_file_name, save);
+            }
+        }
+        Rename::Set { moves, .. } => {
+            if let Some(record) = record {
+                record.record_moves(moves);
+            }
+        }
+    }
 }
 
 /// The kinds of save the Pocket's cores keep beside a game: its save, and a Game Boy Advance
@@ -3454,7 +3579,14 @@ fn copy_games(
                 transfer::copy_game(pocket_sync, copier, game, choice, &destination)
             }
             GameCopy::Set { files, .. } => {
-                transfer::copy_set(pocket_sync, copier, game, files, recorded, &added_at)
+                let copied =
+                    transfer::copy_set(pocket_sync, copier, game, files, recorded, &added_at);
+                copied.map_err(|SetError { error, replaced }| {
+                    if let Some(record) = replaced {
+                        record_with_saves(run, manifest, game.id, *record, pocket_sync);
+                    }
+                    error
+                })
             }
         };
         end_line(strings, copied_game.is_ok(), pocket_sync);
@@ -3513,16 +3645,20 @@ fn log_copying(strings: &Strings, name: &str, copy: &GameCopy, pocket_sync: &mut
     let game = ("game", name);
     let (choice, kind) = match copy {
         GameCopy::File { choice, kind, .. } => (choice, kind),
-        GameCopy::Set { files, again } => {
-            if *again {
-                let names: Vec<&str> = files.iter().map(|file| file.file.name.as_str()).collect();
-                let values = [game, ("files", &names.join(", "))];
-                pocket_sync.log(&strings.fill(Key::ReAddingFiles, &values));
-            }
+        GameCopy::Set { files, kind } => {
+            let names: Vec<&str> = files.iter().map(|file| file.file.name.as_str()).collect();
+            let names = names.join(", ");
+            let names = ("files", names.as_str());
             // They all go into the game's folder.
             let folder = files.first().and_then(|file| file.path.rsplit_once('/'));
-            let path = folder.map_or("", |(folder, _)| folder);
-            pocket_sync.write(&strings.fill(Key::CopyingGame, &[game, ("path", path)]));
+            let path = ("path", folder.map_or("", |(folder, _)| folder));
+            if *kind == SetCopyKind::ReAdd {
+                pocket_sync.log(&strings.fill(Key::ReAddingFiles, &[game, names]));
+            }
+            pocket_sync.write(&match kind {
+                SetCopyKind::Update => strings.fill(Key::UpdatingFiles, &[game, path, names]),
+                _ => strings.fill(Key::CopyingGame, &[game, path]),
+            });
             return;
         }
     };
@@ -7437,11 +7573,19 @@ mod tests {
     fn card_with_neo_geo() -> TempDir {
         let root = signed_in_card();
         fs::create_dir_all(root.path().join("Cores/Mazamars312.NeoGeo")).unwrap();
-        let slots = MSLUG2_FILES.map(|(name, ..)| json!({"id": 4, "filename": name}));
-        let instance = json!({"instance": {"data_path": "mslug2/", "data_slots": slots}});
-        let file = "Assets/ng/Mazamars312.NeoGeo/Metal Slug 2.json";
-        test_json::write(&root.path().join(file), &instance);
+        put_instance_json(&root, "mslug2", &["prom", "crom0"]);
         root
+    }
+
+    /// Writes the Neo Geo core's instance JSON loading `files` from the folder `folder`.
+    fn put_instance_json(root: &TempDir, folder: &str, files: &[&str]) {
+        let slots: Vec<_> = files
+            .iter()
+            .map(|name| json!({"id": 4, "filename": name}))
+            .collect();
+        let instance = json!({"instance": {"data_path": folder, "data_slots": slots}});
+        let file = format!("Assets/ng/Mazamars312.NeoGeo/{folder}.json");
+        test_json::write(&root.path().join(file), &instance);
     }
 
     /// RomM with `games` in the Pocket collection.
@@ -7457,18 +7601,24 @@ mod tests {
     /// RomM with Metal Slug 2, a Darksoft set, in the Pocket collection. Its `fpga` isn't one the
     /// core loads. The test adds its downloads.
     fn romm_listing_metal_slug() -> FakePocketSync {
-        let file = |name: &str, id: u64, bytes: &[u8]| {
-            json!({"id": id, "file_name": name, "file_size_bytes": bytes.len(),
+        romm_listing_metal_slug_as("mslug2", &MSLUG2_FILES)
+    }
+
+    /// `romm_listing_metal_slug`, its folder being `folder` and holding `files`, and `fpga`.
+    fn romm_listing_metal_slug_as(folder: &str, files: &[(&str, u64, &[u8])]) -> FakePocketSync {
+        let fpga: (&str, u64, &[u8]) = ("fpga", 73, b"for the Darksoft cartridge");
+        let files: Vec<_> = files
+            .iter()
+            .chain([&fpga])
+            .map(|(name, id, bytes)| {
+                json!({"id": id, "file_name": name, "file_size_bytes": bytes.len(),
                 "md5_hash": crate::hash::md5(bytes), "category": "game", "is_top_level": true,
                 "archive_members": null})
-        };
-        let mut files = MSLUG2_FILES
-            .map(|(name, id, bytes)| file(name, id, bytes))
-            .to_vec();
-        files.push(file("fpga", 73, b"for the Darksoft cartridge"));
+            })
+            .collect();
         romm_with_games(
             &json!([{"id": 40, "name": "Metal Slug 2", "platform_slug": "neogeoaes",
-            "is_physical": false, "missing_from_fs": false, "fs_name": "mslug2",
+            "is_physical": false, "missing_from_fs": false, "fs_name": folder,
             "has_multiple_files": true, "files": files}]),
         )
     }
@@ -7631,6 +7781,163 @@ mod tests {
         let game = ("game", "Metal Slug 2 (mslug2)");
         let core = ("core", NEO_GEO_CORE);
         let line = english().fill(Key::NoNeoGeoCore, &[game, core]);
+        assert_logged(&pocket_sync.lines, &line);
+    }
+
+    /// Metal Slug 2's files with a new `crom0`.
+    const NEW_SPRITES: [(&str, u64, &[u8]); 2] = [
+        ("prom", 71, b"the program"),
+        ("crom0", 72, b"better sprites"),
+    ];
+
+    /// What's in Metal Slug 2's file `name` on the card at `root`.
+    fn metal_slug_file(root: &TempDir, name: &str) -> String {
+        fs::read_to_string(root.path().join(MSLUG2).join(name)).unwrap()
+    }
+
+    #[test]
+    fn a_neo_geo_games_file_changed_in_romm_is_copied_over_the_old_one() {
+        let root = card_with_metal_slug();
+        let mut pocket_sync = romm_listing_metal_slug_as("mslug2", &NEW_SPRITES);
+        send_metal_slug_file(&mut pocket_sync, "crom0", b"better sprites");
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
+        assert_eq!(metal_slug_file(&root, "crom0"), "better sprites");
+        assert_eq!(metal_slug_file(&root, "prom"), "the program");
+        let md5 = crate::hash::md5(b"better sprites");
+        let record = metal_slug_record(&root);
+        assert_eq!(record["files"][1]["romm_file_md5"], md5);
+        let line = "Metal Slug 2 (mslug2): RomM's files changed, so these are copied to \
+                    Assets/ng/common/mslug2: crom0…";
+        assert_logged(&pocket_sync.lines, &done(line.into()));
+        // RomM's files now, so the next sync downloads nothing.
+        let mut pocket_sync = romm_listing_metal_slug_as("mslug2", &NEW_SPRITES);
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
+        assert_eq!(metal_slug_record(&root), record);
+    }
+
+    #[test]
+    fn a_file_the_neo_geo_core_loads_now_is_copied_and_one_it_no_longer_loads_stays() {
+        let root = card_with_metal_slug();
+        put_instance_json(&root, "mslug2", &["prom", "fpga"]);
+        let mut pocket_sync = romm_listing_metal_slug();
+        let url = "https://romm.example.com/api/roms/40/content/fpga?file_ids=73";
+        pocket_sync.respond("GET", url, 206, "for the Darksoft cartridge");
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
+        let all = ["crom0", "fpga", "prom"];
+        assert_eq!(metal_slug_folder(&root).unwrap(), all);
+        let record = metal_slug_record(&root);
+        assert_eq!(record["files"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_neo_geo_update_that_fails_partway_records_the_files_it_replaced() {
+        let root = card_with_metal_slug();
+        let both: [(&str, u64, &[u8]); 2] = [
+            ("prom", 71, b"new program"),
+            ("crom0", 72, b"better sprites"),
+        ];
+        // A folder where the second file's part goes stops it being written.
+        let blocked = root.path().join(MSLUG2).join("crom0.romm-sync.part/kept");
+        fs::create_dir_all(&blocked).unwrap();
+        let mut pocket_sync = romm_listing_metal_slug_as("mslug2", &both);
+        for (name, _, bytes) in both {
+            send_metal_slug_file(&mut pocket_sync, name, bytes);
+        }
+        play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
+        assert_eq!(metal_slug_file(&root, "prom"), "new program");
+        assert_eq!(metal_slug_file(&root, "crom0"), "the sprites");
+        // The next sync copies only the rest.
+        fs::remove_dir_all(blocked.parent().unwrap()).unwrap();
+        let mut pocket_sync = romm_listing_metal_slug_as("mslug2", &both);
+        send_metal_slug_file(&mut pocket_sync, "crom0", b"better sprites");
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
+        assert_eq!(metal_slug_file(&root, "crom0"), "better sprites");
+    }
+
+    #[test]
+    fn a_neo_geo_game_whose_folder_romm_renamed_moves_without_a_download() {
+        let root = card_with_metal_slug();
+        put_instance_json(&root, "mslug2a", &["prom", "crom0"]);
+        let mut pocket_sync = romm_listing_metal_slug_as("mslug2a", &MSLUG2_FILES);
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
+        assert_eq!(metal_slug_folder(&root), None);
+        let moved = "Assets/ng/common/mslug2a";
+        for (name, _, bytes) in MSLUG2_FILES {
+            assert_eq!(fs::read(root.path().join(moved).join(name)).unwrap(), bytes);
+        }
+        let record = metal_slug_record(&root);
+        assert_eq!(record["name"], "Metal Slug 2 (mslug2a)");
+        assert_eq!(record["files"][0]["path"], format!("{moved}/prom"));
+        assert_eq!(record["files"][1]["path"], format!("{moved}/crom0"));
+        let line = "Moving Metal Slug 2 (mslug2a) to Assets/ng/common/mslug2a, its folder's new \
+                    name in RomM…";
+        assert_logged(&pocket_sync.lines, &done(line.into()));
+    }
+
+    #[test]
+    fn a_neo_geo_game_moving_never_claims_a_file_of_the_users_in_its_new_folder() {
+        let root = card_with_metal_slug();
+        // crom0 is gone from the card, and the core doesn't load it from the new folder, where the
+        // user has a file with its name.
+        fs::remove_file(root.path().join(MSLUG2).join("crom0")).unwrap();
+        put_instance_json(&root, "mslug2a", &["prom"]);
+        let users = "Assets/ng/common/mslug2a/crom0";
+        put_file(&root, users, b"the user's");
+        let mut pocket_sync = romm_listing_metal_slug_as("mslug2a", &MSLUG2_FILES);
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
+        let files = metal_slug_record(&root)["files"].clone();
+        assert_eq!(files.as_array().unwrap().len(), 1);
+        assert_eq!(files[0]["path"], "Assets/ng/common/mslug2a/prom");
+        // Removing the game leaves it.
+        ends_at_menu(
+            &root,
+            &mut romm_with_games(&json!([])),
+            &["Sync now", "Sync"],
+        );
+        assert_eq!(fs::read(root.path().join(users)).unwrap(), b"the user's");
+    }
+
+    #[test]
+    fn a_neo_geo_game_moved_by_a_stopped_sync_isnt_downloaded_again() {
+        let root = card_with_metal_slug();
+        let before = metal_slug_record(&root)["files"].clone();
+        put_instance_json(&root, "mslug2a", &["prom", "crom0"]);
+        // Moved, but the sync stopped before recording it.
+        let moved = root.path().join("Assets/ng/common/mslug2a");
+        fs::rename(root.path().join(MSLUG2), &moved).unwrap();
+        let mut pocket_sync = romm_listing_metal_slug_as("mslug2a", &MSLUG2_FILES);
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
+        assert_eq!(metal_slug_folder(&root), None);
+        assert_eq!(metal_slug_record(&root)["files"], before);
+        let path = ("path", "Assets/ng/common/mslug2a/prom");
+        let values = [("game", "Metal Slug 2 (mslug2a)"), path];
+        assert_logged(&pocket_sync.lines, &english().fill(Key::InTheWay, &values));
+        // With no file in either folder, it's copied to the new one.
+        fs::remove_dir_all(&moved).unwrap();
+        let mut pocket_sync = romm_listing_metal_slug_as("mslug2a", &MSLUG2_FILES);
+        for (name, _, bytes) in MSLUG2_FILES {
+            send_metal_slug_file(&mut pocket_sync, name, bytes);
+        }
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
+        let files = metal_slug_record(&root)["files"].clone();
+        assert_eq!(files.as_array().unwrap().len(), 2);
+        assert_eq!(files[0]["path"], "Assets/ng/common/mslug2a/prom");
+    }
+
+    #[test]
+    fn a_neo_geo_game_stays_in_its_folder_when_something_is_in_the_new_one() {
+        let root = card_with_metal_slug();
+        let before = metal_slug_record(&root)["files"].clone();
+        put_instance_json(&root, "mslug2a", &["prom", "crom0"]);
+        let path = "Assets/ng/common/mslug2a/crom0";
+        put_file(&root, path, b"the user's");
+        let mut pocket_sync = romm_listing_metal_slug_as("mslug2a", &MSLUG2_FILES);
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
+        assert_eq!(metal_slug_folder(&root).unwrap(), ["crom0", "prom"]);
+        assert_eq!(metal_slug_record(&root)["files"], before);
+        assert_eq!(fs::read(root.path().join(path)).unwrap(), b"the user's");
+        let values = [("game", "Metal Slug 2 (mslug2a)"), ("path", path)];
+        let line = english().fill(Key::FolderRenameBlocked, &values);
         assert_logged(&pocket_sync.lines, &line);
     }
 
