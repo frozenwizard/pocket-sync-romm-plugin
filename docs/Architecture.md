@@ -27,7 +27,7 @@ No tool does this today. Pocket Sync manages cores, firmware and save backups, b
 
 - **Install on device** (M6): designed in [section 11](#11-install-on-device), built after v1.
 - **Shared saves:** carry a game on between the Pocket and Rommarch, RomP or RomM's web player, switched on one system at a time after testing on a real Pocket ([ADR 0001](adr/0001-pocket-saves-stay-separate.md), [10.7](#107-shared-saves-later)).
-- **Restore deleted saves:** a Settings option that brings back RomM's copy of saves deleted on the Pocket, one button per game plus **All**.
+- **Restore deleted saves:** a Settings option that brings back RomM's copy of saves deleted on the Pocket, one button per game plus **All**. It goes under Sync settings' **Saves**, which then opens a question of its own, with the Saves setting and Restore deleted saves.
 - **Translations** into other languages (v1 is English only). Support for them is built in M0.
 - **Save states** (the Pocket's Memories).
 - **pupdate** as a second plugin host.
@@ -77,7 +77,7 @@ A plugin is Rust compiled to WebAssembly (`wasm32-wasip1`) with [Extism](https:/
 |---|---|---|
 | Entry points | `start()` and `handle_response(HostMessage)`, each returning a `PluginMessage` | The plugin is a state machine: every question ends a call ([section 12](#12-control-flow)) |
 | Instance | One Extism plugin instance per run, used for `start` and every `handle_response`, dropped on `Exit`, an error or Stop | A run's state lives in memory: Extism resets an instance only after a call to `_start`, which the plugin doesn't export |
-| User interface | `PluginMessage::Choice { name, query, choices }` (one button per choice), `Text { name, query }`, `Exit`; `print_msg` writes to a log | Menus, confirmations and conflict questions are buttons; progress is log lines; no game lists or box art |
+| User interface | `PluginMessage::Choice { name, query, choices }` (one button per choice, laid out by Pocket Sync in a row under the query, wrapping onto more rows as needed; the plugin can't change the layout, but the query keeps its line breaks), `Text { name, query }`, `Exit`; `print_msg` writes to a log | Menus, confirmations and conflict questions are buttons, a few to a question so they stay readable ([5.5](#55-options-and-settings)); progress is log lines; no game lists or box art |
 | Answers | `HostMessage::Answer { name, value }` or `Kill` | `Kill` only arrives while the plugin waits for an answer |
 | Stopping | Pocket Sync's Stop cancels the plugin at once, even mid-call (Extism cancel handle) | Every write must survive being cut off ([section 13](#13-safety-rules)) |
 | Files | Two folders, through WASI: `pocket/` is the card root, `host/` is a private folder on the computer | Card data, including the server address and sign-in, in `pocket/romm-sync/`; temp files and backups in `host/` |
@@ -136,13 +136,13 @@ The card is the whole record: any computer that syncs the Pocket sees the same P
 1. Pocket Sync is connected to the card; the user starts the plugin from the Plugins page.
 2. **Check the card:** it must look like a Pocket card (`Cores/`, `Assets/`, `Platforms/`), or the run ends before anything is written.
 3. **Pocket ID:** if `romm-sync/device.json` is missing, create it with a new random ID. If it's there but can't be read, the run ends and the file is left alone: a new ID would make RomM see a different Pocket.
-4. **Server:** if the card has no `romm-sync/server.json`, ask for the address (`Text`) and save it there. It must start with `http://` or `https://` and name a server, with an optional port and path; the plugin checks this before saving, with the URL parser Extism uses, because Extism ends the call on an address it can't parse ([3.2](#32-the-plugin-host-pocket-sync), network failures). An answer that isn't an address, an empty one included, offers **Try again** and **Cancel**: on first setup Cancel ends the run, and when changing the address it goes back to Options. Then check `GET /api/heartbeat` answers and is 5.5 or newer.
+4. **Server:** if the card has no `romm-sync/server.json`, ask for the address (`Text`) and save it there. It must start with `http://` or `https://` and name a server, with an optional port and path; the plugin checks this before saving, with the URL parser Extism uses, because Extism ends the call on an address it can't parse ([3.2](#32-the-plugin-host-pocket-sync), network failures). An answer that isn't an address, an empty one included, offers **Try again** and **Cancel**: on first setup Cancel ends the run, and when changing the address it goes back where the address was asked: Options or Server settings. Then check `GET /api/heartbeat` answers and is 5.5 or newer.
 5. **Pair:** start pairing with the Pocket ID and the name "Analogue Pocket", log the approval link and code, open RomM's approval page (`open_url`), and poll every 2 seconds until it's approved, denied or expired ([8.1](#81-pairing)). The approver can rename the device on that page. A denial, an expired code or a failed request offers Connect again.
 6. **Save the sign-in:** if `server.json` has no RomM device ID, or has the one pairing returned, save the token as `api_key` and the device ID as `romm_device_id` there. A different ID means pairing gave the Pocket a new device: ask **Pair as new device**, **Unpair** or **Cancel** before saving anything ([13](#13-safety-rules), rule 8). Once saved, check the granted permissions against the ones requested and say which features are off if any were left out.
 7. **Choose the Pocket collection:** offer **Use "Analogue Pocket"** (created if it doesn't exist) or the user's other regular collections as buttons. Smart and virtual collections are never listed. Save the choice as `collection` in `server.json`.
    - The user's collections are those whose `user_id` is the Pocket's device's (`GET /api/devices/{romm_device_id}`). Connect's sign-in check reads the device already, so the question asked on Connect uses the user it read rather than reading the device again. Other users' public collections are left out: Install on device (M6) adds games to the Pocket collection, which only its owner can do. Without `devices.read` the plugin can't tell, so it lists every collection the user can see and says why. When the collections can't be read, the log says why and the question isn't asked: it goes back where it was asked from (below), or to Connect, which pairs again, when RomM rejects the sign-in.
    - **Use "Analogue Pocket"** comes first and takes the user's collection of that name, or makes it in RomM when there's none (`POST /api/collections`, private); RomM refusing (`collections.write` not granted) is logged and the question asked again. The name is matched without regard to capitals, as RomM's database checks a name already taken. Without `devices.read`, only a private "Analogue Pocket" is surely the user's, since only its owner can see it; a public one stays in the list for the user to pick. When RomM answers that the user has one already (`409`), as it can then, the log says so and the collections are read again. The other collections follow, by name, 8 a page, with **Previous** and **More…** between pages, then **Back**. A collection whose name is empty, another's too, or one of those buttons' labels gets its ID added (`Favourites (#3)`), since Pocket Sync sends back only the label.
-   - The question is asked when Connect finds no `collection`, from Settings' **Change collection**, and by Sync now when RomM no longer has the saved one (deleted, or no longer the user's to see). **Back** goes back where it was asked: the first question (**Connect**, **Options**, **Exit**), Settings, or the menu; nothing is saved. A choice is saved and logged, then goes to the menu, or back to Settings.
+   - The question is asked when Connect finds no `collection`, from Server settings' **Change collection**, and by Sync now when RomM no longer has the saved one (deleted, or no longer the user's to see). **Back** goes back where it was asked: the first question (**Connect**, **Options**, **Exit**), Server settings, or the menu; nothing is saved. A choice is saved and logged, then goes to the menu, or back to Server settings.
    - A `server.json` that can't be written ends the run, as the sign-in does.
 8. Offer **Sync now**.
 
@@ -154,7 +154,7 @@ The same Pocket on a second computer needs no setup: the card carries the addres
 
 1. **Preflight:** check the card looks like a Pocket card (`Cores/`, `Assets/`, `Platforms/`); load the card's files, including the address and sign-in in `server.json`; check the server; delete leftover `.part` files in the plugin's folders; empty `host/tmp/`. A manifest recorded with another device than `server.json`'s asks the new-device question before anything else ([13](#13-safety-rules), rule 8).
 2. **(M6) Claim install requests** and add the playable games to the Pocket collection ([section 11](#11-install-on-device)).
-3. **Plan games:** fetch the Pocket collection's games with their files and compare them with the manifest, the card and the installed cores. This gives add, update, rename, remove, re-add and skip lists ([9.3](#93-planning)), and the BIOS files the games need ([9.5](#95-bios-files)). Games skipped because something is already where they go are counted in one line, which points to **Repair** in Settings ([5.5](#55-options-and-settings)): it records those a stopped sync copied.
+3. **Plan games:** fetch the Pocket collection's games with their files and compare them with the manifest, the card and the installed cores. This gives add, update, rename, remove, re-add and skip lists ([9.3](#93-planning)), and the BIOS files the games need ([9.5](#95-bios-files)). Games skipped because something is already where they go are counted in one line, which points to **Repair** in Settings' Server settings ([5.5](#55-options-and-settings)): it records those a stopped sync copied.
 4. **Saves:** unless saves are skipped in Settings ([5.5](#55-options-and-settings)), sync the saves of games in the manifest, including games about to be removed, on the RomM files they were copied from. A game whose RomM file changed under the same ID waits for step 7, or for a later sync when this one doesn't copy that file ([10.1](#101-where-saves-live)). Ask about each save conflict ([5.4](#54-save-conflicts)). A game to be removed whose save's last sync doesn't finish, as when its conflict is skipped, stays on the card for now (**Hold**, [9.3](#93-planning)).
 5. **Confirm, when removing games:** a sync that removes games asks first, saying how many it removes and what it copies: "The Analogue Pocket collection no longer has some of the games RomM Sync put on this Pocket, so this sync removes them from the Pocket (games: 3). Their saves stay on the Pocket. It also makes the other changes RomM asks for (new games: 12, updated: 1, renamed: 1, BIOS files: 2, 180 MB to download). Show details lists them in the log. **Sync / Show details / Cancel**". **Show details** writes the lists to the log and asks again; **Cancel** changes nothing more, the saves synced in step 4 staying synced, and goes back to the menu. A sync that removes nothing doesn't ask: it logs how many games and BIOS files it copies, and how big, and goes on.
 6. **Transfer:** removals first (frees space), then renames, then BIOS files ([9.5](#95-bios-files)), then updates and additions, staged in `host/tmp/` ([9.4](#94-transfer-pipeline)). BIOS files come before any game download, and are copied even when there are no games to copy.
@@ -178,7 +178,7 @@ kept too: in RomM, or backed up on this computer.
 [Keep Pocket's for all the rest] [Use RomM's for all the rest]
 ```
 
-Whichever copy isn't chosen is kept ([10.5](#105-conflicts-and-keeping-the-other-copy)). **Skip for now** leaves both untouched and asks again next sync. A deletion on either side counts as a change and is described in the question, as is a save never synced. The question is one paragraph, since Pocket Sync's questions don't take line breaks. RomM's time is shown in UTC, as RomM writes it; a time RomM wrote otherwise is shown as written. A save's size counts 1024 bytes a KB, since saves are powers of two. An answer that isn't one of the buttons shown gets the same question again. Before acting on an answer, the log names the server, since the question may have waited a long while. A conflict left unasked because saves stopped syncing is named in the log. The buttons for all the rest are there only when more conflicts follow, and answer this one and every one left in that part of the sync (before the transfer, or the new games' after it). The conflicts are asked once the other saves are synced; leaving the questions (Kill) drops the ones left, and the next sync asks again.
+Whichever copy isn't chosen is kept ([10.5](#105-conflicts-and-keeping-the-other-copy)). **Skip for now** leaves both untouched and asks again next sync. A deletion on either side counts as a change and is described in the question, as is a save never synced. The question is one paragraph. RomM's time is shown in UTC, as RomM writes it; a time RomM wrote otherwise is shown as written. A save's size counts 1024 bytes a KB, since saves are powers of two. An answer that isn't one of the buttons shown gets the same question again. Before acting on an answer, the log names the server, since the question may have waited a long while. A conflict left unasked because saves stopped syncing is named in the log. The buttons for all the rest are there only when more conflicts follow, and answer this one and every one left in that part of the sync (before the transfer, or the new games' after it). The conflicts are asked once the other saves are synced; leaving the questions (Kill) drops the ones left, and the next sync asks again.
 
 ### 5.5 Options and Settings
 
@@ -195,13 +195,19 @@ Whichever copy isn't chosen is kept ([10.5](#105-conflicts-and-keeping-the-other
   - A Pocket with no address or no sign-in isn't paired, so there's nothing to unpair.
 - **Pocket name** (later): the name RomM shows for this Pocket's device, "Analogue Pocket" until it's changed here or on RomM's approval page.
 
-The menu's **Settings**, once connected, offers:
-- **Change collection:** pick another regular collection, with the question in [5.1](#51-first-run-with-a-pocket), step 7. The next sync plans the difference, and asks before removing the old collection's games ([5.2](#52-sync-now), step 5).
-- **Games without a core:** **Skip them**, or **Copy anyway**, saved as `copy_games_without_core` in `server.json` ([9.1](#91-systems)).
-- **Zips RomM didn't list:** **Skip them**, or **Look inside**, saved as `unzip_unlisted_zips` in `server.json` ([9.2](#92-choosing-what-to-copy)).
+The menu's **Settings**, once connected, offers **Sync settings**, **Server settings**, and **Back** to the menu. Grouping them keeps each question's row of buttons short: Pocket Sync lays a question's buttons out in a row, wrapping as needed, and a plugin can't change that ([3.2](#32-the-plugin-host-pocket-sync)).
+
+**Sync settings** chooses what a sync copies, with **Back** to Settings:
+- **Games:** the settings about which games are copied, with **Back** to Sync settings:
+  - **Games without a core:** **Skip them**, or **Copy anyway**, saved as `copy_games_without_core` in `server.json` ([9.1](#91-systems)).
+  - **Zips RomM didn't list:** **Skip them**, or **Look inside**, saved as `unzip_unlisted_zips` in `server.json` ([9.2](#92-choosing-what-to-copy)).
 - **BIOS files:** **Copy them**, or **Skip them**, saved as `copy_bios_files` in `server.json` ([9.5](#95-bios-files)).
 - **Saves:** **Sync them**, or **Skip them**, saved as `sync_saves` in `server.json` ([section 10](#10-save-sync)). Skipped, a sync reads, syncs and backs up no save, and the saves of games leaving the Pocket aren't synced one last time, though they stay on the card as always; the log says saves are skipped. A save still moves with its game when the game gets a new name ([9.3](#93-planning)), so the core finds it. Syncing again carries on from the save records, asking about any save that changed on both sides meanwhile.
-- **Repair:** Sync now with checking turned on, for a card a sync was stopped on, or one that may be damaged. It asks first: "Repair checks every game and BIOS file RomM Sync syncs against the manifest and RomM, reading each one back from the card, which can take a few minutes. It replaces damaged files, records files identical to RomM's, and cleans up after stopped syncs." **Repair** syncs as Sync now does, with the same plan, transfer and question before removing games, then shows the menu; **Back** goes back to Settings. On top of a sync, Repair:
+
+**Server settings** is about the server and collection the Pocket syncs with, with **Back** to Settings:
+- **Change collection:** pick another regular collection, with the question in [5.1](#51-first-run-with-a-pocket), step 7. The next sync plans the difference, and asks before removing the old collection's games ([5.2](#52-sync-now), step 5).
+- **Change server address:** the same as in Options, except that Cancel, after an answer that isn't an address, comes back to Server settings.
+- **Repair:** Sync now with checking turned on, for a card a sync was stopped on, or one that may be damaged. It asks first: "Repair checks every game and BIOS file RomM Sync syncs against the manifest and RomM, reading each one back from the card, which can take a few minutes. It replaces damaged files, records files identical to RomM's, and cleans up after stopped syncs." **Repair** syncs as Sync now does, with the same plan, transfer and question before removing games, then shows the menu; **Back** goes back to Server settings. On top of a sync, Repair:
   - deletes the `<name>.romm-sync.part` files stopped copies left anywhere in `Assets/` ([13](#13-safety-rules), rule 2);
   - drops the manifest's records whose path can't be one of the plugin's files ([7.3](#73-rules)), leaving the files alone, and of several games recorded at one path, keeps the one whose record matches the file there, or else the first by RomM game ID;
   - reads each managed game back: one whose MD5 isn't the manifest's `md5` is recorded as it is when it's identical to the file RomM's makes now, as an update stopped before it was recorded leaves it, and otherwise RomM's file is copied over it, keeping its name. A replace stopped after copying RomM's new file, before deleting the old one, is finished: the new file is recorded, the old one deleted and its save moved;
@@ -210,12 +216,11 @@ The menu's **Settings**, once connected, offers:
   - leaves a game or BIOS file as it is when its file can't be read back, and the log says why.
 
   Repair reads back only what it can compare with RomM's copy: the games Sync now syncs, not those it skips (no core, physical or missing in RomM, and the like), and the BIOS files the games need, none when BIOS files are skipped in Settings. Nothing changes on the Pocket before the sync goes ahead, but its saves: Cancel on the question before removing games leaves the leftovers and the records as they are, except the save records of the saves already synced (§5.2, step 4), which are written as each is synced.
-- **Unpair:** the same as in Options, except where it goes back to when it doesn't unpair. Cancel, a Pocket that's no longer paired, and a device RomM doesn't delete for another reason come back to Settings. A server that can't be used, or a sign-in RomM rejects, goes to the first question (**Connect**, **Options**, **Exit**) instead: the log then says to check the address in Options or to connect again, and Settings reaches neither.
-- **Back** to the menu.
+- **Unpair:** the same as in Options, except where it goes back to when it doesn't unpair. Cancel, a Pocket that's no longer paired, and a device RomM doesn't delete for another reason come back to Server settings. A server that can't be used, or a sign-in RomM rejects, goes to the first question (**Connect**, **Options**, **Exit**) instead: the log then says to check the address in Options or to connect again, and only the first question reaches both.
 
-Settings' question says which collection the Pocket mirrors ("Collection: Favourites.") and each setting's value ("BIOS files: copied."), and has a button for each. A setting's button asks its own question, saying its value, with a button for each value, the usual one first, and **Back**. The answer is saved in `server.json` at once, keeping the rest of the file, and logged ("BIOS files: now skipped."), then Settings is shown again. Choosing the value a setting already has changes nothing, so a setting the file leaves out keeps following its usual value. A `server.json` that can't be read ends the run, as anywhere else; one that can't be written is logged, and the setting stays as it was. Each setting has its own words in the locale files, and so does the space between the values in Settings' question, since languages word and join them differently.
+Sync settings and Games show only their buttons, with no text above them. Server settings' question is the server's address, when there is one, and the collection the Pocket mirrors, each on its own line ("RomM server: https://romm.example.com", "Collection: Favourites"). A setting's button asks its own question: both its values, the usual one first, with the one it has in brackets ("Saves: [synced]/skipped"), then, after a blank line, a sentence on what the setting is for ("Sets whether a sync copies the BIOS files the Pocket's games need from RomM's firmware."), then more about it, a sentence to a line, each a bullet point, with a button for each value, the usual one first, and **Back**. It doesn't ask "Copy them, or skip them?": the buttons do. The answer is saved in `server.json` at once, keeping the rest of the file, and logged ("BIOS files: now skipped."), then the question with the setting's button is shown again: Games, or Sync settings. Choosing the value a setting already has changes nothing, so a setting the file leaves out keeps following its usual value. A `server.json` that can't be read ends the run, as anywhere else; one that can't be written is logged, and the setting stays as it was. Each setting has its own words in the locale files, since languages word them differently.
 
-The log's lines about a setting point to Settings, not to `server.json`: "BIOS files aren't copied, as set in Settings (BIOS files: skipped).", and a game skipped for a zip RomM didn't list says to choose **Zips RomM didn't list**, then **Look inside**.
+The log's lines about a setting point to Settings, not to `server.json`: "BIOS files aren't copied, as set in Settings (BIOS files: skipped).", and a game skipped for a zip RomM didn't list says to choose **Sync settings**, **Games**, **Zips RomM didn't list**, then **Look inside**, in Settings. Lines that point to Repair say where it is: "Repair, in Settings' Server settings, records the games and BIOS files it copied." Apart from Settings itself, the buttons' names in these lines come from the buttons' own words in the locale files, so renaming one of those buttons renames it in the log too.
 
 
 ## 6. Components
@@ -547,7 +552,7 @@ Some cores won't play a game without a BIOS file, such as jotego's Neo Geo Pocke
 
 ## 10. Save sync
 
-Settings' **Saves** turns all of this off: skipped, no save is read, synced or backed up, and no game is held for its save; a save still moves with its renamed game ([5.5](#55-options-and-settings)).
+The **Saves** setting, in Settings' Sync settings, turns all of this off: skipped, no save is read, synced or backed up, and no game is held for its save; a save still moves with its renamed game ([5.5](#55-options-and-settings)).
 
 ### 10.1 Where saves live
 
@@ -679,9 +684,9 @@ New device ──► Pair as new device ──► Clear the manifest's records, 
                                   delete the manifest ──► Delete server.json ──Text──► Connect
                       └─► Cancel ──Choice──► New device
            └─► Cancel ──Choice──► Connect / Options / Exit
-Collection ──► a collection, or Use "Analogue Pocket" (made if missing) ──► save ──► Menu, or Settings
+Collection ──► a collection, or Use "Analogue Pocket" (made if missing) ──► save ──► Menu, or Server settings
            └─► More… / Previous ──Choice──► Collection
-           └─► Back ──► where it was asked: Connect / Options / Exit, Settings, or Menu
+           └─► Back ──► where it was asked: Connect / Options / Exit, Server settings, or Menu
 Menu ──Sync now──► [manifest of another device] ──Choice──► Other device's records
                 └─► [no collection, or RomM no longer has it] ──Choice──► Collection
                 └─► (M6 Claim) ──► Plan ──► Saves ──Choice per conflict──► [removing games] Confirm ──Choice──►
@@ -690,16 +695,24 @@ Confirm ──► Sync ──► Transfer
         └─► Show details ──Choice──► Confirm
         └─► Cancel ──Choice──► Menu
 Other device's records ──► Pair as new device ──► Clear the manifest's records ──► Sync now
-                       └─► Unpair ──Choice──► as from Settings, with Cancel back here and the menu instead of Settings
+                       └─► Unpair ──Choice──► as from Server settings, with Cancel back here and the menu instead of
+                                              Server settings
                        └─► Cancel ──Choice──► Menu
-Menu ──Settings──► Change collection ──Choice──► Collection
-                └─► a setting ──Choice──► [its value changed] save ──► Settings
-                └─► Repair ──Choice──► Repair ──► as Sync now, reading the card's files back ──► Menu
-                                   └─► Back ──► Settings
-                └─► Unpair ──Choice──► Heartbeat ──► Delete the device in RomM ──► Remove games and BIOS files,
-                               delete the manifest ──► Delete server.json ──Text──► Connect
-                               └─► [Cancel, not paired, device not deleted] ──► Settings
-                               └─► [server can't be used, sign-in rejected] ──Choice──► Connect / Options / Exit
+Menu ──Settings──► Sync settings ──Choice──► Games ──Choice──► a game setting ──Choice──► [its value changed] save ──► Games
+                                                           └─► Back ──► Sync settings
+                                         └─► BIOS files / Saves ──Choice──► [its value changed] save ──► Sync settings
+                                         └─► Back ──► Settings
+                └─► Server settings ──Choice──► Change collection ──Choice──► Collection
+                                             └─► Change server address ──Text──► Connect
+                                                 └─► [not an address] ──Choice──► Try again ──Text──► Change server address
+                                                                               └─► Cancel ──► Server settings
+                                             └─► Repair ──Choice──► Repair ──► as Sync now, reading the card's files back ──► Menu
+                                                                └─► Back ──► Server settings
+                                             └─► Unpair ──Choice──► Heartbeat ──► Delete the device in RomM ──► Remove games
+                                                        and BIOS files, delete the manifest ──► Delete server.json ──Text──► Connect
+                                                        └─► [Cancel, not paired, device not deleted] ──► Server settings
+                                                        └─► [server can't be used, sign-in rejected] ──Choice──► Connect / Options / Exit
+                                             └─► Back ──► Settings
                 └─► Back ──► Menu
 Menu ──Exit──► Exit
 ```
@@ -719,7 +732,7 @@ Menu ──Exit──► Exit
    - **Pair as new device** saves the new sign-in and starts fresh with it. The manifest's game and BIOS file records are cleared first, and the manifest takes the new device's ID; the files become unmanaged and are never replaced or deleted. Sync now skips each as a file in the way, and Repair adopts those matching RomM's again. The backup, which holds the cleared records, is deleted once the cleared manifest is saved, so it can't bring them back. A `manifest.json` that can't be read is replaced by an empty one, once the log says why. One that's missing, with a backup that can't be read, gets an empty one too, and the backup is left as it is: the log says the user may recover it by fixing it, or delete it by hand, until the next save of the manifest replaces it. Then `collection` is cleared, so the collection is asked for again. A run cut off before the sign-in is saved never syncs the old server's records or collection ID with the new sign-in.
    - **Unpair** asks first, then unpairs as Options does ([5.5](#55-options-and-settings)) with the new sign-in, so it deletes the new device in RomM. Cancel on that question comes back to this one.
    - **Cancel** saves nothing and offers Connect again. The new device stays in RomM, and the next Connect asks again.
-   - A manifest whose `romm_device_id` differs from `server.json`'s (a manifest Unpair couldn't delete, `server.json` deleted by hand, or a hand edit) gets the same question from Sync now, with the sign-in in `server.json`, before RomM is asked anything. Nothing syncs until the user chooses. **Pair as new device** clears the records as above, and the sync goes on. **Unpair** asks first, with Cancel coming back to this question, then unpairs with that sign-in; when it doesn't unpair, it goes back to the menu, or to the first question when the server can't be used or RomM rejects the sign-in, as Settings' Unpair does. **Cancel** changes nothing and goes back to the menu. A manifest with no games and no BIOS files has nothing to mix up, so it takes `server.json`'s device ID instead.
+   - A manifest whose `romm_device_id` differs from `server.json`'s (a manifest Unpair couldn't delete, `server.json` deleted by hand, or a hand edit) gets the same question from Sync now, with the sign-in in `server.json`, before RomM is asked anything. Nothing syncs until the user chooses. **Pair as new device** clears the records as above, and the sync goes on. **Unpair** asks first, with Cancel coming back to this question, then unpairs with that sign-in; when it doesn't unpair, it goes back to the menu, or to the first question when the server can't be used or RomM rejects the sign-in, as Server settings' Unpair does. **Cancel** changes nothing and goes back to the menu. A manifest with no games and no BIOS files has nothing to mix up, so it takes `server.json`'s device ID instead.
 9. **Tokens never appear in logs.** An error about one of the plugin's files says where the problem is (line, column and field) and never quotes the file.
 
 ## 14. Performance

@@ -58,6 +58,11 @@ pub const NEW_DEVICE: &str = "new-device";
 pub const UNPAIR_NEW_DEVICE: &str = "unpair-new-device";
 pub const MENU: &str = "menu";
 pub const SETTINGS: &str = "settings";
+pub const SYNC_SETTINGS: &str = "sync-settings";
+pub const GAME_SETTINGS: &str = "game-settings";
+pub const SERVER_SETTINGS: &str = "server-settings";
+pub const SERVER_FROM_SETTINGS: &str = "server-from-settings";
+pub const BAD_SERVER_FROM_SETTINGS: &str = "bad-server-from-settings";
 pub const UNPAIR_FROM_SETTINGS: &str = "unpair-from-settings";
 pub const GAMES_WITHOUT_CORE: &str = "games-without-core";
 pub const UNLISTED_ZIPS: &str = "unlisted-zips";
@@ -130,12 +135,24 @@ fn question(
 
 /// Asks for the RomM server's address. `current` is the one it replaces, if there is one.
 pub fn server(strings: &Strings, current: Option<&str>) -> PluginMessage {
+    address_question(strings, SERVER, current)
+}
+
+/// Asks for the RomM server's new address from Server settings, as `server` does. Its own name
+/// takes Cancel, after an answer that isn't an address, back to Server settings.
+pub fn server_from_settings(strings: &Strings, current: Option<&str>) -> PluginMessage {
+    address_question(strings, SERVER_FROM_SETTINGS, current)
+}
+
+/// The question named `name` asking for the RomM server's address, replacing `current` if there
+/// is one.
+fn address_question(strings: &Strings, name: &str, current: Option<&str>) -> PluginMessage {
     let query = match current {
         Some(current) => strings.fill(Key::ChangeServerQuery, &[("host", current)]),
         None => strings.get(Key::ServerQuery).into(),
     };
     PluginMessage::Text {
-        name: SERVER.into(),
+        name: name.into(),
         query,
     }
 }
@@ -162,6 +179,12 @@ impl Choices for BadServerChoice {
 /// Says the answer to the address question isn't a server address, and offers to try again.
 pub fn bad_server(strings: &Strings) -> PluginMessage {
     choice::<BadServerChoice>(strings, BAD_SERVER, strings.get(Key::BadHost).into())
+}
+
+/// `bad_server`, after an answer to the address question asked from Server settings.
+pub fn bad_server_from_settings(strings: &Strings) -> PluginMessage {
+    let query = strings.get(Key::BadHost).into();
+    choice::<BadServerChoice>(strings, BAD_SERVER_FROM_SETTINGS, query)
 }
 
 /// A button on the first question once the server's address is known.
@@ -615,42 +638,178 @@ pub fn collection_labels(strings: &Strings, collections: &[(u64, &str)]) -> Vec<
 /// A button in Settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SettingsChoice {
+    /// The settings that choose what a sync does.
+    SyncSettings,
+    /// The server and collection the Pocket syncs with: Change collection, Change server address,
+    /// Repair and Unpair.
+    ServerSettings,
+    Back,
+}
+
+impl Choices for SettingsChoice {
+    const ALL: &'static [Self] = &[
+        SettingsChoice::SyncSettings,
+        SettingsChoice::ServerSettings,
+        SettingsChoice::Back,
+    ];
+
+    fn label(self) -> Key {
+        match self {
+            SettingsChoice::SyncSettings => Key::SyncSettings,
+            SettingsChoice::ServerSettings => Key::ServerSettings,
+            SettingsChoice::Back => Key::Back,
+        }
+    }
+}
+
+/// Settings (Architecture §5.5).
+pub fn settings(strings: &Strings) -> PluginMessage {
+    let query = strings.get(Key::SettingsMainQuery).into();
+    choice::<SettingsChoice>(strings, SETTINGS, query)
+}
+
+/// A button in Server settings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ServerSettingsChoice {
     /// Asks which collection the Pocket mirrors.
     ChangeCollection,
-    /// Asks for this setting's value.
-    Change(Setting),
+    /// Asks for the server's new address.
+    ChangeServer,
     /// Asks before checking every game and BIOS file on the Pocket.
     Repair,
     Unpair,
     Back,
 }
 
-impl Choices for SettingsChoice {
-    // Change collection, a button for each setting in `Setting::ALL`'s order, then Repair, Unpair
-    // and Back.
-    const ALL: &'static [Self] = &{
-        let settings = Setting::ALL;
-        let mut all = [SettingsChoice::Back; Setting::ALL.len() + 4];
-        all[0] = SettingsChoice::ChangeCollection;
-        let mut index = 0;
-        while index < settings.len() {
-            all[index + 1] = SettingsChoice::Change(settings[index]);
-            index += 1;
-        }
-        all[settings.len() + 1] = SettingsChoice::Repair;
-        all[settings.len() + 2] = SettingsChoice::Unpair;
-        all
-    };
+impl Choices for ServerSettingsChoice {
+    const ALL: &'static [Self] = &[
+        ServerSettingsChoice::ChangeCollection,
+        ServerSettingsChoice::ChangeServer,
+        ServerSettingsChoice::Repair,
+        ServerSettingsChoice::Unpair,
+        ServerSettingsChoice::Back,
+    ];
 
     fn label(self) -> Key {
         match self {
-            SettingsChoice::ChangeCollection => Key::ChangeCollection,
-            SettingsChoice::Change(setting) => setting_name(setting),
-            SettingsChoice::Repair => Key::Repair,
-            SettingsChoice::Unpair => Key::Unpair,
-            SettingsChoice::Back => Key::Back,
+            ServerSettingsChoice::ChangeCollection => Key::ChangeCollection,
+            ServerSettingsChoice::ChangeServer => Key::ChangeServer,
+            ServerSettingsChoice::Repair => Key::Repair,
+            ServerSettingsChoice::Unpair => Key::Unpair,
+            ServerSettingsChoice::Back => Key::Back,
         }
     }
+}
+
+/// Server settings, saying the server's address, `host`, and the collection the Pocket mirrors,
+/// `collection`, when there are ones, each on its own line.
+pub fn server_settings(
+    strings: &Strings,
+    host: Option<&str>,
+    collection: Option<&str>,
+) -> PluginMessage {
+    let mut values = Vec::new();
+    if let Some(host) = host {
+        values.push(strings.fill(Key::ServerValue, &[("host", host)]));
+    }
+    let collection = collection.unwrap_or(strings.get(Key::NoCollectionChosen));
+    values.push(strings.fill(Key::CollectionValue, &[("collection", collection)]));
+    choice::<ServerSettingsChoice>(strings, SERVER_SETTINGS, values.join("\n"))
+}
+
+/// A question in Settings with settings' buttons, and only buttons.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SettingsList {
+    /// BIOS files and Saves, and Games for the game settings.
+    SyncSettings,
+    /// The settings about which games are copied.
+    Games,
+}
+
+impl SettingsList {
+    /// Every list.
+    pub const ALL: [SettingsList; 2] = [SettingsList::SyncSettings, SettingsList::Games];
+
+    /// The question's name.
+    fn name(self) -> &'static str {
+        match self {
+            SettingsList::SyncSettings => SYNC_SETTINGS,
+            SettingsList::Games => GAME_SETTINGS,
+        }
+    }
+}
+
+/// A button on Sync settings or Games.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ListChoice {
+    /// Games, on Sync settings.
+    Games,
+    /// Asks for this setting's value.
+    Change(Setting),
+    Back,
+}
+
+impl ListChoice {
+    /// The button's label.
+    fn label(self) -> Key {
+        match self {
+            ListChoice::Games => Key::Games,
+            ListChoice::Change(setting) => setting_name(setting),
+            ListChoice::Back => Key::Back,
+        }
+    }
+}
+
+/// The buttons of `list`, in the order shown: Games on Sync settings, a button for each setting
+/// listed in it, in `Setting::ALL`'s order, then Back.
+fn list_buttons(list: SettingsList) -> Vec<ListChoice> {
+    let mut buttons = match list {
+        SettingsList::SyncSettings => vec![ListChoice::Games],
+        SettingsList::Games => vec![],
+    };
+    let settings = Setting::ALL.into_iter();
+    let listed = settings.filter(|&setting| listed_in(setting) == list);
+    buttons.extend(listed.map(ListChoice::Change));
+    buttons.push(ListChoice::Back);
+    buttons
+}
+
+/// The question in Settings with `setting`'s button.
+pub fn listed_in(setting: Setting) -> SettingsList {
+    setting_question(setting).list
+}
+
+/// `list`: only its buttons, since each setting's own question says its values.
+pub fn settings_list(strings: &Strings, list: SettingsList) -> PluginMessage {
+    let labels = list_buttons(list).into_iter().map(ListChoice::label);
+    question(strings, list.name(), String::new(), labels)
+}
+
+/// The list whose question is named `name`, if it's one of Settings' lists.
+pub fn list_asked(name: &str) -> Option<SettingsList> {
+    SettingsList::ALL
+        .into_iter()
+        .find(|list| list.name() == name)
+}
+
+/// The button labelled `value` on `list`, in `strings`' language.
+pub fn chosen_in_list(strings: &Strings, list: SettingsList, value: &str) -> Option<ListChoice> {
+    let buttons = list_buttons(list);
+    labelled(
+        strings,
+        buttons.into_iter().map(|choice| (choice, choice.label())),
+        value,
+    )
+}
+
+/// `key`'s line pointing to Repair, with `{repair}` and `{server_settings}` filled with the
+/// buttons that reach it, and its other placeholders with `values`.
+pub fn repair_line(strings: &Strings, key: Key, values: &[(&str, &str)]) -> String {
+    let buttons = [
+        ("repair", strings.get(Key::Repair)),
+        ("server_settings", strings.get(Key::ServerSettings)),
+    ];
+    strings.fill(key, &[&buttons[..], values].concat())
 }
 
 /// A setting's question, and how it and Settings put the setting into words. Each setting has its
@@ -658,10 +817,14 @@ impl Choices for SettingsChoice {
 struct SettingQuestion {
     /// The question's name.
     name: &'static str,
+    /// The question in Settings with its button, which its answer goes back to.
+    list: SettingsList,
     /// The setting's name, on its button in Settings: `BIOS files`.
     setting: Key,
-    /// The question, with the setting's value as `{now}`.
-    query: Key,
+    /// What the setting is for, under its values on its question.
+    purpose: Key,
+    /// More about it, a sentence to a line, each shown as a bullet point under `purpose`.
+    details: Key,
     /// The buttons that turn it on and off: `Copy them`, `Skip them`.
     on: Key,
     off: Key,
@@ -674,8 +837,10 @@ fn setting_question(setting: Setting) -> SettingQuestion {
     match setting {
         Setting::GamesWithoutCore => SettingQuestion {
             name: GAMES_WITHOUT_CORE,
+            list: SettingsList::Games,
             setting: Key::WithoutCoreName,
-            query: Key::WithoutCoreQuery,
+            purpose: Key::WithoutCorePurpose,
+            details: Key::WithoutCoreDetails,
             on: Key::WithoutCoreOn,
             off: Key::WithoutCoreOff,
             now_on: Key::WithoutCoreNowOn,
@@ -683,8 +848,10 @@ fn setting_question(setting: Setting) -> SettingQuestion {
         },
         Setting::UnlistedZips => SettingQuestion {
             name: UNLISTED_ZIPS,
+            list: SettingsList::Games,
             setting: Key::UnlistedZipsName,
-            query: Key::UnlistedZipsQuery,
+            purpose: Key::UnlistedZipsPurpose,
+            details: Key::UnlistedZipsDetails,
             on: Key::UnlistedZipsOn,
             off: Key::UnlistedZipsOff,
             now_on: Key::UnlistedZipsNowOn,
@@ -692,8 +859,10 @@ fn setting_question(setting: Setting) -> SettingQuestion {
         },
         Setting::BiosFiles => SettingQuestion {
             name: BIOS_FILES,
+            list: SettingsList::SyncSettings,
             setting: Key::BiosFilesName,
-            query: Key::BiosFilesQuery,
+            purpose: Key::BiosFilesPurpose,
+            details: Key::BiosFilesDetails,
             on: Key::BiosFilesOn,
             off: Key::BiosFilesOff,
             now_on: Key::BiosFilesNowOn,
@@ -701,8 +870,10 @@ fn setting_question(setting: Setting) -> SettingQuestion {
         },
         Setting::Saves => SettingQuestion {
             name: SAVES,
+            list: SettingsList::SyncSettings,
             setting: Key::SavesName,
-            query: Key::SavesQuery,
+            purpose: Key::SavesPurpose,
+            details: Key::SavesDetails,
             on: Key::SavesOn,
             off: Key::SavesOff,
             now_on: Key::SavesNowOn,
@@ -734,31 +905,28 @@ fn setting_state(setting: Setting, on: bool) -> Key {
     }
 }
 
+/// The first line of `setting`'s question: its name and both its values, the usual one first and
+/// the one it has, `on` or off, in brackets: `Saves: [synced]/skipped`.
+fn setting_values(strings: &Strings, setting: Setting, on: bool) -> String {
+    let usual = setting.usual();
+    let key = match on == usual {
+        true => Key::SettingUsualValue,
+        false => Key::SettingOtherValue,
+    };
+    let values = [
+        ("setting", strings.get(setting_name(setting))),
+        ("usual", strings.get(setting_state(setting, usual))),
+        ("other", strings.get(setting_state(setting, !usual))),
+    ];
+    strings.fill(key, &values)
+}
+
 /// `key`'s line about `setting`, `on` or off, filling `{setting}` with its name and `{state}` with
 /// its value: `BIOS files: copied.`
 pub fn setting_line(strings: &Strings, key: Key, setting: Setting, on: bool) -> String {
     let name = strings.get(setting_name(setting));
     let state = strings.get(setting_state(setting, on));
     strings.fill(key, &[("setting", name), ("state", state)])
-}
-
-/// Settings, saying the collection the Pocket mirrors, `collection`, when there is one, and each
-/// setting's value: `on` says whether a setting is on.
-pub fn settings(
-    strings: &Strings,
-    collection: Option<&str>,
-    on: impl Fn(Setting) -> bool,
-) -> PluginMessage {
-    let collection = collection.unwrap_or(strings.get(Key::NoCollectionChosen));
-    let mut values = vec![strings.fill(Key::CollectionValue, &[("collection", collection)])];
-    values.extend(
-        Setting::ALL
-            .iter()
-            .map(|&setting| setting_line(strings, Key::SettingValue, setting, on(setting))),
-    );
-    let values = values.join(strings.get(Key::SentenceSeparator));
-    let query = strings.fill(Key::SettingsQuery, &[("values", &values)]);
-    choice::<SettingsChoice>(strings, SETTINGS, query)
 }
 
 /// A button on a setting's question.
@@ -780,11 +948,18 @@ fn setting_choices(setting: Setting) -> [(SettingChoice, Key); 3] {
     ]
 }
 
-/// Asks for `setting`'s value, saying it's now `on` or off.
+/// Asks for `setting`'s value, saying it's now `on` or off, then, after a blank line, what it's
+/// for, and more about it, each line a bullet point.
 pub fn setting(strings: &Strings, setting: Setting, on: bool) -> PluginMessage {
     let question = setting_question(setting);
-    let now = strings.get(setting_state(setting, on));
-    let query = strings.fill(question.query, &[("now", now)]);
+    let mut lines = vec![
+        setting_values(strings, setting, on),
+        String::new(),
+        strings.get(question.purpose).to_string(),
+    ];
+    let details = strings.get(question.details).lines();
+    lines.extend(details.map(|line| strings.fill(Key::SettingDetail, &[("line", line)])));
+    let query = lines.join("\n");
     let labels = setting_choices(setting).map(|(_, label)| label);
     self::question(strings, question.name, query, labels)
 }
@@ -801,7 +976,7 @@ pub fn chosen_setting(strings: &Strings, setting: Setting, value: &str) -> Optio
     labelled(strings, setting_choices(setting), value)
 }
 
-/// Asks before unpairing the Pocket from Settings, saying what it removes as `unpair` does.
+/// Asks before unpairing the Pocket from Server settings, saying what it removes as `unpair` does.
 pub fn unpair_from_settings(strings: &Strings, on_pocket: Option<OnPocket>) -> PluginMessage {
     unpair_question(strings, UNPAIR_FROM_SETTINGS, on_pocket)
 }
@@ -899,6 +1074,7 @@ mod tests {
         labels_find_their_choice::<NewDeviceChoice>();
         labels_find_their_choice::<MenuChoice>();
         labels_find_their_choice::<SettingsChoice>();
+        labels_find_their_choice::<ServerSettingsChoice>();
         labels_find_their_choice::<ConfirmSyncChoice>();
         labels_find_their_choice::<SaveConflictChoice>();
         let english = Strings::new("en-US");
@@ -918,23 +1094,108 @@ mod tests {
             assert_eq!(setting_asked(question.name().unwrap()), Some(setting));
         }
         assert_eq!(setting_asked(MENU), None);
+        for list in SettingsList::ALL {
+            for choice in list_buttons(list) {
+                let value = english.get(choice.label());
+                assert_eq!(chosen_in_list(&english, list, value), Some(choice));
+            }
+            assert_eq!(chosen_in_list(&english, list, "Nope"), None);
+            let question = settings_list(&english, list);
+            assert_eq!(list_asked(question.name().unwrap()), Some(list));
+        }
+        assert_eq!(list_asked(SETTINGS), None);
+    }
+
+    /// The labels of `question`'s buttons.
+    fn buttons(question: PluginMessage) -> Vec<String> {
+        match question {
+            PluginMessage::Choice { choices, .. } => choices,
+            question => panic!("{question:?}"),
+        }
+    }
+
+    /// `question`'s query.
+    fn query(question: PluginMessage) -> String {
+        match question {
+            PluginMessage::Choice { query, .. } => query,
+            question => panic!("{question:?}"),
+        }
     }
 
     #[test]
-    fn settings_say_each_settings_value_and_its_question_puts_the_usual_one_first() {
+    fn settings_split_into_sync_settings_with_games_and_server_settings() {
         let english = Strings::new("en-US");
-        let PluginMessage::Choice { query, .. } =
-            settings(&english, Some("Favourites"), |setting| {
-                setting == Setting::UnlistedZips
-            })
-        else {
-            panic!("Settings is a choice");
-        };
+        let settings = super::settings(&english);
+        assert_eq!(query(settings.clone()), "What would you like to change?");
         assert_eq!(
-            query,
-            "What would you like to change? Collection: Favourites. Games without a core: \
-             skipped. Zips RomM didn't list: downloaded and looked inside. BIOS files: skipped. \
-             Saves: skipped."
+            buttons(settings),
+            ["Sync settings", "Server settings", "Back"]
+        );
+        let sync_settings = settings_list(&english, SettingsList::SyncSettings);
+        assert_eq!(
+            buttons(sync_settings),
+            ["Games", "BIOS files", "Saves", "Back"]
+        );
+        let games = settings_list(&english, SettingsList::Games);
+        assert_eq!(
+            buttons(games),
+            ["Games without a core", "Zips RomM didn't list", "Back"]
+        );
+        let server = server_settings(&english, Some("https://romm.example.com"), None);
+        assert_eq!(
+            buttons(server),
+            [
+                "Change collection",
+                "Change server address",
+                "Repair",
+                "Unpair",
+                "Back"
+            ]
+        );
+    }
+
+    #[test]
+    fn every_setting_has_a_button_on_one_list_which_goes_back_to_it() {
+        for setting in Setting::ALL {
+            let on: Vec<_> = SettingsList::ALL
+                .into_iter()
+                .filter(|&list| list_buttons(list).contains(&ListChoice::Change(setting)))
+                .collect();
+            assert_eq!(on, [listed_in(setting)], "{setting:?}");
+        }
+    }
+
+    #[test]
+    fn setting_questions_say_both_values_what_its_for_and_details_and_put_the_usual_one_first() {
+        let english = Strings::new("en-US");
+        // Settings' lists are only buttons: each setting's question says its values.
+        for list in SettingsList::ALL {
+            assert_eq!(query(settings_list(&english, list)), "");
+        }
+        // Both values, the usual one first, the one the setting has in brackets, then what it's
+        // for, then the details as bullet points.
+        assert_eq!(
+            query(super::setting(&english, Setting::BiosFiles, false)),
+            "BIOS files: copied/[skipped]\n\
+             \n\
+             Sets whether a sync copies the BIOS files the Pocket's games need from RomM's \
+             firmware.\n\
+             • Some cores won't play a game without its BIOS file.\n\
+             • Skipping leaves the ones already copied on the Pocket."
+        );
+        let zips = query(super::setting(&english, Setting::UnlistedZips, true));
+        assert!(
+            zips.starts_with("Zips RomM didn't list: skipped/[downloaded and looked inside]\n"),
+            "{zips}"
+        );
+        let server = server_settings(&english, Some("https://romm.example.com"), Some("RPGs"));
+        assert_eq!(
+            query(server),
+            "RomM server: https://romm.example.com\nCollection: RPGs"
+        );
+        assert_eq!(
+            query(server_settings(&english, None, None)),
+            "Collection: none chosen"
         );
         let choices = |setting| match super::setting(&english, setting, false) {
             PluginMessage::Choice { choices, .. } => choices,
@@ -962,18 +1223,11 @@ mod tests {
         collection_labels(&Strings::new("en-US"), &collections)
     }
 
-    fn collection_choices(question: PluginMessage) -> Vec<String> {
-        match question {
-            PluginMessage::Choice { choices, .. } => choices,
-            question => panic!("{question:?}"),
-        }
-    }
-
     #[test]
     fn the_collection_question_offers_eight_collections_a_page() {
         let english = Strings::new("en-US");
         let labels = numbered(10);
-        let first = collection_choices(collection(&english, None, &labels, 0));
+        let first = buttons(collection(&english, None, &labels, 0));
         assert_eq!(first[0], "Use \"Analogue Pocket\"");
         assert_eq!(first[1..9], labels[..8]);
         assert_eq!(first[9..], ["More…", "Back"]);
@@ -985,7 +1239,7 @@ mod tests {
             query.ends_with("It mirrors Favourites now. Page 2 of 2."),
             "{query}"
         );
-        let second = collection_choices(second);
+        let second = buttons(second);
         assert_eq!(second[1..3], labels[8..]);
         assert_eq!(second[3..], ["Previous", "Back"]);
         let one_page = collection(&english, None, &numbered(8), 0);
@@ -1058,7 +1312,7 @@ mod tests {
             ]
         );
         let labels = collection_labels(&english, &collections);
-        let choices = collection_choices(collection(&english, None, &labels, 0));
+        let choices = buttons(collection(&english, None, &labels, 0));
         let distinct: BTreeSet<_> = choices.iter().collect();
         assert_eq!(distinct.len(), choices.len(), "{choices:?}");
     }
@@ -1078,6 +1332,7 @@ mod tests {
             labels::<NewDeviceChoice>(),
             labels::<MenuChoice>(),
             labels::<SettingsChoice>(),
+            labels::<ServerSettingsChoice>(),
             labels::<ConfirmSyncChoice>(),
             labels::<RepairChoice>(),
         ];
@@ -1087,6 +1342,13 @@ mod tests {
                 .map(|&(_, label)| label)
                 .collect()
         }));
+        let lists = SettingsList::ALL.map(|list| {
+            list_buttons(list)
+                .into_iter()
+                .map(ListChoice::label)
+                .collect()
+        });
+        let questions = questions.chain(lists);
         let questions: Vec<Vec<Key>> = questions.collect();
         for (tag, _) in strings::LOCALES {
             let language = Strings::new(tag);
@@ -1094,6 +1356,21 @@ mod tests {
                 let labels: BTreeSet<_> = keys.iter().map(|&key| language.get(key)).collect();
                 assert_eq!(labels.len(), keys.len(), "{tag}: {labels:?}");
             }
+        }
+    }
+
+    #[test]
+    fn lines_pointing_to_repair_name_the_buttons_that_reach_it() {
+        let english = Strings::new("en-US");
+        for key in [
+            Key::ManifestNotSavedAtEnd,
+            Key::SyncNotRecorded,
+            Key::InTheWayRepair,
+        ] {
+            let line = repair_line(&english, key, &[("count", "2")]);
+            let buttons = "Repair, in Settings' Server settings, records";
+            assert!(line.contains(buttons), "{line}");
+            assert!(!line.contains('{'), "{line}");
         }
     }
 
