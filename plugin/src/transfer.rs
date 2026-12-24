@@ -340,8 +340,9 @@ fn download_in_pieces(
         };
         file.write_all(&bytes).map_err(not_staged)?;
         downloaded.add(&bytes);
+        // On a line of its own, inside the copy's open line, which ends with the copy's mark.
         if size > piece_size {
-            pocket_sync.log(&(copier.progress)(downloaded.size(), size));
+            pocket_sync.write(&format!("\n{}", (copier.progress)(downloaded.size(), size)));
         }
         if last || downloaded.size() > size {
             break;
@@ -1061,6 +1062,8 @@ mod tests {
         for (status, body) in answers {
             pocket_sync.respond("GET", TETRIS, *status, body);
         }
+        // The copy's line, which a download's progress goes under (Architecture §12).
+        pocket_sync.write("Copying Tetris…");
         let root = card::test_card();
         let copying = Copying::onto(&root);
         let copier = copying.copier();
@@ -1107,7 +1110,13 @@ mod tests {
         );
         assert_eq!(
             pocket_sync.lines,
-            ["4 of 15", "8 of 15", "12 of 15", "15 of 15"]
+            [
+                "Copying Tetris…",
+                "4 of 15",
+                "8 of 15",
+                "12 of 15",
+                "15 of 15"
+            ]
         );
     }
 

@@ -52,7 +52,7 @@ English is the source: `plugin/locales/en/index.json`. To add a language:
 1. Add `plugin/locales/<lang>/index.json` with the same keys. A key you leave out or leave empty shows in English.
 2. Add the file to `LOCALES` in `plugin/src/ui/strings.rs`.
 
-A few log lines list things the code joins itself: permissions, platforms, extensions, file names, game names and region codes are separated by `, `, an extension shows as `.gb`, and a platform as `gb (.gb)`. That punctuation stays the same in every language, and that's accepted. So does the layout the code gives some questions: it joins their lines with line breaks, and puts a blank line under a setting's values.
+A few log lines list things the code joins itself: permissions, platforms, extensions, file names, game names and region codes are separated by `, `, an extension shows as `.gb`, and a platform as `gb (.gb)`. That punctuation stays the same in every language, and that's accepted. So does the layout the code gives some questions: it joins their lines with line breaks, and puts a blank line under a setting's values. Some log lines start with a mark (✅ ⏭️ ❌ ⚠️), and some get one at the end (`end_done`, `end_failed`); [Architecture §12](docs/Architecture.md#12-control-flow) says which, and the rest have none. Keep the marks as they are, and keep `{reason}` in the lines that have one, and `{line}` in `marked_failed`: a test checks both.
 
 The layout matches Pocket Sync's, so its translation tools work here too. For now the plugin always shows English, until Pocket Sync tells plugins which language the user chose.
 

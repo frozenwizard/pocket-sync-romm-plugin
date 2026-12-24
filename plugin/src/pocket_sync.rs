@@ -208,8 +208,14 @@ pub struct Response {
 
 /// Pocket Sync, the plugin's host: its log, the network and the browser.
 pub trait PocketSync {
-    /// Writes a line to the log Pocket Sync shows.
-    fn log(&mut self, line: &str);
+    /// Writes `text` to the log Pocket Sync shows. Pocket Sync adds it to the log's last line until
+    /// a line break, so a line can be left open and finished later (Architecture §12).
+    fn write(&mut self, text: &str);
+
+    /// Writes a whole line to the log.
+    fn log(&mut self, line: &str) {
+        self.write(&format!("{line}\n"));
+    }
 
     /// Sends `request`, returning its response, or `None` when it fails without one. Most such
     /// failures (a refused connection, an unknown server, a bad certificate) end the plugin's call
@@ -228,7 +234,10 @@ pub trait PocketSync {
 #[cfg(test)]
 #[derive(Default)]
 pub struct FakePocketSync {
+    /// The log's lines, the last one perhaps still open.
     pub lines: Vec<String>,
+    /// Whether the last of `lines` is still open: written to without a line break after it.
+    open: bool,
     /// Every request sent, in order.
     pub sent: Vec<Request>,
     /// Every URL opened in the browser, in order.
@@ -272,8 +281,25 @@ impl FakePocketSync {
 
 #[cfg(test)]
 impl PocketSync for FakePocketSync {
-    fn log(&mut self, line: &str) {
-        self.lines.push(line.into());
+    // As Pocket Sync does: text joins the last line until a line break, and a line break with no
+    // text before it leaves a blank line.
+    fn write(&mut self, text: &str) {
+        let pieces: Vec<&str> = text.split('\n').collect();
+        let last = pieces.len() - 1;
+        for (index, piece) in pieces.into_iter().enumerate() {
+            if index > 0 {
+                self.open = false;
+            }
+            // Nothing after the last line break: no line has started.
+            if index == last && piece.is_empty() {
+                break;
+            }
+            match self.open {
+                true => self.lines.last_mut().expect("an open line").push_str(piece),
+                false => self.lines.push(piece.into()),
+            }
+            self.open = true;
+        }
     }
 
     fn send(&mut self, request: &Request) -> Option<Response> {
@@ -301,6 +327,35 @@ impl PocketSync for FakePocketSync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A line left open takes the progress lines under it, and its mark ends the last of them.
+    #[test]
+    fn the_log_adds_text_to_its_last_line_until_a_line_break_as_pocket_sync_does() {
+        let mut pocket_sync = FakePocketSync::default();
+        pocket_sync.log("Games to copy: 1 (70 MB)");
+        pocket_sync.write("Copying Tetris…");
+        pocket_sync.write("\n34 MB of 70 MB downloaded");
+        pocket_sync.write("\n70 MB of 70 MB downloaded");
+        pocket_sync.write(" ✅\n");
+        pocket_sync.write("Copying Pong…");
+        pocket_sync.write(" ❌\n");
+        pocket_sync.log("Games copied: 1 of 2");
+        // Progress with no line open would leave a blank line.
+        pocket_sync.write("\n34 MB of 70 MB downloaded\n");
+        assert_eq!(
+            pocket_sync.lines,
+            [
+                "Games to copy: 1 (70 MB)",
+                "Copying Tetris…",
+                "34 MB of 70 MB downloaded",
+                "70 MB of 70 MB downloaded ✅",
+                "Copying Pong… ❌",
+                "Games copied: 1 of 2",
+                "",
+                "34 MB of 70 MB downloaded",
+            ]
+        );
+    }
 
     fn file_part(contents: &[u8]) -> FormPart<'_> {
         FormPart {

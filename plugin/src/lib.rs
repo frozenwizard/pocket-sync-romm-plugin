@@ -56,9 +56,9 @@ struct Extism;
 impl PocketSync for Extism {
     /// Ignores errors. That doesn't cover a failure inside Pocket Sync's own `print_msg`, which ends
     /// the call.
-    fn log(&mut self, line: &str) {
+    fn write(&mut self, text: &str) {
         unsafe {
-            let _ = print_msg(&format!("{line}\n"));
+            let _ = print_msg(text);
         }
     }
 
