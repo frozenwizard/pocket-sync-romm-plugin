@@ -5023,9 +5023,10 @@ mod tests {
         let question = synced_with(&root, &mut pocket_sync);
         let expected = PluginMessage::Choice {
             name: "save-conflict:12".into(),
-            query: "Tetris's save changed on the Pocket and in RomM since the last sync. Pocket: \
-                changed (1 KB). RomM: changed 2026-11-17 21:40 UTC. The copy you don't choose is \
-                kept too: in RomM, or backed up on this computer."
+            query: "Tetris's save changed on the Pocket and in RomM since the last sync.\n\
+                Pocket: changed (1 KB)\n\
+                RomM: changed 2026-11-17 21:40 UTC\n\
+                The copy you don't choose is kept too: in RomM, or backed up on this computer."
                 .into(),
             choices: vec![
                 "Keep Pocket's".into(),
@@ -7251,9 +7252,11 @@ mod tests {
         assert_eq!(
             query,
             "The Analogue Pocket collection no longer has some of the games RomM Sync put on this \
-             Pocket, so this sync removes them from the Pocket (games: 1). Their saves stay on the \
-             Pocket. It also makes the other changes RomM asks for (new games: 1, updated: 0, \
-             renamed: 0, BIOS files: 0, 1 KB to download). Show details lists them in the log."
+             Pocket, so this sync removes them from the Pocket (games: 1).\n\
+             Their saves stay on the Pocket.\n\
+             It also makes the other changes RomM asks for (new games: 1, updated: 0, renamed: 0, \
+             BIOS files: 0, 1 KB to download).\n\
+             Show details lists them in the log."
         );
         // Nothing is downloaded before the answer.
         assert!(pocket_sync.sent.iter().all(|sent| sent.url != TETRIS_FILE));
