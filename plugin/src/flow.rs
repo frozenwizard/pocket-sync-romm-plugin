@@ -34,8 +34,9 @@ use crate::store::Backups;
 use crate::transfer::{self, Copier, CopyError, Destination, GameError, Stop};
 use crate::ui::{
     self, BadServerChoice, CollectionChoice, ConfirmSyncChoice, ConnectChoice, HostMessage, Key,
-    MenuChoice, NewDeviceChoice, OptionsChoice, PluginMessage, RepairChoice, SaveConflictChoice,
-    SettingChoice, SettingsChoice, Strings, SyncSummary, UnpairChoice,
+    ListChoice, MenuChoice, NewDeviceChoice, OptionsChoice, PluginMessage, RepairChoice,
+    SaveConflictChoice, ServerSettingsChoice, SettingChoice, SettingsChoice, SettingsList, Strings,
+    SyncSummary, UnpairChoice,
 };
 
 /// The permissions syncing games needs (Architecture §8).
@@ -126,8 +127,8 @@ enum DeviceUser {
 enum AskedFrom {
     /// Connecting, when the Pocket has no collection yet.
     Connect,
-    /// Settings, to change it.
-    Settings,
+    /// Server settings, to change it.
+    ServerSettings,
     /// Sync now, when the collection is gone from RomM.
     SyncNow,
 }
@@ -137,7 +138,7 @@ impl AskedFrom {
     fn back(self, run: &Run, host: &str, pocket_sync: &mut impl PocketSync) -> PluginMessage {
         match self {
             AskedFrom::Connect => ui::connect(&run.strings, host),
-            AskedFrom::Settings => settings_question(run, pocket_sync),
+            AskedFrom::ServerSettings => server_settings(run, pocket_sync),
             AskedFrom::SyncNow => ui::menu(&run.strings),
         }
     }
@@ -145,7 +146,7 @@ impl AskedFrom {
     /// The question after a collection is chosen.
     fn chosen(self, run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
         match self {
-            AskedFrom::Settings => settings_question(run, pocket_sync),
+            AskedFrom::ServerSettings => server_settings(run, pocket_sync),
             AskedFrom::Connect | AskedFrom::SyncNow => ui::menu(&run.strings),
         }
     }
@@ -155,12 +156,12 @@ impl AskedFrom {
 #[derive(Clone, Copy)]
 enum BackTo {
     Options,
-    /// Settings. But when the server can't be used, or RomM rejects the sign-in, it goes to the
-    /// first question instead: the log then says to check the address in Options or to connect
+    /// Server settings. But when the server can't be used, or RomM rejects the sign-in, it goes to
+    /// the first question instead: the log then says to check the address in Options or to connect
     /// again, and only the first question reaches both.
-    Settings,
+    ServerSettings,
     /// The menu, from the new-device question Sync now asks. When the server can't be used, or
-    /// RomM rejects the sign-in, it goes to the first question instead, as from Settings.
+    /// RomM rejects the sign-in, it goes to the first question instead, as from Server settings.
     Menu,
 }
 
@@ -169,7 +170,7 @@ impl BackTo {
     fn question(self, run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
         match self {
             BackTo::Options => ui::options(&run.strings),
-            BackTo::Settings => settings_question(run, pocket_sync),
+            BackTo::ServerSettings => server_settings(run, pocket_sync),
             BackTo::Menu => ui::menu(&run.strings),
         }
     }
@@ -179,7 +180,7 @@ impl BackTo {
     fn question_to_fix(self, strings: &Strings, host: &str) -> PluginMessage {
         match self {
             BackTo::Options => ui::options(strings),
-            BackTo::Settings | BackTo::Menu => ui::connect(strings, host),
+            BackTo::ServerSettings | BackTo::Menu => ui::connect(strings, host),
         }
     }
 }
@@ -314,7 +315,15 @@ fn answer(
 ) -> Option<PluginMessage> {
     let strings = &run.strings;
     let question = match name {
-        ui::SERVER => use_host(run, value, pocket_sync),
+        ui::SERVER => use_host(run, value, ui::bad_server, pocket_sync),
+        ui::SERVER_FROM_SETTINGS => use_host(run, value, ui::bad_server_from_settings, pocket_sync),
+        ui::BAD_SERVER_FROM_SETTINGS => match ui::chosen(strings, value)? {
+            BadServerChoice::TryAgain => match saved_host(run, pocket_sync) {
+                Ok(host) => ui::server_from_settings(strings, host.as_deref()),
+                Err(end) => end,
+            },
+            BadServerChoice::Cancel => server_settings(run, pocket_sync),
+        },
         ui::BAD_SERVER => match ui::chosen(strings, value)? {
             BadServerChoice::TryAgain => match saved_host(run, pocket_sync) {
                 Ok(host) => ui::server(strings, host.as_deref()),
@@ -386,43 +395,61 @@ fn answer(
         }
         ui::MENU => match ui::chosen(strings, value)? {
             MenuChoice::SyncNow => sync_now(run, Mode::SyncNow, pocket_sync),
-            MenuChoice::Settings => settings_question(run, pocket_sync),
+            MenuChoice::Settings => ui::settings(strings),
             MenuChoice::Exit => PluginMessage::Exit,
         },
         ui::SETTINGS => match ui::chosen(strings, value)? {
-            SettingsChoice::ChangeCollection => match saved_server(run, pocket_sync) {
+            SettingsChoice::SyncSettings => ui::settings_list(strings, SettingsList::SyncSettings),
+            SettingsChoice::ServerSettings => server_settings(run, pocket_sync),
+            SettingsChoice::Back => ui::menu(strings),
+        },
+        name if let Some(list) = ui::list_asked(name) => {
+            match ui::chosen_in_list(strings, list, value)? {
+                ListChoice::Games => ui::settings_list(strings, SettingsList::Games),
+                ListChoice::Change(setting) => match run.card.setting(setting) {
+                    Ok(on) => ui::setting(strings, setting, on),
+                    Err(error) => server_file_unreadable(strings, error, pocket_sync),
+                },
+                ListChoice::Back => match list {
+                    SettingsList::SyncSettings => ui::settings(strings),
+                    SettingsList::Games => ui::settings_list(strings, SettingsList::SyncSettings),
+                },
+            }
+        }
+        ui::SERVER_SETTINGS => match ui::chosen(strings, value)? {
+            ServerSettingsChoice::ChangeCollection => match saved_server(run, pocket_sync) {
                 Ok(Some((host, sign_in))) => {
-                    let (user, asked_from) = (DeviceUser::ToRead, AskedFrom::Settings);
+                    let (user, asked_from) = (DeviceUser::ToRead, AskedFrom::ServerSettings);
                     ask_for_collection(run, &host, &sign_in, user, asked_from, pocket_sync)
                 }
                 Ok(None) => {
                     pocket_sync.log(strings.get(Key::NotPaired));
-                    settings_question(run, pocket_sync)
+                    server_settings(run, pocket_sync)
                 }
                 Err(end) => end,
             },
-            SettingsChoice::Change(setting) => match run.card.setting(setting) {
-                Ok(on) => ui::setting(strings, setting, on),
-                Err(error) => server_file_unreadable(strings, error, pocket_sync),
+            ServerSettingsChoice::ChangeServer => match saved_host(run, pocket_sync) {
+                Ok(host) => ui::server_from_settings(strings, host.as_deref()),
+                Err(end) => end,
             },
-            SettingsChoice::Repair => ui::repair(strings),
-            SettingsChoice::Unpair => match saved_sign_in(run, pocket_sync) {
+            ServerSettingsChoice::Repair => ui::repair(strings),
+            ServerSettingsChoice::Unpair => match saved_sign_in(run, pocket_sync) {
                 Ok(Some(_)) => ask_to_unpair(run, ui::unpair_from_settings, pocket_sync),
                 Ok(None) => {
                     pocket_sync.log(strings.get(Key::NotPaired));
-                    settings_question(run, pocket_sync)
+                    server_settings(run, pocket_sync)
                 }
                 Err(end) => end,
             },
-            SettingsChoice::Back => ui::menu(strings),
+            ServerSettingsChoice::Back => ui::settings(strings),
         },
         ui::REPAIR => match ui::chosen(strings, value)? {
             RepairChoice::Repair => sync_now(run, Mode::Repair, pocket_sync),
-            RepairChoice::Back => settings_question(run, pocket_sync),
+            RepairChoice::Back => server_settings(run, pocket_sync),
         },
         ui::UNPAIR_FROM_SETTINGS => match ui::chosen(strings, value)? {
-            UnpairChoice::Unpair => unpair(run, BackTo::Settings, pocket_sync),
-            UnpairChoice::Cancel => settings_question(run, pocket_sync),
+            UnpairChoice::Unpair => unpair(run, BackTo::ServerSettings, pocket_sync),
+            UnpairChoice::Cancel => server_settings(run, pocket_sync),
         },
         ui::COLLECTION => {
             let offered = run.collections.as_ref()?;
@@ -463,7 +490,7 @@ fn answer(
         name if let Some(setting) = ui::setting_asked(name) => {
             match ui::chosen_setting(strings, setting, value)? {
                 SettingChoice::Set(on) => change_setting(run, setting, on, pocket_sync),
-                SettingChoice::Back => settings_question(run, pocket_sync),
+                SettingChoice::Back => ui::settings_list(strings, ui::listed_in(setting)),
             }
         }
         _ => return None,
@@ -471,34 +498,29 @@ fn answer(
     Some(question)
 }
 
-/// Settings, with each setting's value read from `server.json` (Architecture §5.5). `Exit`, once
-/// the log says why, when it can't be read.
-fn settings_question(run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
+/// Server settings, with the server's address and the Pocket collection read from `server.json`
+/// (Architecture §5.5). `Exit`, once the log says why, when it can't be read.
+fn server_settings(run: &Run, pocket_sync: &mut impl PocketSync) -> PluginMessage {
+    let host = match saved_host(run, pocket_sync) {
+        Ok(host) => host,
+        Err(end) => return end,
+    };
     let collection = match run.card.pocket_collection() {
         Ok(collection) => collection,
         Err(error) => return server_file_unreadable(&run.strings, error, pocket_sync),
     };
-    let mut on = Vec::new();
-    for setting in Setting::ALL {
-        match run.card.setting(setting) {
-            Ok(true) => on.push(setting),
-            Ok(false) => {}
-            Err(error) => return server_file_unreadable(&run.strings, error, pocket_sync),
-        }
-    }
     let collection = collection
         .as_ref()
         .map(|collection| collection.name.as_str());
-    ui::settings(&run.strings, collection, |setting| on.contains(&setting))
+    ui::server_settings(&run.strings, host.as_deref(), collection)
 }
 
-/// Asks which of the user's collections the Pocket mirrors, `asked_from` Connect, Settings or Sync
-/// now, reading them from the server at `host` with `sign_in` (Architecture §5.1, step 7). Only
-/// the user's own regular collections are offered, the user being the Pocket's device's, read
+/// Asks which of the user's collections the Pocket mirrors, `asked_from` Connect, Server settings
+/// or Sync now, reading them from the server at `host` with `sign_in` (Architecture §5.1, step 7).
+/// Only the user's own regular collections are offered, the user being the Pocket's device's, read
 /// first unless `user` holds it already, and unless pairing didn't grant `devices.read`: then
-/// every collection the user can see is. When they can't
-/// be read, says why and goes back where the question was asked, or to Connect, which pairs again,
-/// when RomM rejects the sign-in.
+/// every collection the user can see is. When they can't be read, says why and goes back where the
+/// question was asked, or to Connect, which pairs again, when RomM rejects the sign-in.
 fn ask_for_collection(
     run: &mut Run,
     host: &str,
@@ -696,9 +718,9 @@ fn menu_or_collection(
     }
 }
 
-/// Saves `setting` as `on` in `server.json`, keeping the rest of the file, says so, and shows
-/// Settings again. A setting is only written when it changes, so one the file leaves out keeps
-/// following its usual value.
+/// Saves `setting` as `on` in `server.json`, keeping the rest of the file, says so, and shows the
+/// question with its button again. A setting is only written when it changes, so one the file
+/// leaves out keeps following its usual value.
 fn change_setting(
     run: &Run,
     setting: Setting,
@@ -707,7 +729,7 @@ fn change_setting(
 ) -> PluginMessage {
     let strings = &run.strings;
     match run.card.setting(setting) {
-        Ok(now) if now == on => return settings_question(run, pocket_sync),
+        Ok(now) if now == on => return ui::settings_list(strings, ui::listed_in(setting)),
         Ok(_) => {}
         Err(error) => return server_file_unreadable(strings, error, pocket_sync),
     }
@@ -718,7 +740,7 @@ fn change_setting(
             log_file_error(strings, headline, &error, pocket_sync);
         }
     }
-    settings_question(run, pocket_sync)
+    ui::settings_list(strings, ui::listed_in(setting))
 }
 
 /// Offers to connect to the saved server, or asks for its address when there isn't one yet.
@@ -828,12 +850,17 @@ fn log_file_error(
 }
 
 /// Saves the address the user typed and connects to it. An answer that isn't an address, an empty
-/// one included, offers Try again and Cancel.
-fn use_host(run: &mut Run, typed: &str, pocket_sync: &mut impl PocketSync) -> PluginMessage {
+/// one included, offers Try again and Cancel, with `bad_address`, which knows where Cancel goes.
+fn use_host(
+    run: &mut Run,
+    typed: &str,
+    bad_address: fn(&Strings) -> PluginMessage,
+    pocket_sync: &mut impl PocketSync,
+) -> PluginMessage {
     let strings = &run.strings;
     let host = typed.trim();
     if romm::base_url(host).is_none() {
-        return ui::bad_server(strings);
+        return bad_address(strings);
     }
     if let Err(error) = run.card.save_server_host(host) {
         return end_run(strings, Key::ServerFileNotSaved, &error, pocket_sync);
@@ -1479,7 +1506,8 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
     // Repair would adopt those identical to RomM's, as a stopped sync leaves them.
     if mode == Mode::SyncNow && in_the_way > 0 {
         let count = in_the_way.to_string();
-        pocket_sync.log(&strings.fill(Key::InTheWayRepair, &[("count", &count)]));
+        let line = ui::repair_line(strings, Key::InTheWayRepair, &[("count", &count)]);
+        pocket_sync.log(&line);
     }
     let copying = Copying {
         host: &host,
@@ -2241,12 +2269,15 @@ fn transfer(
     // Each file's download is deleted once it's copied; this catches any that couldn't be.
     run.staging.empty();
     if let Some(end) = stopped {
-        pocket_sync.log(run.strings.get(Key::SyncNotRecorded));
+        pocket_sync.log(&ui::repair_line(&run.strings, Key::SyncNotRecorded, &[]));
         return end;
     }
     let recorded = match on_card.as_ref() == Some(&manifest) {
         true => true,
-        false => save_manifest(run, &mut manifest, Key::ManifestNotSavedAtEnd, pocket_sync),
+        false => {
+            let headline = ui::repair_line(&run.strings, Key::ManifestNotSavedAtEnd, &[]);
+            save_manifest(run, &mut manifest, &headline, pocket_sync)
+        }
     };
     // Only once the card records the games: a save record written for a game it doesn't record
     // would be lost.
@@ -2597,7 +2628,8 @@ fn record_save(
     };
     let mut written = on_card.clone();
     written.set_save(game_id, save);
-    let saved = save_manifest(run, &mut written, Key::SaveNotRecorded, pocket_sync);
+    let headline = run.strings.get(Key::SaveNotRecorded);
+    let saved = save_manifest(run, &mut written, headline, pocket_sync);
     if saved {
         *on_card = written;
         manifest.take_revision(on_card);
@@ -3355,17 +3387,17 @@ fn bios_size(to_copy: &[BiosToCopy]) -> u64 {
         .sum()
 }
 
-/// Saves `manifest`, or logs `key`'s line and why it can't be saved. Whether it was saved.
+/// Saves `manifest`, or logs `headline` and why it can't be saved. Whether it was saved.
 fn save_manifest(
     run: &Run,
     manifest: &mut Manifest,
-    key: Key,
+    headline: &str,
     pocket_sync: &mut impl PocketSync,
 ) -> bool {
     let Err(error) = manifest::save(&run.card, manifest) else {
         return true;
     };
-    log_file_error(&run.strings, run.strings.get(key), &error, pocket_sync);
+    log_file_error(&run.strings, headline, &error, pocket_sync);
     false
 }
 
@@ -3454,13 +3486,19 @@ fn skip_line(strings: &Strings, game: &Game, skip: &Skip) -> String {
             line(Key::NoGameFile, &[("extensions", &extensions)])
         }
         Skip::ZipNotListed => {
-            // Points to the Settings button that looks inside such zips.
+            // Points to the buttons in Settings that look inside such zips: the setting is in Sync
+            // settings' Games.
+            let sync_settings = strings.get(Key::SyncSettings);
+            let games = strings.get(Key::Games);
             let setting = strings.get(ui::setting_name(Setting::UnlistedZips));
             let choice = strings.get(ui::setting_button(Setting::UnlistedZips, true));
-            line(
-                Key::ZipNotListed,
-                &[("setting", setting), ("choice", choice)],
-            )
+            let values = [
+                ("sync_settings", sync_settings),
+                ("games", games),
+                ("setting", setting),
+                ("choice", choice),
+            ];
+            line(Key::ZipNotListed, &values)
         }
         Skip::SeveralFiles(names) => line(Key::SeveralGameFiles, &[("files", &names.join(", "))]),
         Skip::UnusableName => line(Key::UnusableName, &[]),
@@ -4476,6 +4514,45 @@ mod tests {
     }
 
     #[test]
+    fn server_settings_change_the_server_address_as_options_do() {
+        let root = signed_in_card();
+        let other = "http://192.168.1.5:8080";
+        let mut pocket_sync = romm_at(HOST);
+        let heartbeat_url = format!("{other}/api/heartbeat");
+        pocket_sync.respond("GET", &heartbeat_url, 200, heartbeat("5.5.0"));
+        let device = format!("{other}/api/devices/c1a2");
+        pocket_sync.respond("GET", &device, 200, r#"{"id": "c1a2", "user_id": 1}"#);
+        let answers = [
+            "Connect",
+            "Settings",
+            "Server settings",
+            "Change server address",
+        ];
+        let asked = play(&root, &mut pocket_sync, &answers);
+        assert_eq!(asked, ui::server_from_settings(&english(), Some(HOST)));
+        // Cancel, after an answer that isn't an address, goes back to Server settings.
+        let not_an_address = [&answers[..], &["romm"]].concat();
+        let question = play(&root, &mut pocket_sync, &not_an_address);
+        assert_eq!(question, ui::bad_server_from_settings(&english()));
+        let cancelled = [&not_an_address[..], &["Cancel"]].concat();
+        let question = play(&root, &mut pocket_sync, &cancelled);
+        assert_eq!(question, server_settings_with("Analogue Pocket"));
+        let again = [&not_an_address[..], &["Try again"]].concat();
+        let question = play(&root, &mut pocket_sync, &again);
+        assert_eq!(question, ui::server_from_settings(&english(), Some(HOST)));
+        assert_eq!(Card::new(root.path()).server_host(), Ok(Some(HOST.into())));
+
+        let changed = [&answers[..], &[other]].concat();
+        assert_eq!(
+            play(&root, &mut pocket_sync, &changed),
+            ui::menu(&english())
+        );
+        let card = Card::new(root.path());
+        assert_eq!(card.server_host(), Ok(Some(other.into())));
+        assert_eq!(card.sign_in(), Ok(Some(card_sign_in())));
+    }
+
+    #[test]
     fn unpair_deletes_the_device_in_romm_and_server_json_on_the_card() {
         let root = signed_in_card();
         let pocket_id = Card::new(root.path()).pocket_id().unwrap();
@@ -5262,7 +5339,8 @@ mod tests {
         synced_with(&root, &mut pocket_sync);
         let lines = &pocket_sync.lines;
         assert_logged(lines, english().get(Key::SaveNotRecorded));
-        assert_logged(lines, english().get(Key::ManifestNotSavedAtEnd));
+        let not_saved = ui::repair_line(&english(), Key::ManifestNotSavedAtEnd, &[]);
+        assert_logged(lines, &not_saved);
         // The card still records the snapshot the Pocket held before.
         assert_eq!(tetris_record(&root)["save"]["romm_snapshot_id"], 991);
     }
@@ -5281,7 +5359,14 @@ mod tests {
         let more = crate::hash::md5(b"more progress");
         let answer = snapshot_json(1004, Some(&more)).to_string();
         pocket_sync.respond("POST", SNAPSHOTS, 201, answer);
-        let answers = ["Connect", "Settings", "Repair", "Repair", "Cancel"];
+        let answers = [
+            "Connect",
+            "Settings",
+            "Server settings",
+            "Repair",
+            "Repair",
+            "Cancel",
+        ];
         let question = play(&root, &mut pocket_sync, &answers);
         assert_eq!(question, ui::menu(&english()), "{:#?}", pocket_sync.lines);
         let on_card = test_json::read(&manifest_path);
@@ -6112,7 +6197,7 @@ mod tests {
         let lines = &pocket_sync.lines;
         let stopped = english().fill(Key::CopyingStopped, &[("count", "1"), ("size", "1 KB")]);
         assert_logged(lines, &stopped);
-        let not_recorded = english().get(Key::SyncNotRecorded).to_string();
+        let not_recorded = ui::repair_line(&english(), Key::SyncNotRecorded, &[]);
         assert_eq!(lines.last(), Some(&not_recorded));
         assert!(!root.path().join(TETRIS_PATH).exists());
         // Nothing was downloaded.
@@ -6245,7 +6330,7 @@ mod tests {
         assert_eq!(question, ui::connect(&english(), HOST));
         let lines = &pocket_sync.lines;
         assert_logged(lines, english().get(Key::SignInRejected));
-        let not_recorded = english().get(Key::SyncNotRecorded).to_string();
+        let not_recorded = ui::repair_line(&english(), Key::SyncNotRecorded, &[]);
         assert_eq!(lines.last(), Some(&not_recorded));
         // A stopped sync writes nothing, not even a first manifest.
         assert!(!manifest_file(&root, "").exists());
@@ -6589,9 +6674,34 @@ mod tests {
         (question, pocket_sync)
     }
 
-    /// Settings, with `on` saying which settings are on.
-    fn settings_with(on: impl Fn(Setting) -> bool) -> PluginMessage {
-        ui::settings(&english(), Some("Analogue Pocket"), on)
+    /// `in_settings`, opening Sync settings first.
+    fn in_sync_settings(root: &TempDir, answers: &[&str]) -> (PluginMessage, FakePocketSync) {
+        in_settings(root, &[&["Sync settings"], answers].concat())
+    }
+
+    /// `in_settings`, opening Sync settings, then Games, first.
+    fn in_games(root: &TempDir, answers: &[&str]) -> (PluginMessage, FakePocketSync) {
+        in_sync_settings(root, &[&["Games"], answers].concat())
+    }
+
+    /// `in_settings`, opening Server settings first.
+    fn in_server_settings(root: &TempDir, answers: &[&str]) -> (PluginMessage, FakePocketSync) {
+        in_settings(root, &[&["Server settings"], answers].concat())
+    }
+
+    /// Sync settings.
+    fn sync_settings() -> PluginMessage {
+        ui::settings_list(&english(), SettingsList::SyncSettings)
+    }
+
+    /// Games, in Sync settings.
+    fn games() -> PluginMessage {
+        ui::settings_list(&english(), SettingsList::Games)
+    }
+
+    /// Server settings for a signed-in card at `HOST`, mirroring `collection`.
+    fn server_settings_with(collection: &str) -> PluginMessage {
+        ui::server_settings(&english(), Some(HOST), Some(collection))
     }
 
     /// A signed-in Pocket card with no Pocket collection yet.
@@ -6743,9 +6853,14 @@ mod tests {
         let mut pocket_sync = romm_at(HOST);
         pocket_sync.respond("GET", COLLECTIONS, 500, "oops");
         let root = signed_in_card();
-        let answers = ["Connect", "Settings", "Change collection"];
+        let answers = [
+            "Connect",
+            "Settings",
+            "Server settings",
+            "Change collection",
+        ];
         let question = play(&root, &mut pocket_sync, &answers);
-        assert_eq!(question, settings_with(Setting::usual));
+        assert_eq!(question, server_settings_with("Analogue Pocket"));
         assert_eq!(pocket_sync.lines.last(), Some(&unexpected));
 
         let mut pocket_sync = romm_at(HOST);
@@ -6816,26 +6931,28 @@ mod tests {
     }
 
     #[test]
-    fn change_collection_in_settings_says_the_one_mirrored_and_comes_back_to_settings() {
+    fn change_collection_in_server_settings_says_the_one_mirrored_and_comes_back_to_them() {
         let root = signed_in_card();
         let mut pocket_sync = romm_with_my(MY_COLLECTIONS);
-        let answers = ["Connect", "Settings", "Change collection"];
+        let answers = [
+            "Connect",
+            "Settings",
+            "Server settings",
+            "Change collection",
+        ];
         let question = play(&root, &mut pocket_sync, &answers);
         assert_eq!(
             question,
             collection_question(Some("Analogue Pocket"), &["Favourites"])
         );
         let question = play(&root, &mut pocket_sync, &[&answers[..], &["Back"]].concat());
-        assert_eq!(question, settings_with(Setting::usual));
+        assert_eq!(question, server_settings_with("Analogue Pocket"));
         let question = play(
             &root,
             &mut pocket_sync,
             &[&answers[..], &["Favourites"]].concat(),
         );
-        assert_eq!(
-            question,
-            ui::settings(&english(), Some("Favourites"), Setting::usual)
-        );
+        assert_eq!(question, server_settings_with("Favourites"));
         let saved = Card::new(root.path()).pocket_collection().unwrap().unwrap();
         assert_eq!(saved.id, 3);
     }
@@ -6859,19 +6976,34 @@ mod tests {
     }
 
     #[test]
-    fn settings_say_each_settings_value() {
-        let (question, _) = in_settings(&signed_in_card(), &[]);
-        assert_eq!(question, settings_with(Setting::usual));
+    fn settings_lead_to_sync_settings_and_server_settings_and_back_leads_out() {
+        let root = signed_in_card();
+        assert_eq!(in_settings(&root, &[]).0, ui::settings(&english()));
+        assert_eq!(in_sync_settings(&root, &[]).0, sync_settings());
+        assert_eq!(in_games(&root, &[]).0, games());
+        assert_eq!(
+            in_server_settings(&root, &[]).0,
+            server_settings_with("Analogue Pocket")
+        );
+        assert_eq!(in_games(&root, &["Back"]).0, sync_settings());
+        assert_eq!(
+            in_sync_settings(&root, &["Back"]).0,
+            ui::settings(&english())
+        );
+        assert_eq!(
+            in_server_settings(&root, &["Back"]).0,
+            ui::settings(&english())
+        );
+        assert_eq!(in_settings(&root, &["Back"]).0, ui::menu(&english()));
     }
 
     #[test]
     fn a_setting_is_asked_with_its_value_then_saved_keeping_the_rest_of_server_json() {
         let root = signed_in_card();
-        let (asked, _) = in_settings(&root, &["BIOS files"]);
+        let (asked, _) = in_sync_settings(&root, &["BIOS files"]);
         assert_eq!(asked, ui::setting(&english(), Setting::BiosFiles, true));
-        let (question, pocket_sync) = in_settings(&root, &["BIOS files", "Skip them"]);
-        // Saves, left out of `server.json`, are synced as usual.
-        assert_eq!(question, settings_with(|setting| setting == Setting::Saves));
+        let (question, pocket_sync) = in_sync_settings(&root, &["BIOS files", "Skip them"]);
+        assert_eq!(question, sync_settings());
         let saved = english().fill(
             Key::SettingSaved,
             &[("setting", "BIOS files"), ("state", "skipped")],
@@ -6879,11 +7011,14 @@ mod tests {
         assert_eq!(pocket_sync.lines.last(), Some(&saved));
         let card = Card::new(root.path());
         assert_eq!(card.setting(Setting::BiosFiles), Ok(false));
+        // Saves, left out of `server.json`, are synced as usual.
+        assert_eq!(card.setting(Setting::Saves), Ok(true));
         assert_eq!(card.sign_in(), Ok(Some(card_sign_in())));
         assert_eq!(card.server_host(), Ok(Some(HOST.into())));
         // Each button sets its value rather than flipping it, so Copy them is how it's undone.
-        let (question, _) = in_settings(&root, &["BIOS files", "Copy them"]);
-        assert_eq!(question, settings_with(Setting::usual));
+        let (question, _) = in_sync_settings(&root, &["BIOS files", "Copy them"]);
+        assert_eq!(question, sync_settings());
+        assert_eq!(card.setting(Setting::BiosFiles), Ok(true));
     }
 
     #[test]
@@ -6891,8 +7026,8 @@ mod tests {
         let root = signed_in_card();
         let server = test_json::file(&root, "server.json");
         let before = test_json::read(&server);
-        let (question, pocket_sync) = in_settings(&root, &["BIOS files", "Copy them"]);
-        assert_eq!(question, settings_with(Setting::usual));
+        let (question, pocket_sync) = in_sync_settings(&root, &["BIOS files", "Copy them"]);
+        assert_eq!(question, sync_settings());
         // Left out, it keeps following its usual value.
         assert_eq!(test_json::read(&server), before);
         let saved = |line: &String| line.starts_with("BIOS files: now");
@@ -6914,15 +7049,17 @@ mod tests {
             files: vec![],
         };
         let line = skip_line(&english(), &tetris, &Skip::ZipNotListed);
-        let advice = "choose Zips RomM didn't list, then Look inside, in Settings.";
+        let advice =
+            "choose Sync settings, Games, Zips RomM didn't list, then Look inside, in Settings.";
         assert!(line.ends_with(advice), "{line}");
     }
 
     #[test]
     fn each_setting_is_saved_in_its_own_field() {
         let root = signed_in_card();
-        in_settings(&root, &["Games without a core", "Copy anyway"]);
-        in_settings(&root, &["Zips RomM didn't list", "Look inside"]);
+        let (question, _) = in_games(&root, &["Games without a core", "Copy anyway"]);
+        assert_eq!(question, games());
+        in_games(&root, &["Zips RomM didn't list", "Look inside"]);
         let server = test_json::read(&test_json::file(&root, "server.json"));
         assert_eq!(server["copy_games_without_core"], true);
         assert_eq!(server["unzip_unlisted_zips"], true);
@@ -6930,45 +7067,45 @@ mod tests {
     }
 
     #[test]
-    fn back_leaves_a_setting_as_it_was_and_settings_for_the_menu() {
+    fn back_leaves_a_setting_as_it_was_and_goes_back_to_the_list_with_its_button() {
         let root = signed_in_card();
-        let (question, _) = in_settings(&root, &["Games without a core", "Back"]);
-        assert_eq!(question, settings_with(Setting::usual));
+        let (question, _) = in_games(&root, &["Games without a core", "Back"]);
+        assert_eq!(question, games());
         let server = test_json::read(&test_json::file(&root, "server.json"));
         assert!(server["copy_games_without_core"].is_null(), "{server}");
-        let (question, _) = in_settings(&root, &["Back"]);
-        assert_eq!(question, ui::menu(&english()));
+        let (question, _) = in_sync_settings(&root, &["Saves", "Back"]);
+        assert_eq!(question, sync_settings());
     }
 
     #[test]
-    fn unpair_in_settings_asks_first_and_cancel_goes_back_to_settings() {
+    fn unpair_in_server_settings_asks_first_and_cancel_goes_back_to_them() {
         let root = signed_in_card();
-        let (asked, _) = in_settings(&root, &["Unpair"]);
+        let (asked, _) = in_server_settings(&root, &["Unpair"]);
         let nothing = Some(OnPocket::default());
         assert_eq!(asked, ui::unpair_from_settings(&english(), nothing));
-        let (question, pocket_sync) = in_settings(&root, &["Unpair", "Cancel"]);
-        assert_eq!(question, settings_with(Setting::usual));
+        let (question, pocket_sync) = in_server_settings(&root, &["Unpair", "Cancel"]);
+        assert_eq!(question, server_settings_with("Analogue Pocket"));
         assert!(pocket_sync.sent.iter().all(|sent| sent.method != "DELETE"));
         assert_eq!(Card::new(root.path()).sign_in(), Ok(Some(card_sign_in())));
     }
 
     #[test]
-    fn unpair_in_settings_unpairs_as_options_does() {
+    fn unpair_in_server_settings_unpairs_as_options_does() {
         let root = signed_in_card();
-        let (question, pocket_sync) = in_settings(&root, &["Unpair", "Unpair"]);
+        let (question, pocket_sync) = in_server_settings(&root, &["Unpair", "Unpair"]);
         assert_eq!(question, ui::server(&english(), None));
         assert!(!root.path().join("romm-sync/server.json").exists());
         assert_logged(&pocket_sync.lines, english().get(Key::Unpaired));
     }
 
     #[test]
-    fn unpair_in_settings_that_romm_refuses_goes_back_to_settings() {
+    fn unpair_in_server_settings_that_romm_refuses_goes_back_to_them() {
         let root = signed_in_card();
         let mut pocket_sync = romm_at(HOST);
         pocket_sync.respond("DELETE", DEVICE, 403, test_error_response("Forbidden"));
-        let answers = ["Connect", "Settings", "Unpair", "Unpair"];
+        let answers = ["Connect", "Settings", "Server settings", "Unpair", "Unpair"];
         let question = play(&root, &mut pocket_sync, &answers);
-        assert_eq!(question, settings_with(Setting::usual));
+        assert_eq!(question, server_settings_with("Analogue Pocket"));
         let needs = ("permissions", "devices.write");
         let not_allowed = english().fill(Key::UnpairNotAllowed, &[needs]);
         assert_eq!(pocket_sync.lines.last(), Some(&not_allowed));
@@ -6978,11 +7115,11 @@ mod tests {
     // The log says to check the address in Options, or to connect and pair again, and only the
     // first question reaches both.
     #[test]
-    fn unpair_in_settings_goes_to_the_first_question_when_the_server_or_sign_in_is_the_problem() {
+    fn unpair_in_server_settings_goes_to_the_first_question_for_a_server_or_sign_in_problem() {
         let root = signed_in_card();
         let mut pocket_sync = romm_at(HOST);
         pocket_sync.respond("DELETE", DEVICE, 401, test_error_response("x"));
-        let answers = ["Connect", "Settings", "Unpair", "Unpair"];
+        let answers = ["Connect", "Settings", "Server settings", "Unpair", "Unpair"];
         let question = play(&root, &mut pocket_sync, &answers);
         assert_eq!(question, ui::connect(&english(), HOST));
         let rejected = english().get(Key::UnpairRejected).to_string();
@@ -6999,11 +7136,11 @@ mod tests {
     }
 
     #[test]
-    fn unpair_in_settings_of_a_pocket_no_longer_paired_goes_back_to_settings() {
+    fn unpair_in_server_settings_of_a_pocket_no_longer_paired_goes_back_to_them() {
         let root = signed_in_card();
         let mut pocket_sync = romm_at(HOST);
         let mut run = started(&root, &mut pocket_sync);
-        for value in ["Connect", "Settings", "Unpair"] {
+        for value in ["Connect", "Settings", "Server settings", "Unpair"] {
             let name = run.asked.name().unwrap().to_string();
             handle(answer_to(&name, value), &mut run, &mut pocket_sync);
         }
@@ -7017,7 +7154,7 @@ mod tests {
             &mut run,
             &mut pocket_sync,
         );
-        assert_eq!(question, settings_with(Setting::usual));
+        assert_eq!(question, server_settings_with("Analogue Pocket"));
         let not_paired = english().get(Key::NotPaired).to_string();
         assert_eq!(pocket_sync.lines.last(), Some(&not_paired));
     }
@@ -7031,9 +7168,10 @@ mod tests {
         Card::new(root.path()).pocket_id().unwrap();
         let folder = root.path().join("romm-sync");
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
-        let (question, pocket_sync) = in_settings(&root, &["BIOS files", "Skip them"]);
+        let (question, pocket_sync) = in_sync_settings(&root, &["BIOS files", "Skip them"]);
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(question, settings_with(Setting::usual));
+        assert_eq!(question, sync_settings());
+        assert_eq!(Card::new(root.path()).setting(Setting::BiosFiles), Ok(true));
         let lines = &pocket_sync.lines;
         let not_saved = english().get(Key::SettingNotSaved).to_string();
         let at = lines.iter().position(|line| *line == not_saved);
@@ -7644,7 +7782,7 @@ mod tests {
         play(
             root,
             pocket_sync,
-            &["Connect", "Settings", "Repair", "Repair"],
+            &["Connect", "Settings", "Server settings", "Repair", "Repair"],
         )
     }
 
@@ -7665,16 +7803,16 @@ mod tests {
     }
 
     #[test]
-    fn repair_says_what_it_does_first_and_back_goes_to_settings() {
+    fn repair_says_what_it_does_first_and_back_goes_to_server_settings() {
         let root = signed_in_card();
-        let (question, _) = in_settings(&root, &["Repair"]);
+        let (question, _) = in_server_settings(&root, &["Repair"]);
         assert_eq!(question, ui::repair(&english()));
         let PluginMessage::Choice { choices, .. } = &question else {
             panic!("{question:?}");
         };
         assert_eq!(choices, &["Repair", "Back"]);
-        let (question, _) = in_settings(&root, &["Repair", "Back"]);
-        assert_eq!(question, settings_with(Setting::usual));
+        let (question, _) = in_server_settings(&root, &["Repair", "Back"]);
+        assert_eq!(question, server_settings_with("Analogue Pocket"));
         assert!(!manifest_file(&root, "").exists());
     }
 
@@ -7696,7 +7834,7 @@ mod tests {
         install_core(&root, "gb", &["gb"]);
         put_file(&root, TETRIS_PATH, TETRIS_BYTES);
         let pocket_sync = sync_now_on(&root).1;
-        let to_repair = english().fill(Key::InTheWayRepair, &[("count", "1")]);
+        let to_repair = ui::repair_line(&english(), Key::InTheWayRepair, &[("count", "1")]);
         assert_logged(&pocket_sync.lines, &to_repair);
         assert!(!downloaded_tetris(&pocket_sync));
         let pocket_sync = repaired(&root);
@@ -7917,14 +8055,28 @@ mod tests {
         let part = root.path().join("Assets/gb/common/Pong.gb.romm-sync.part");
         test_json::write_text(&part, "half a game");
         let mut pocket_sync = romm_with_collection();
-        let answers = ["Connect", "Settings", "Repair", "Repair", "Cancel"];
+        let answers = [
+            "Connect",
+            "Settings",
+            "Server settings",
+            "Repair",
+            "Repair",
+            "Cancel",
+        ];
         let question = play(&root, &mut pocket_sync, &answers);
         assert_eq!(question, ui::menu(&english()));
         assert!(part.exists());
         let removed = english().fill(Key::LeftoverPartsRemoved, &[("count", "1")]);
         assert!(!pocket_sync.lines.contains(&removed));
         let mut pocket_sync = romm_with_collection();
-        let answers = ["Connect", "Settings", "Repair", "Repair", "Sync"];
+        let answers = [
+            "Connect",
+            "Settings",
+            "Server settings",
+            "Repair",
+            "Repair",
+            "Sync",
+        ];
         assert_eq!(
             play(&root, &mut pocket_sync, &answers),
             ui::menu(&english())
