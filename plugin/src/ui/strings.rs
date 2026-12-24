@@ -27,7 +27,7 @@ macro_rules! keys {
 
         impl Key {
             #[cfg(test)]
-            const ALL: &'static [Key] = &[$(Key::$key,)*];
+            pub(super) const ALL: &'static [Key] = &[$(Key::$key,)*];
 
             /// Its path in the locale files.
             fn path(self) -> &'static str {
@@ -162,6 +162,7 @@ keys! {
     FileNotRemoved => "log.file_not_removed",
     GamesRemoved => "log.games_removed",
     NotInAssets => "log.not_in_assets",
+    NotInAssetsKept => "log.not_in_assets_kept",
     BiosRemoved => "log.bios_removed",
     ManifestNotDeleted => "log.manifest_not_deleted",
     ServerFileNotDeleted => "log.server_file_not_deleted",
@@ -177,6 +178,7 @@ keys! {
     ManifestUnreadable => "log.manifest_unreadable",
     ManifestBackupUnreadable => "log.manifest_backup_unreadable",
     ManifestFromBackup => "log.manifest_from_backup",
+    ManifestFromBackupUnreadable => "log.manifest_from_backup_unreadable",
     ManifestNotSaved => "log.manifest_not_saved",
     CoresUnreadable => "log.cores_unreadable",
     CoreEntryUnreadable => "log.core_entry_unreadable",
@@ -225,6 +227,9 @@ keys! {
     NothingToCopy => "log.nothing_to_copy",
     GamesToCopy => "log.games_to_copy",
     Downloaded => "log.downloaded",
+    EndDone => "log.end_done",
+    EndFailed => "log.end_failed",
+    MarkedFailed => "log.marked_failed",
     ReAdding => "log.re_adding",
     CopyingGame => "log.copying_game",
     CopyingGameFromZip => "log.copying_game_from_zip",

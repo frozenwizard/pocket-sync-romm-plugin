@@ -299,7 +299,7 @@ fn check_card(
                 PocketIdError::Mismatch(error) => (Key::PocketIdMismatch, error),
                 PocketIdError::NotSaved(error) => (Key::PocketIdNotSaved, error),
             };
-            log_file_error(strings, strings.get(key), &error, pocket_sync);
+            log_file_error(strings, key, &[], &error, pocket_sync);
             None
         }
     }
@@ -607,7 +607,7 @@ fn collections_unread(
             let needs = names(GAMES_PERMISSIONS);
             pocket_sync.log(&strings.fill(Key::GamesOff, &[("permissions", &needs)]));
         }
-        ListError::Request(error) => pocket_sync.log(&request_error(strings, host, error)),
+        ListError::Request(error) => pocket_sync.log(&failed_request_line(strings, host, error)),
     }
     asked_from.back(run, host, pocket_sync)
 }
@@ -676,7 +676,7 @@ fn use_analogue_pocket(run: &mut Run, pocket_sync: &mut impl PocketSync) -> Plug
             list_failed(strings, &host, ListError::Rejected, pocket_sync)
         }
         Err(CreateError::Refused(ListError::Request(error))) => {
-            pocket_sync.log(&request_error(strings, &host, error));
+            pocket_sync.log(&failed_request_line(strings, &host, error));
             run.asked.clone()
         }
     }
@@ -736,8 +736,7 @@ fn change_setting(
     match run.card.save_setting(setting, on) {
         Ok(()) => pocket_sync.log(&ui::setting_line(strings, Key::SettingSaved, setting, on)),
         Err(error) => {
-            let headline = strings.get(Key::SettingNotSaved);
-            log_file_error(strings, headline, &error, pocket_sync);
+            log_file_error(strings, Key::SettingNotSaved, &[], &error, pocket_sync);
         }
     }
     ui::settings_list(strings, ui::listed_in(setting))
@@ -827,26 +826,39 @@ fn server_file_unreadable(
     end_run(strings, Key::ServerFileUnreadable, &error, pocket_sync)
 }
 
-/// Logs `key`'s line, then why the file behind it can't be read or written, and ends the run.
+/// Logs `key`'s line, saying why the file behind it can't be read or written as its `{reason}`,
+/// and ends the run.
 fn end_run(
     strings: &Strings,
     key: Key,
     error: &FileError,
     pocket_sync: &mut impl PocketSync,
 ) -> PluginMessage {
-    log_file_error(strings, strings.get(key), error, pocket_sync);
+    log_file_error(strings, key, &[], error, pocket_sync);
     PluginMessage::Exit
 }
 
-/// Logs `headline`, then why the file behind it can't be read or written.
+/// Ends the open log line saying something is under way: with ✅ when it was `done`, or ❌
+/// (Architecture §12).
+fn end_line(strings: &Strings, done: bool, pocket_sync: &mut impl PocketSync) {
+    let mark = match done {
+        true => Key::EndDone,
+        false => Key::EndFailed,
+    };
+    pocket_sync.write(&format!("{}\n", strings.get(mark)));
+}
+
+/// Logs `key`'s line, filled with `values`, saying why the file behind it can't be read or
+/// written as its `{reason}`.
 fn log_file_error(
     strings: &Strings,
-    headline: &str,
+    key: Key,
+    values: &[(&str, &str)],
     error: &FileError,
     pocket_sync: &mut impl PocketSync,
 ) {
-    pocket_sync.log(headline);
-    pocket_sync.log(&ui::file_error(strings, error));
+    let reason = ui::file_error(strings, error);
+    pocket_sync.log(&ui::with_reason(strings, key, values, &reason));
 }
 
 /// Saves the address the user typed and connects to it. An answer that isn't an address, an empty
@@ -899,7 +911,7 @@ fn check_server(
         }
         Err(error) => {
             pocket_sync.log(&match error {
-                ConnectError::Request(error) => request_error(strings, host, error),
+                ConnectError::Request(error) => failed_request_line(strings, host, error),
                 ConnectError::NotRomm(status) => strings.fill(
                     Key::NotRomm,
                     &[("host", host), ("status", &status.to_string())],
@@ -987,7 +999,7 @@ fn pair(
             Ok(Poll::TooFast) => interval += pairing::BACKOFF,
             Ok(Poll::Denied) => break Err(strings.get(Key::PairingDenied).into()),
             Ok(Poll::Expired) => break Err(expired()),
-            Err(error) => break Err(request_error(strings, host, error)),
+            Err(error) => break Err(failed_request_line(strings, host, error)),
         }
         // RomM stops waiting then too, so this only matters if it never says so.
         if waited >= pending.expires_in {
@@ -1079,7 +1091,7 @@ fn clear_records(
                 Unreadable::File(error) => (Key::ManifestReplaced, error),
                 Unreadable::Backup(error) => (Key::ManifestBackupLeft, error),
             };
-            log_file_error(strings, strings.get(key), &error, pocket_sync);
+            log_file_error(strings, key, &[], &error, pocket_sync);
             // Neither is kept as the backup: `write_with_backup` keeps only a file it can read.
             return manifest::save(&run.card, &mut Manifest::new(device_id));
         }
@@ -1110,12 +1122,7 @@ fn clear_records_and_sync(
         Err(end) => return end,
     };
     if let Err(error) = clear_records(run, sign_in.device_id(), pocket_sync) {
-        log_file_error(
-            strings,
-            strings.get(Key::ManifestNotSaved),
-            &error,
-            pocket_sync,
-        );
+        log_file_error(strings, Key::ManifestNotSaved, &[], &error, pocket_sync);
         return ui::menu(strings);
     }
     sync_now(run, mode, pocket_sync)
@@ -1134,8 +1141,8 @@ fn ask_to_unpair(
         Ok(Some(manifest)) => Some(removal::on_pocket(&run.card, &manifest)),
         Ok(None) => Some(OnPocket::default()),
         Err(error) => {
-            let headline = strings.get(Key::ManifestUnreadableAtUnpair);
-            log_file_error(strings, headline, &error, pocket_sync);
+            let key = Key::ManifestUnreadableAtUnpair;
+            log_file_error(strings, key, &[], &error, pocket_sync);
             None
         }
     };
@@ -1163,8 +1170,13 @@ fn remove_from_pocket(run: &Run, pocket_sync: &mut impl PocketSync) {
         pocket_sync.log(strings.get(Key::RemovingFiles));
         let removed = removal::remove_all(&run.card, &manifest);
         for (path, error) in &removed.failed {
-            let headline = strings.fill(Key::FileNotRemoved, &[("path", path)]);
-            log_file_error(strings, &headline, error, pocket_sync);
+            log_file_error(
+                strings,
+                Key::FileNotRemoved,
+                &[("path", path)],
+                error,
+                pocket_sync,
+            );
         }
         log_not_in_assets(strings, &removed.not_in_assets, pocket_sync);
         let (games, bios_files) = (removed.games.to_string(), removed.bios_files.to_string());
@@ -1172,12 +1184,7 @@ fn remove_from_pocket(run: &Run, pocket_sync: &mut impl PocketSync) {
         pocket_sync.log(&strings.fill(Key::BiosRemoved, &[("count", &bios_files)]));
     }
     if let Err(error) = manifest::delete(&run.card) {
-        log_file_error(
-            strings,
-            strings.get(Key::ManifestNotDeleted),
-            &error,
-            pocket_sync,
-        );
+        log_file_error(strings, Key::ManifestNotDeleted, &[], &error, pocket_sync);
     }
 }
 
@@ -1206,7 +1213,7 @@ fn unpair_with(
             DeleteDeviceError::Rejected => strings.get(Key::UnpairRejected).into(),
             DeleteDeviceError::NotAllowed => strings.fill(Key::UnpairNotAllowed, &[needs]),
             DeleteDeviceError::NoDevice => strings.get(Key::UnpairNoDevice).into(),
-            DeleteDeviceError::Request(error) => request_error(strings, host, error),
+            DeleteDeviceError::Request(error) => failed_request_line(strings, host, error),
         });
         return match rejected {
             true => back_to.question_to_fix(strings, host),
@@ -1344,8 +1351,14 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
     pocket_sync.log(&strings.fill(Key::CollectionGames, &[collection, ("count", &count)]));
     let region_order = romm::region_order(pocket_sync, &base).unwrap_or_else(|error| {
         let order = ROMM_REGION_ORDER.join(", ");
-        pocket_sync.log(&strings.fill(Key::RegionOrderUnread, &[("order", &order)]));
-        pocket_sync.log(&request_error(strings, &host, error));
+        let reason = request_error(strings, &host, error);
+        let values = [("order", order.as_str())];
+        pocket_sync.log(&ui::with_reason(
+            strings,
+            Key::RegionOrderUnread,
+            &values,
+            &reason,
+        ));
         ROMM_REGION_ORDER.map(String::from).to_vec()
     });
     let card_files = CardFiles {
@@ -1494,8 +1507,7 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
             }
             Plan::NotReadBack(path, error) => {
                 let values = [("game", name.as_str()), ("path", path.as_str())];
-                let headline = strings.fill(Key::NotReadBack, &values);
-                log_file_error(strings, &headline, &error, pocket_sync);
+                log_file_error(strings, Key::NotReadBack, &values, &error, pocket_sync);
             }
         }
     }
@@ -2274,10 +2286,7 @@ fn transfer(
     }
     let recorded = match on_card.as_ref() == Some(&manifest) {
         true => true,
-        false => {
-            let headline = ui::repair_line(&run.strings, Key::ManifestNotSavedAtEnd, &[]);
-            save_manifest(run, &mut manifest, &headline, pocket_sync)
-        }
+        false => save_manifest(run, &mut manifest, Key::ManifestNotSavedAtEnd, pocket_sync),
     };
     // Only once the card records the games: a save record written for a game it doesn't record
     // would be lost.
@@ -2523,8 +2532,8 @@ fn sync_saves(
             return Ok(SavesPass::without_conflicts(false, settled));
         }
         Err(ListError::Request(error)) => {
-            pocket_sync.log(strings.get(Key::SavesUnread));
-            pocket_sync.log(&request_error(strings, host, error));
+            let reason = request_error(strings, host, error);
+            pocket_sync.log(&ui::with_reason(strings, Key::SavesUnread, &[], &reason));
             return Ok(SavesPass::without_conflicts(false, settled));
         }
     };
@@ -2628,8 +2637,7 @@ fn record_save(
     };
     let mut written = on_card.clone();
     written.set_save(game_id, save);
-    let headline = run.strings.get(Key::SaveNotRecorded);
-    let saved = save_manifest(run, &mut written, headline, pocket_sync);
+    let saved = save_manifest(run, &mut written, Key::SaveNotRecorded, pocket_sync);
     if saved {
         *on_card = written;
         manifest.take_revision(on_card);
@@ -2722,21 +2730,17 @@ fn log_save_error(
     error: SaveError,
     pocket_sync: &mut impl PocketSync,
 ) {
-    let name = ("game", game.name.as_str());
-    let headline = strings.fill(Key::SaveNotSynced, &[name]);
-    match error {
-        SaveError::Card(error) => log_file_error(strings, &headline, &error, pocket_sync),
-        SaveError::Backup(problem) => {
-            pocket_sync.log(&strings.fill(Key::SaveNotBackedUp, &[name]));
-            pocket_sync.log(&ui::backup_problem(strings, problem));
-        }
+    let name = [("game", game.name.as_str())];
+    let (key, reason) = match error {
+        SaveError::Card(error) => (Key::SaveNotSynced, ui::file_error(strings, &error)),
+        SaveError::Backup(problem) => (Key::SaveNotBackedUp, ui::backup_problem(strings, problem)),
         SaveError::Romm(ListError::Request(error)) => {
-            pocket_sync.log(&headline);
-            pocket_sync.log(&request_error(strings, host, error));
+            (Key::SaveNotSynced, request_error(strings, host, error))
         }
-        // The caller stops on these.
-        SaveError::Romm(ListError::Rejected | ListError::NotAllowed) => pocket_sync.log(&headline),
-    }
+        // `save_failed` says why for these, and stops.
+        SaveError::Romm(ListError::Rejected | ListError::NotAllowed) => return,
+    };
+    pocket_sync.log(&ui::with_reason(strings, key, &name, &reason));
 }
 
 /// Repair's record of `game`, chosen as `choice` for `platform`, whose file at `path` is identical
@@ -2816,13 +2820,20 @@ fn remove_games(
         let Some(name) = manifest.game(id).map(|record| record.name.clone()) else {
             continue;
         };
-        pocket_sync.log(&strings.fill(Key::RemovingGame, &[("game", &name)]));
+        pocket_sync.write(&strings.fill(Key::RemovingGame, &[("game", &name)]));
         let game = removal::remove_game(&run.card, manifest, id);
+        // Done only when the game is gone: one with a file that couldn't be deleted, or is outside
+        // `Assets/`, stays.
+        end_line(strings, game.games == 1, pocket_sync);
         for (path, error) in &game.failed {
-            let headline = strings.fill(Key::GameNotRemoved, &[("game", &name), ("path", path)]);
-            log_file_error(strings, &headline, error, pocket_sync);
+            let values = [("game", name.as_str()), ("path", path.as_str())];
+            log_file_error(strings, Key::GameNotRemoved, &values, error, pocket_sync);
         }
-        log_not_in_assets(strings, &game.not_in_assets, pocket_sync);
+        // A file outside `Assets/` keeps the game, and so does the line saying why.
+        for path in &game.not_in_assets {
+            let values = [("game", name.as_str()), ("path", path.as_str())];
+            pocket_sync.log(&ui::repair_line(strings, Key::NotInAssetsKept, &values));
+        }
         removed += game.games;
     }
     let (removed, total) = (removed.to_string(), removing.len().to_string());
@@ -2842,8 +2853,10 @@ fn rename_games(
     let mut renamed = 0;
     for to_rename in renames {
         let (name, to) = (to_rename.name.as_str(), to_rename.to.as_str());
-        pocket_sync.log(&strings.fill(Key::RenamingGame, &[("game", name), ("path", to)]));
-        match run.card.rename_managed(&to_rename.from, &to_rename.to) {
+        pocket_sync.write(&strings.fill(Key::RenamingGame, &[("game", name), ("path", to)]));
+        let renamed_file = run.card.rename_managed(&to_rename.from, &to_rename.to);
+        end_line(strings, renamed_file.is_ok(), pocket_sync);
+        match renamed_file {
             Ok(()) => {
                 let save = move_saves(run, name, &to_rename.from, &to_rename.to, pocket_sync);
                 if let Some(record) = manifest.game_mut(to_rename.game_id) {
@@ -2856,8 +2869,8 @@ fn rename_games(
                 pocket_sync.log(&strings.fill(Key::RenameBlocked, &values));
             }
             Err(error) => {
-                let headline = strings.fill(Key::GameNotRenamed, &[("game", name)]);
-                log_file_error(strings, &headline, &error, pocket_sync);
+                let values = [("game", name)];
+                log_file_error(strings, Key::GameNotRenamed, &values, &error, pocket_sync);
             }
         }
     }
@@ -2900,8 +2913,7 @@ fn move_saves(
                 SaveMoved::NotFollowed
             }
             Err(error) => {
-                let headline = strings.fill(Key::SaveNotMoved, &values);
-                log_file_error(strings, &headline, &error, pocket_sync);
+                log_file_error(strings, Key::SaveNotMoved, &values, &error, pocket_sync);
                 SaveMoved::NotFollowed
             }
         };
@@ -2986,8 +2998,8 @@ fn match_bios_files(
                 ToMatch::Unrecorded
             }
             bios::Plan::NotReadBack(error) => {
-                let headline = strings.fill(Key::BiosNotReadBack, &[("path", path)]);
-                log_file_error(strings, &headline, &error, pocket_sync);
+                let values = [("path", path)];
+                log_file_error(strings, Key::BiosNotReadBack, &values, &error, pocket_sync);
                 continue;
             }
         };
@@ -3036,8 +3048,13 @@ fn match_bios_files(
                     ListError::Request(error) => request_error(strings, host, error),
                 };
                 let paths = by_name.join(", ");
-                pocket_sync.log(&strings.fill(Key::SystemsUnread, &[("paths", &paths)]));
-                pocket_sync.log(&reason);
+                let values = [("paths", paths.as_str())];
+                pocket_sync.log(&ui::with_reason(
+                    strings,
+                    Key::SystemsUnread,
+                    &values,
+                    &reason,
+                ));
                 None
             }
         },
@@ -3086,8 +3103,8 @@ fn match_bios_files(
             (_, Some(romms)) => match card.holds(path, &romms) {
                 Ok(identical) => identical,
                 Err(error) => {
-                    let headline = strings.fill(Key::BiosNotReadBack, &[("path", path)]);
-                    log_file_error(strings, &headline, &error, pocket_sync);
+                    let values = [("path", path)];
+                    log_file_error(strings, Key::BiosNotReadBack, &values, &error, pocket_sync);
                     continue;
                 }
             },
@@ -3159,29 +3176,38 @@ fn copy_bios_files(
                 None
             }
             BiosCopy::Repair(at) => {
-                pocket_sync.log(&strings.fill(Key::BiosRepairing, &values));
+                pocket_sync.write(&strings.fill(Key::BiosRepairing, &values));
                 Some(at)
             }
         };
+        // Left open: the copy's outcome ends it.
         if over.is_none() {
-            pocket_sync.log(&strings.fill(Key::CopyingBios, &values));
+            pocket_sync.write(&strings.fill(Key::CopyingBios, &values));
         }
-        match transfer::copy_bios_file(pocket_sync, copier, bios, file, over) {
+        let copied_file = transfer::copy_bios_file(pocket_sync, copier, bios, file, over);
+        end_line(strings, copied_file.is_ok(), pocket_sync);
+        match copied_file {
             Ok(record) => {
                 manifest.record_bios_file(path, record);
                 copied += 1;
             }
             Err(CopyError::Game(error)) => {
-                pocket_sync.log(&strings.fill(Key::BiosNotCopied, &[("path", path)]));
-                pocket_sync.log(&copy_error_reason(strings, host, "", error));
+                let reason = copy_error_reason(strings, host, "", error);
+                let values = [("path", path)];
+                pocket_sync.log(&ui::with_reason(
+                    strings,
+                    Key::BiosNotCopied,
+                    &values,
+                    &reason,
+                ));
             }
             Err(CopyError::Stop(stop)) => {
                 match stop_reason(strings, stop) {
                     Err(ListError::NotAllowed) => log_bios_off(strings, pocket_sync),
                     Err(refused) => end = Some(list_failed(strings, host, refused, pocket_sync)),
                     Ok(reason) => {
-                        pocket_sync.log(strings.get(Key::BiosCopyingStopped));
-                        pocket_sync.log(&reason);
+                        let key = Key::BiosCopyingStopped;
+                        pocket_sync.log(&ui::with_reason(strings, key, &[], &reason));
                         end = Some(ui::menu(strings));
                     }
                 }
@@ -3193,7 +3219,7 @@ fn copy_bios_files(
     end
 }
 
-/// Why copying stopped, for the line after the one saying so: the card's problem, or the
+/// Why copying stopped, for the `{reason}` of the line saying so: the card's problem, or the
 /// computer's with a download. A sign-in RomM refused is given back, for the caller to say as it
 /// says a refused request.
 fn stop_reason(strings: &Strings, stop: Stop) -> Result<String, ListError> {
@@ -3234,8 +3260,8 @@ fn firmware_unread(
         ListError::Rejected => return Some(list_failed(strings, host, error, pocket_sync)),
         ListError::NotAllowed => log_bios_off(strings, pocket_sync),
         ListError::Request(error) => {
-            pocket_sync.log(strings.get(Key::FirmwareUnread));
-            pocket_sync.log(&request_error(strings, host, error));
+            let reason = request_error(strings, host, error);
+            pocket_sync.log(&ui::with_reason(strings, Key::FirmwareUnread, &[], &reason));
         }
     }
     None
@@ -3284,7 +3310,7 @@ fn copy_games(
             }
             CopyKind::Update(at) => {
                 let values = [("game", name.as_str()), ("path", at.as_str())];
-                pocket_sync.log(&strings.fill(Key::Updating, &values));
+                pocket_sync.write(&strings.fill(Key::Updating, &values));
                 Some(at)
             }
             CopyKind::Replace(old) => {
@@ -3298,12 +3324,13 @@ fn copy_games(
             }
             CopyKind::Repair(at) => {
                 let values = [("game", name.as_str()), ("path", at.as_str())];
-                pocket_sync.log(&strings.fill(Key::Repairing, &values));
+                pocket_sync.write(&strings.fill(Key::Repairing, &values));
                 Some(at)
             }
         };
+        // Left open: the copy's outcome ends it.
         if over.is_none() {
-            pocket_sync.log(&copying_line(strings, &name, choice));
+            pocket_sync.write(&copying_line(strings, &name, choice));
         }
         let first_added = manifest.game(game.id).map(|record| record.added_at.clone());
         let added_at = first_added.unwrap_or_else(clock::now);
@@ -3313,6 +3340,7 @@ fn copy_games(
             added_at: &added_at,
         };
         let copied_game = transfer::copy_game(pocket_sync, copier, game, choice, &destination);
+        end_line(strings, copied_game.is_ok(), pocket_sync);
         match copied_game {
             Ok(record) => {
                 // Only now is it known where a game from a zip RomM didn't list went.
@@ -3344,8 +3372,12 @@ fn copy_games(
                 let count = left.len().to_string();
                 let size = size_text(strings, total_size(left));
                 let values = [("count", count.as_str()), ("size", size.as_str())];
-                pocket_sync.log(&strings.fill(Key::CopyingStopped, &values));
-                pocket_sync.log(&reason);
+                pocket_sync.log(&ui::with_reason(
+                    strings,
+                    Key::CopyingStopped,
+                    &values,
+                    &reason,
+                ));
                 return Some(ui::menu(strings));
             }
         }
@@ -3366,11 +3398,14 @@ fn copy_games(
 fn replaced(run: &Run, name: &str, old: &AssetPath, pocket_sync: &mut impl PocketSync) {
     let strings = &run.strings;
     if let Err(error) = run.card.delete_managed(old.as_str()) {
-        let headline = strings.fill(
+        let values = [("game", name), ("path", old.as_str())];
+        log_file_error(
+            strings,
             Key::OldFileNotRemoved,
-            &[("game", name), ("path", old.as_str())],
+            &values,
+            &error,
+            pocket_sync,
         );
-        log_file_error(strings, &headline, &error, pocket_sync);
     }
 }
 
@@ -3387,21 +3422,24 @@ fn bios_size(to_copy: &[BiosToCopy]) -> u64 {
         .sum()
 }
 
-/// Saves `manifest`, or logs `headline` and why it can't be saved. Whether it was saved.
+/// Saves `manifest`, or logs `key`'s line, which may point to Repair, saying why it can't be saved
+/// as its `{reason}`. Whether it was saved.
 fn save_manifest(
     run: &Run,
     manifest: &mut Manifest,
-    headline: &str,
+    key: Key,
     pocket_sync: &mut impl PocketSync,
 ) -> bool {
     let Err(error) = manifest::save(&run.card, manifest) else {
         return true;
     };
-    log_file_error(&run.strings, headline, &error, pocket_sync);
+    let (strings, reason) = (&run.strings, ui::file_error(&run.strings, &error));
+    let buttons = ui::repair_buttons(strings);
+    pocket_sync.log(&ui::with_reason(strings, key, &buttons, &reason));
     false
 }
 
-/// Says why game `name`, chosen as `choice`, wasn't copied or updated: `key`'s line, then why.
+/// Says why game `name`, chosen as `choice`, wasn't copied or updated, with `key`'s line.
 fn log_copy_error(
     strings: &Strings,
     host: &str,
@@ -3416,8 +3454,7 @@ fn log_copy_error(
         _ => "",
     };
     let reason = copy_error_reason(strings, host, member, error);
-    pocket_sync.log(&strings.fill(key, &[("game", name)]));
-    pocket_sync.log(&reason);
+    pocket_sync.log(&ui::with_reason(strings, key, &[("game", name)], &reason));
 }
 
 /// Why a game or BIOS file wasn't copied, for the log. `member` names the file taken from a game's
@@ -3519,12 +3556,7 @@ fn installed_platforms(
         .setting(Setting::GamesWithoutCore)
         .map_err(|error| server_file_unreadable(strings, error, pocket_sync))?;
     let read = run.card.cores().unwrap_or_else(|error| {
-        log_file_error(
-            strings,
-            strings.get(Key::CoresUnreadable),
-            &error,
-            pocket_sync,
-        );
+        log_file_error(strings, Key::CoresUnreadable, &[], &error, pocket_sync);
         Vec::new()
     });
     let mut cores = Vec::new();
@@ -3563,8 +3595,7 @@ fn log_unreadable_core(
 ) {
     match unreadable {
         UnreadableCore::Entry(error) => {
-            let headline = strings.get(Key::CoreEntryUnreadable);
-            log_file_error(strings, headline, &error, pocket_sync);
+            log_file_error(strings, Key::CoreEntryUnreadable, &[], &error, pocket_sync);
         }
         UnreadableCore::Name(name) => {
             pocket_sync.log(&strings.fill(Key::CoreNameUnreadable, &[("core", &name)]));
@@ -3579,8 +3610,7 @@ fn log_unreadable_core(
                 pocket_sync.log(&strings.fill(Key::CoreFileMissing, &place));
                 return;
             };
-            let headline = strings.fill(Key::CoreUnreadable, &place);
-            log_file_error(strings, &headline, &error, pocket_sync);
+            log_file_error(strings, Key::CoreUnreadable, &place, &error, pocket_sync);
         }
     }
 }
@@ -3603,10 +3633,12 @@ fn open_manifest(
     let on_card = match manifest::load(&run.card) {
         Ok(Some(Recovered::File(manifest))) => Some(manifest),
         Ok(Some(Recovered::Backup(manifest, broken))) => {
-            let headline = strings.get(Key::ManifestFromBackup);
             match broken {
-                Some(error) => log_file_error(strings, headline, &error, pocket_sync),
-                None => pocket_sync.log(headline),
+                Some(error) => {
+                    let key = Key::ManifestFromBackupUnreadable;
+                    log_file_error(strings, key, &[], &error, pocket_sync);
+                }
+                None => pocket_sync.log(strings.get(Key::ManifestFromBackup)),
             }
             Some(manifest)
         }
@@ -3616,7 +3648,7 @@ fn open_manifest(
                 Unreadable::File(error) => (Key::ManifestUnreadable, error),
                 Unreadable::Backup(error) => (Key::ManifestBackupUnreadable, error),
             };
-            log_file_error(strings, strings.get(key), &error, pocket_sync);
+            log_file_error(strings, key, &[], &error, pocket_sync);
             return Err(ui::menu(strings));
         }
     };
@@ -3694,11 +3726,17 @@ fn request_failed(
     error: RequestError,
     pocket_sync: &mut impl PocketSync,
 ) -> PluginMessage {
-    pocket_sync.log(&request_error(strings, host, error));
+    pocket_sync.log(&failed_request_line(strings, host, error));
     ui::connect(strings, host)
 }
 
-/// The log line saying why a request to RomM at `host` failed.
+/// The log line saying a request to RomM at `host` failed, and why: `request_error` marked ❌.
+fn failed_request_line(strings: &Strings, host: &str, error: RequestError) -> String {
+    let line = request_error(strings, host, error);
+    strings.fill(Key::MarkedFailed, &[("line", &line)])
+}
+
+/// Why a request to RomM at `host` failed, unmarked, for another line's `{reason}`.
 fn request_error(strings: &Strings, host: &str, error: RequestError) -> String {
     match error {
         RequestError::NoResponse => strings.fill(Key::NoResponse, &[("host", host)]),
@@ -3833,6 +3871,23 @@ mod tests {
         assert!(logged, "{line:?} isn't logged in {lines:#?}");
     }
 
+    /// Checks `line`, a line with its `{reason}` still to fill, is in the log `lines` with a reason,
+    /// for a reason the system gives.
+    fn assert_logged_with_reason(lines: &[String], line: &str) {
+        let (before, after) = line.split_once("{reason}").expect("a line with a reason");
+        let logged = lines.iter().any(|logged| {
+            logged.len() > before.len() + after.len()
+                && logged.starts_with(before)
+                && logged.ends_with(after)
+        });
+        assert!(logged, "{line:?} isn't logged in {lines:#?}");
+    }
+
+    /// `line`, saying why a request failed, as the log says it on its own: marked ❌.
+    fn marked_failed(line: String) -> String {
+        english().fill(Key::MarkedFailed, &[("line", &line)])
+    }
+
     /// Checks no line holds a token or the code pairing polls with.
     fn assert_no_secrets(lines: &[String]) {
         for line in lines {
@@ -3942,8 +3997,8 @@ mod tests {
         fs::write(root.path().join("romm-sync/device.json"), "{").unwrap();
         let mut pocket_sync = FakePocketSync::default();
         assert_eq!(play(&root, &mut pocket_sync, &[]), PluginMessage::Exit);
-        assert_eq!(pocket_sync.lines[0], english().get(Key::PocketIdMismatch));
-        assert_eq!(pocket_sync.lines.len(), 2, "{:?}", pocket_sync.lines);
+        let mismatch = english().fill(Key::PocketIdMismatch, &[("reason", &ends_early())]);
+        assert_eq!(pocket_sync.lines, [mismatch]);
     }
 
     #[test]
@@ -3954,13 +4009,9 @@ mod tests {
         fs::write(&server_file, "{").unwrap();
         let mut pocket_sync = FakePocketSync::default();
         assert_eq!(play(&root, &mut pocket_sync, &[]), PluginMessage::Exit);
-        assert_eq!(
-            pocket_sync.lines,
-            [
-                english().get(Key::ServerFileUnreadable).to_string(),
-                ends_early()
-            ]
-        );
+        let reason = ("reason", ends_early());
+        let unreadable = english().fill(Key::ServerFileUnreadable, &[(reason.0, &reason.1)]);
+        assert_eq!(pocket_sync.lines, [unreadable]);
         assert_eq!(fs::read_to_string(&server_file).unwrap(), "{");
     }
 
@@ -3975,10 +4026,9 @@ mod tests {
             handle(connect, &mut run, &mut pocket_sync),
             PluginMessage::Exit
         );
-        assert_eq!(
-            pocket_sync.lines[0],
-            english().get(Key::ServerFileUnreadable)
-        );
+        let reason = ends_early();
+        let unreadable = english().fill(Key::ServerFileUnreadable, &[("reason", &reason)]);
+        assert_eq!(pocket_sync.lines[0], unreadable);
     }
 
     #[test]
@@ -4073,8 +4123,8 @@ mod tests {
 
     #[test]
     fn the_sign_in_check_accepts_a_403_and_fails_on_other_answers() {
-        let unexpected =
-            english().fill(Key::UnexpectedAnswer, &[("host", HOST), ("status", "500")]);
+        let status = [("host", HOST), ("status", "500")];
+        let unexpected = marked_failed(english().fill(Key::UnexpectedAnswer, &status));
         for (status, question, line) in [
             (
                 403,
@@ -4227,13 +4277,8 @@ mod tests {
                 "schema": 1, "revision": 1, "romm_device_id": "c1a2", "games": {}, "bios_files": {}
             })
         );
-        let replaced = english().get(Key::ManifestReplaced).to_string();
-        let lines = &pocket_sync.lines;
-        let at = lines.iter().position(|line| *line == replaced);
-        assert_eq!(
-            lines[at.expect("the replacement is logged") + 1],
-            ends_early()
-        );
+        let replaced = english().fill(Key::ManifestReplaced, &[("reason", &ends_early())]);
+        assert_logged(&pocket_sync.lines, &replaced);
         assert_eq!(Card::new(root.path()).sign_in(), Ok(Some(paired_sign_in())));
     }
 
@@ -4251,10 +4296,8 @@ mod tests {
             fs::read_to_string(manifest_file(&root, ".bak")).unwrap(),
             "{"
         );
-        let left = english().get(Key::ManifestBackupLeft).to_string();
-        let lines = &pocket_sync.lines;
-        let at = lines.iter().position(|line| *line == left);
-        assert_eq!(lines[at.expect("the backup is logged") + 1], ends_early());
+        let left = english().fill(Key::ManifestBackupLeft, &[("reason", &ends_early())]);
+        assert_logged(&pocket_sync.lines, &left);
     }
 
     #[test]
@@ -4417,17 +4460,17 @@ mod tests {
         assert_eq!(
             pocket_sync.lines[5..],
             [
-                "RomM didn't allow everything RomM Sync asked for. Missing: collections.write, devices.write, assets.write.",
-                "Creating the Analogue Pocket collection is off: it needs collections.write.",
-                "Syncing saves is off: it needs assets.read, assets.write, devices.read, devices.write.",
+                "⚠️ RomM didn't allow everything RomM Sync asked for. Missing: collections.write, devices.write, assets.write.",
+                "⏭️ Creating the Analogue Pocket collection is off: it needs collections.write.",
+                "⏭️ Syncing saves is off: it needs assets.read, assets.write, devices.read, devices.write.",
             ]
         );
     }
 
     #[test]
     fn pairing_that_cant_start_offers_connect_again() {
-        let unexpected =
-            english().fill(Key::UnexpectedAnswer, &[("host", HOST), ("status", "500")]);
+        let status = [("host", HOST), ("status", "500")];
+        let unexpected = marked_failed(english().fill(Key::UnexpectedAnswer, &status));
         for (status, reason) in [
             (429, english().get(Key::PairingBusy).to_string()),
             (500, unexpected),
@@ -4451,8 +4494,7 @@ mod tests {
         approve(&mut pocket_sync, &Permission::ALL);
         let question = play(&root, &mut pocket_sync, &["Connect"]);
         assert_eq!(question, PluginMessage::Exit);
-        let not_saved = english().get(Key::SignInNotSaved).to_string();
-        assert_logged(&pocket_sync.lines, &not_saved);
+        assert_logged_with_reason(&pocket_sync.lines, english().get(Key::SignInNotSaved));
         assert_no_secrets(&pocket_sync.lines);
     }
 
@@ -4712,11 +4754,12 @@ mod tests {
         let question = play(&root, &mut pocket_sync, &["Options", "Unpair", "Unpair"]);
         assert_eq!(question, ui::server(&english(), None));
         // Said once, before the question, which says the files stay; then only that they did.
-        let unreadable = english().get(Key::ManifestUnreadableAtUnpair).to_string();
+        let reason = ends_early();
+        let unreadable = english().fill(Key::ManifestUnreadableAtUnpair, &[("reason", &reason)]);
         let left = english().get(Key::FilesLeftOnPocket).to_string();
-        assert_eq!(pocket_sync.lines[..2], [unreadable, ends_early()]);
+        assert_eq!(pocket_sync.lines[..1], [unreadable]);
         assert_eq!(
-            pocket_sync.lines[4..6],
+            pocket_sync.lines[3..5],
             [english().get(Key::Unpairing), &left]
         );
         assert!(root.path().join(TETRIS_PATH).is_file());
@@ -4754,8 +4797,8 @@ mod tests {
 
     #[test]
     fn when_romm_doesnt_delete_the_device_nothing_changes_on_the_pocket() {
-        let unexpected =
-            english().fill(Key::UnexpectedAnswer, &[("host", HOST), ("status", "500")]);
+        let status = [("host", HOST), ("status", "500")];
+        let unexpected = marked_failed(english().fill(Key::UnexpectedAnswer, &status));
         for (status, reason) in [
             (401, english().get(Key::UnpairRejected).to_string()),
             (
@@ -5339,9 +5382,9 @@ mod tests {
         pocket_sync.respond("POST", SNAPSHOTS, 201, answer);
         synced_with(&root, &mut pocket_sync);
         let lines = &pocket_sync.lines;
-        assert_logged(lines, english().get(Key::SaveNotRecorded));
+        assert_logged_with_reason(lines, english().get(Key::SaveNotRecorded));
         let not_saved = ui::repair_line(&english(), Key::ManifestNotSavedAtEnd, &[]);
-        assert_logged(lines, &not_saved);
+        assert_logged_with_reason(lines, &not_saved);
         // The card still records the snapshot the Pocket held before.
         assert_eq!(tetris_record(&root)["save"]["romm_snapshot_id"], 991);
     }
@@ -5386,7 +5429,7 @@ mod tests {
         let question = synced_with(&root, &mut pocket_sync);
         assert_eq!(question, ui::menu(&english()), "{:#?}", pocket_sync.lines);
         assert!(root.path().join(TETRIS_PATH).exists());
-        assert_logged(&pocket_sync.lines, english().get(Key::SavesUnread));
+        assert_logged_with_reason(&pocket_sync.lines, english().get(Key::SavesUnread));
     }
 
     #[test]
@@ -5431,7 +5474,7 @@ mod tests {
         assert_eq!(question, ui::menu(&english()), "{:#?}", pocket_sync.lines);
         // Synced before the game is removed.
         let uploaded = english().fill(Key::SaveUploaded, &[("game", "Tetris")]);
-        let removing = english().fill(Key::RemovingGame, &[("game", "Tetris")]);
+        let removing = done(english().fill(Key::RemovingGame, &[("game", "Tetris")]));
         let lines = &pocket_sync.lines;
         let at = |line: &String| lines.iter().position(|logged| logged == line);
         assert!(
@@ -5757,10 +5800,25 @@ mod tests {
         pocket_sync
     }
 
-    /// The line saying Tetris is being copied to the Pocket.
+    /// The line saying Tetris is being copied to the Pocket, left open for the copy's mark.
     fn copying_tetris() -> String {
         let path = ("path", TETRIS_PATH);
         english().fill(Key::CopyingGame, &[("game", "Tetris"), path])
+    }
+
+    /// The line saying Tetris was copied to the Pocket.
+    fn copied_tetris() -> String {
+        done(copying_tetris())
+    }
+
+    /// `line`, saying something was under way, ended with ✅: it was done.
+    fn done(line: String) -> String {
+        line + english().get(Key::EndDone)
+    }
+
+    /// `line`, saying something was under way, ended with ❌: it failed.
+    fn failed(line: String) -> String {
+        line + english().get(Key::EndFailed)
     }
 
     #[test]
@@ -6002,9 +6060,8 @@ mod tests {
         let (question, pocket_sync) = sync_now_on(&root);
         assert_eq!(question, ui::menu(&english()));
         let lines = &pocket_sync.lines;
-        let unreadable = english().get(Key::ManifestUnreadable).to_string();
-        let reason = ends_early();
-        assert_eq!(lines[lines.len() - 2..], [unreadable, reason]);
+        let unreadable = english().fill(Key::ManifestUnreadable, &[("reason", &ends_early())]);
+        assert_eq!(lines.last(), Some(&unreadable));
         assert!(
             pocket_sync
                 .sent
@@ -6021,9 +6078,9 @@ mod tests {
         test_json::write_text(&manifest_file(&root, ".bak"), "{");
         let (_, pocket_sync) = sync_now_on(&root);
         let lines = &pocket_sync.lines;
-        let unreadable = english().get(Key::ManifestBackupUnreadable).to_string();
         let reason = ends_early();
-        assert_eq!(lines[lines.len() - 2..], [unreadable, reason]);
+        let unreadable = english().fill(Key::ManifestBackupUnreadable, &[("reason", &reason)]);
+        assert_eq!(lines.last(), Some(&unreadable));
         assert!(!manifest_file(&root, "").exists());
     }
 
@@ -6036,10 +6093,9 @@ mod tests {
         let (question, pocket_sync) = sync_now_on(&root);
         assert_eq!(question, ui::menu(&english()));
         let lines = &pocket_sync.lines;
-        let from_backup = english().get(Key::ManifestFromBackup).to_string();
-        let at = lines.iter().position(|line| *line == from_backup);
-        let reason = &lines[at.expect("the backup's use is logged") + 1];
-        assert_eq!(*reason, ends_early());
+        let reason = ends_early();
+        let key = Key::ManifestFromBackupUnreadable;
+        assert_logged(lines, &english().fill(key, &[("reason", &reason)]));
     }
 
     /// Installs a core for `platform` on the card at `root`, its game slot taking `extensions`.
@@ -6076,7 +6132,7 @@ mod tests {
         let platforms = ("platforms", "gb (.gb), gba (.gba)");
         let line = english().fill(Key::PocketPlatforms, &[platforms]);
         assert_logged(&pocket_sync.lines, &line);
-        assert_logged(&pocket_sync.lines, &copying_tetris());
+        assert_logged(&pocket_sync.lines, &copied_tetris());
     }
 
     #[test]
@@ -6106,7 +6162,7 @@ mod tests {
              Settings (Games without a core: copied anyway)."
         );
         assert_logged(&pocket_sync.lines, &copying);
-        assert_logged(&pocket_sync.lines, &copying_tetris());
+        assert_logged(&pocket_sync.lines, &copied_tetris());
     }
 
     #[test]
@@ -6116,15 +6172,17 @@ mod tests {
         test_json::write_text(&root.path().join("Cores/Broken.Core/core.json"), "{");
         let (question, pocket_sync) = sync_now_on(&root);
         assert_eq!(question, ui::menu(&english()));
-        let place = [("core", "Broken.Core"), ("file", "core.json")];
-        let unreadable = english().fill(Key::CoreUnreadable, &place);
-        let at = pocket_sync
-            .lines
-            .iter()
-            .position(|line| *line == unreadable);
-        let reason = &pocket_sync.lines[at.expect("the core is logged") + 1];
-        assert_eq!(*reason, ends_early());
-        assert_logged(&pocket_sync.lines, &copying_tetris());
+        let reason = ends_early();
+        let place = [
+            ("core", "Broken.Core"),
+            ("file", "core.json"),
+            ("reason", &reason),
+        ];
+        assert_logged(
+            &pocket_sync.lines,
+            &english().fill(Key::CoreUnreadable, &place),
+        );
+        assert_logged(&pocket_sync.lines, &copied_tetris());
     }
 
     #[test]
@@ -6145,14 +6203,13 @@ mod tests {
         pocket_sync.respond("GET", CONFIG, 500, "oops");
         pocket_sync.respond("GET", TETRIS_FILE, 206, TETRIS_BYTES);
         play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
-        let order = ("order", "us, wor, ss, eu, jp");
-        let unread = english().fill(Key::RegionOrderUnread, &[order]);
         let status = [("host", HOST), ("status", "500")];
         let reason = english().fill(Key::UnexpectedAnswer, &status);
+        let order = ("order", "us, wor, ss, eu, jp");
+        let unread = english().fill(Key::RegionOrderUnread, &[order, ("reason", &reason)]);
         let lines = &pocket_sync.lines;
-        let at = lines.iter().position(|line| *line == unread);
-        assert_eq!(lines[at.expect("the order's logged") + 1], reason);
-        assert_logged(lines, &copying_tetris());
+        assert_logged(lines, &unread);
+        assert_logged(lines, &copied_tetris());
     }
 
     /// Answers Connect, then Sync now, on the card at `root`, whose Pocket has a Game Boy core,
@@ -6197,7 +6254,7 @@ mod tests {
         assert_eq!(question, ui::menu(&english()));
         let lines = &pocket_sync.lines;
         let stopped = english().fill(Key::CopyingStopped, &[("count", "1"), ("size", "1 KB")]);
-        assert_logged(lines, &stopped);
+        assert_logged_with_reason(lines, &stopped);
         let not_recorded = ui::repair_line(&english(), Key::SyncNotRecorded, &[]);
         assert_eq!(lines.last(), Some(&not_recorded));
         assert!(!root.path().join(TETRIS_PATH).exists());
@@ -6310,11 +6367,18 @@ mod tests {
         let mut pocket_sync = romm_answering_tetris_with(404);
         let question = play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
         assert_eq!(question, ui::menu(&english()));
-        let not_copied = english().fill(Key::GameNotCopied, &[("game", "Tetris")]);
-        let gone = english().get(Key::FileGoneFromRomm).to_string();
+        // The copy's line ends with ❌, and the next says why, on one line.
+        let english = english();
+        let gone = ("reason", english.get(Key::FileGoneFromRomm));
+        let not_copied = english.fill(Key::GameNotCopied, &[("game", "Tetris"), gone]);
         let lines = &pocket_sync.lines;
-        let at = lines.iter().position(|line| *line == not_copied);
-        assert_eq!(lines[at.expect("the failure's logged") + 1], gone);
+        let at = lines
+            .iter()
+            .position(|line| *line == failed(copying_tetris()));
+        assert_eq!(
+            lines[at.expect("the copy's line is logged") + 1],
+            not_copied
+        );
         assert!(!root.path().join(TETRIS_PATH).exists());
         assert_eq!(
             test_json::read(&manifest_file(&root, ""))["games"],
@@ -6443,7 +6507,7 @@ mod tests {
         let to_copy = english().fill(Key::BiosToCopy, &[("count", "1"), ("size", "1 KB")]);
         assert_logged(lines, &to_copy);
         let copying = [("path", DMG_BIOS_PATH), ("file", "gb_bios.bin")];
-        assert_logged(lines, &english().fill(Key::CopyingBios, &copying));
+        assert_logged(lines, &done(english().fill(Key::CopyingBios, &copying)));
         assert_logged(lines, &bios_copied("1", "1"));
         assert!(sent_at(&pocket_sync, DMG_BOOT_FILE) < sent_at(&pocket_sync, TETRIS_FILE));
         // The BIOS file is known, so RomM's systems aren't needed to find it.
@@ -6497,7 +6561,7 @@ mod tests {
         let on_pocket = english().fill(Key::BiosOnPocket, &[("count", "1")]);
         assert_logged(&pocket_sync.lines, &on_pocket);
         assert_eq!(fs::read_to_string(&theirs).unwrap(), "the user's own BIOS");
-        assert_logged(&pocket_sync.lines, &copying_tetris());
+        assert_logged(&pocket_sync.lines, &copied_tetris());
     }
 
     #[test]
@@ -6512,7 +6576,7 @@ mod tests {
         assert_logged(lines, &none);
         // Nothing to copy, so no count of what was.
         assert!(!lines.contains(&bios_copied("0", "1")), "{lines:#?}");
-        assert_logged(lines, &copying_tetris());
+        assert_logged(lines, &copied_tetris());
     }
 
     #[test]
@@ -6570,12 +6634,11 @@ mod tests {
         play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
         assert_eq!(fs::read(root.path().join(DMG_BIOS_PATH)).unwrap(), DMG_BOOT);
         let lines = &pocket_sync.lines;
-        let paths = ("paths", "Assets/gb/common/gb_extra.bin");
-        let unread = english().fill(Key::SystemsUnread, &[paths]);
-        let at = lines.iter().position(|line| *line == unread);
         let status = [("host", HOST), ("status", "500")];
         let reason = english().fill(Key::UnexpectedAnswer, &status);
-        assert_eq!(lines[at.expect("the systems are logged") + 1], reason);
+        let paths = ("paths", "Assets/gb/common/gb_extra.bin");
+        let unread = english().fill(Key::SystemsUnread, &[paths, ("reason", &reason)]);
+        assert_logged(lines, &unread);
         assert!(
             !lines
                 .iter()
@@ -6601,7 +6664,7 @@ mod tests {
         let needs = ("permissions", "firmware.read, platforms.read");
         assert_logged(lines, &english().fill(Key::BiosOff, &[needs]));
         assert_logged(lines, &bios_copied("0", "1"));
-        assert_logged(lines, &copying_tetris());
+        assert_logged(lines, &copied_tetris());
     }
 
     #[test]
@@ -6655,13 +6718,19 @@ mod tests {
         let mut pocket_sync = romm_downloading_firmware_as(b"a cut-off ROM");
         play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
         let lines = &pocket_sync.lines;
-        let not_copied = english().fill(Key::BiosNotCopied, &[("path", DMG_BIOS_PATH)]);
-        let at = lines.iter().position(|line| *line == not_copied);
         let sizes = [("expected", "19"), ("got", "13")];
         let reason = english().fill(Key::DownloadWrongSize, &sizes);
-        assert_eq!(lines[at.expect("the failure's logged") + 1], reason);
+        let copying = [("path", DMG_BIOS_PATH), ("file", "gb_bios.bin")];
+        let copying = failed(english().fill(Key::CopyingBios, &copying));
+        let at = lines.iter().position(|line| *line == copying);
+        let values = [("path", DMG_BIOS_PATH), ("reason", &reason)];
+        let not_copied = english().fill(Key::BiosNotCopied, &values);
+        assert_eq!(
+            lines[at.expect("the copy's line ends with ❌") + 1],
+            not_copied
+        );
         assert!(!root.path().join(DMG_BIOS_PATH).exists());
-        assert_logged(lines, &copying_tetris());
+        assert_logged(lines, &copied_tetris());
     }
 
     /// Connects the signed-in Pocket at `root` to RomM, opens Settings, then gives `answers`.
@@ -6849,8 +6918,8 @@ mod tests {
 
     #[test]
     fn collections_romm_wont_list_are_said_and_left_for_where_the_question_was_asked() {
-        let unexpected =
-            english().fill(Key::UnexpectedAnswer, &[("host", HOST), ("status", "500")]);
+        let status = [("host", HOST), ("status", "500")];
+        let unexpected = marked_failed(english().fill(Key::UnexpectedAnswer, &status));
         let mut pocket_sync = romm_at(HOST);
         pocket_sync.respond("GET", COLLECTIONS, 500, "oops");
         let root = signed_in_card();
@@ -7173,11 +7242,10 @@ mod tests {
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(question, sync_settings());
         assert_eq!(Card::new(root.path()).setting(Setting::BiosFiles), Ok(true));
-        let lines = &pocket_sync.lines;
-        let not_saved = english().get(Key::SettingNotSaved).to_string();
-        let at = lines.iter().position(|line| *line == not_saved);
-        let reason = english().get(Key::NotAllowed).to_string();
-        assert_eq!(lines[at.expect("the failure's logged") + 1], reason);
+        let english = english();
+        let reason = ("reason", english.get(Key::NotAllowed));
+        let not_saved = english.fill(Key::SettingNotSaved, &[reason]);
+        assert_logged(&pocket_sync.lines, &not_saved);
     }
 
     #[test]
@@ -7269,6 +7337,31 @@ mod tests {
         assert!(test_json::read(&manifest_file(&root, ""))["games"]["40"].is_object());
     }
 
+    // Its record's file is outside Assets/, so it isn't RomM Sync's to delete, and the game stays.
+    #[test]
+    fn a_game_with_a_file_outside_assets_isnt_removed_and_its_line_ends_with_a_cross() {
+        let outside = "Saves/gb/common/Pong.gb";
+        let root = signed_in_card();
+        install_core(&root, "gb", &["gb"]);
+        put_game(&root, 40, "Pong", outside);
+        // Otherwise Pong would stay for its save's last sync, which needs its file in Assets/.
+        skip_saves(&root);
+        let mut pocket_sync = romm_with_collection();
+        play(&root, &mut pocket_sync, &["Connect", "Sync now", "Sync"]);
+        let lines = &pocket_sync.lines;
+        let removing = failed(english().fill(Key::RemovingGame, &[("game", "Pong")]));
+        let at = lines.iter().position(|line| *line == removing);
+        let values = [("game", "Pong"), ("path", outside)];
+        let kept = ui::repair_line(&english(), Key::NotInAssetsKept, &values);
+        assert_eq!(
+            lines[at.expect("the removal's line ends with ❌") + 1],
+            kept
+        );
+        assert!(root.path().join(outside).exists());
+        let games = &test_json::read(&manifest_file(&root, ""))["games"];
+        assert!(games["40"].is_object(), "{games}");
+    }
+
     #[test]
     fn sync_on_the_question_removes_the_games_first_then_copies() {
         let root = card_with_pong();
@@ -7284,8 +7377,8 @@ mod tests {
         assert!(games["40"].is_null() && games["12"].is_object(), "{games}");
         let lines = &pocket_sync.lines;
         let at = |line: &str| lines.iter().position(|logged| logged == line);
-        let removing = english().fill(Key::RemovingGame, &[("game", "Pong")]);
-        assert!(at(&removing) < at(&copying_tetris()), "{lines:#?}");
+        let removing = done(english().fill(Key::RemovingGame, &[("game", "Pong")]));
+        assert!(at(&removing) < at(&copied_tetris()), "{lines:#?}");
         let removed = [("removed", "1"), ("total", "1")];
         assert_logged(lines, &english().fill(Key::GamesRemovedOf, &removed));
     }
@@ -7428,7 +7521,7 @@ mod tests {
         let updating = [("game", "Tetris"), ("path", TETRIS_PATH)];
         assert_logged(
             &pocket_sync.lines,
-            &english().fill(Key::Updating, &updating),
+            &done(english().fill(Key::Updating, &updating)),
         );
     }
 
@@ -7586,6 +7679,30 @@ mod tests {
         );
     }
 
+    // The card won't let the file be renamed: its line ends with ❌, and the next says why.
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_the_card_refuses_ends_its_line_with_a_cross() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = card_with_tetris_under_its_old_name();
+        let folder = root.path().join("Assets/gb/common");
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+        let pocket_sync = synced(&root);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(root.path().join(OLD_TETRIS).exists());
+        let renaming = [("game", "Tetris"), ("path", TETRIS_PATH)];
+        let renaming = failed(english().fill(Key::RenamingGame, &renaming));
+        let lines = &pocket_sync.lines;
+        let at = lines.iter().position(|line| *line == renaming);
+        let english = english();
+        let reason = ("reason", english.get(Key::NotAllowed));
+        let not_renamed = english.fill(Key::GameNotRenamed, &[("game", "Tetris"), reason]);
+        assert_eq!(
+            lines[at.expect("the rename's line ends with ❌") + 1],
+            not_renamed
+        );
+    }
+
     #[test]
     fn a_renamed_games_save_record_is_dropped_when_another_save_is_at_its_new_name() {
         let root = card_with_tetris_under_its_old_name();
@@ -7654,7 +7771,7 @@ mod tests {
             ("from", OLD_TETRIS_SAVE_PATH),
             ("path", TETRIS_SAVE_PATH),
         ];
-        assert_logged(
+        assert_logged_with_reason(
             &pocket_sync.lines,
             &english().fill(Key::SaveNotMoved, &not_moved),
         );
@@ -7883,7 +8000,7 @@ mod tests {
         let repairing = [("game", "Tetris"), ("path", TETRIS_PATH)];
         assert_logged(
             &pocket_sync.lines,
-            &english().fill(Key::Repairing, &repairing),
+            &done(english().fill(Key::Repairing, &repairing)),
         );
         assert_eq!(
             fs::read(root.path().join(TETRIS_PATH)).unwrap(),
@@ -8008,7 +8125,7 @@ mod tests {
         let repairing = [("path", DMG_BIOS_PATH), ("file", "gb_bios.bin")];
         assert_logged(
             &pocket_sync.lines,
-            &english().fill(Key::BiosRepairing, &repairing),
+            &done(english().fill(Key::BiosRepairing, &repairing)),
         );
         // Tetris, read back, is the file it copied, so it's left alone.
         assert!(!downloaded_tetris(&pocket_sync));

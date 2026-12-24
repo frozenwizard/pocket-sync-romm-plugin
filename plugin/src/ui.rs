@@ -802,14 +802,75 @@ pub fn chosen_in_list(strings: &Strings, list: SettingsList, value: &str) -> Opt
     )
 }
 
+/// The log lines that say why something went wrong as their `{reason}`, on the same line
+/// (Architecture §12). Only these are given a reason, so a test can check every language keeps
+/// `{reason}` in them.
+pub const REASON_LINES: &[Key] = &[
+    Key::SettingNotSaved,
+    Key::PocketIdUnreadable,
+    Key::PocketIdMismatch,
+    Key::PocketIdNotSaved,
+    Key::ServerFileUnreadable,
+    Key::ServerFileNotSaved,
+    Key::ServerFileNotDeleted,
+    Key::ManifestReplaced,
+    Key::ManifestBackupLeft,
+    Key::RecordsNotCleared,
+    Key::SignInNotSaved,
+    Key::ManifestUnreadableAtUnpair,
+    Key::FileNotRemoved,
+    Key::ManifestNotDeleted,
+    Key::CollectionNotSaved,
+    Key::ManifestUnreadable,
+    Key::ManifestBackupUnreadable,
+    Key::ManifestFromBackupUnreadable,
+    Key::ManifestNotSaved,
+    Key::CoresUnreadable,
+    Key::CoreEntryUnreadable,
+    Key::CoreUnreadable,
+    Key::RegionOrderUnread,
+    Key::GameNotRemoved,
+    Key::GameNotRenamed,
+    Key::SaveNotMoved,
+    Key::GameNotUpdated,
+    Key::OldFileNotRemoved,
+    Key::GameNotCopied,
+    Key::CopyingStopped,
+    Key::ManifestNotSavedAtEnd,
+    Key::NotReadBack,
+    Key::BiosNotReadBack,
+    Key::FirmwareUnread,
+    Key::SystemsUnread,
+    Key::BiosNotCopied,
+    Key::BiosCopyingStopped,
+    Key::SavesUnread,
+    Key::SaveNotSynced,
+    Key::SaveNotBackedUp,
+    Key::SaveNotRecorded,
+];
+
 /// `key`'s line pointing to Repair, with `{repair}` and `{server_settings}` filled with the
 /// buttons that reach it, and its other placeholders with `values`.
 pub fn repair_line(strings: &Strings, key: Key, values: &[(&str, &str)]) -> String {
-    let buttons = [
+    strings.fill(key, &[&repair_buttons(strings)[..], values].concat())
+}
+
+/// The values a line pointing to Repair fills `{repair}` and `{server_settings}` with: the buttons
+/// that reach it.
+pub fn repair_buttons(strings: &Strings) -> [(&'static str, &str); 2] {
+    [
         ("repair", strings.get(Key::Repair)),
         ("server_settings", strings.get(Key::ServerSettings)),
-    ];
-    strings.fill(key, &[&buttons[..], values].concat())
+    ]
+}
+
+/// `key`'s line, one of `REASON_LINES`, filled with `values`, and with `reason` as its `{reason}`: a
+/// problem and why it happened are one line (Architecture §12).
+pub fn with_reason(strings: &Strings, key: Key, values: &[(&str, &str)], reason: &str) -> String {
+    debug_assert!(REASON_LINES.contains(&key), "{key:?} isn't in REASON_LINES");
+    let mut all = values.to_vec();
+    all.push(("reason", reason));
+    strings.fill(key, &all)
 }
 
 /// A setting's question, and how it and Settings put the setting into words. Each setting has its
@@ -819,7 +880,8 @@ struct SettingQuestion {
     name: &'static str,
     /// The question in Settings with its button, which its answer goes back to.
     list: SettingsList,
-    /// The setting's name, on its button in Settings: `BIOS files`.
+    /// The setting's name, on its button in Sync settings or Games, and starting its question: `BIOS
+    /// files`.
     setting: Key,
     /// What the setting is for, under its values on its question.
     purpose: Key,
@@ -1359,6 +1421,28 @@ mod tests {
         }
     }
 
+    // A reason is filled into its line, so a line without `{reason}` would drop it.
+    #[test]
+    fn every_line_with_a_reason_keeps_its_reason_in_every_language() {
+        for (tag, _) in strings::LOCALES {
+            let language = Strings::new(tag);
+            for &key in REASON_LINES {
+                let line = language.get(key);
+                assert!(line.contains("{reason}"), "{tag}: {key:?} = {line}");
+            }
+            // The mark a request failure is logged with keeps the failure.
+            let marked = language.get(Key::MarkedFailed);
+            assert!(marked.contains("{line}"), "{tag}: {marked}");
+        }
+        // Every line with a reason is listed, so it's checked above.
+        let english = Strings::new("en-US");
+        for &key in Key::ALL {
+            if english.get(key).contains("{reason}") {
+                assert!(REASON_LINES.contains(&key), "{key:?} isn't in REASON_LINES");
+            }
+        }
+    }
+
     #[test]
     fn lines_pointing_to_repair_name_the_buttons_that_reach_it() {
         let english = Strings::new("en-US");
@@ -1367,7 +1451,11 @@ mod tests {
             Key::SyncNotRecorded,
             Key::InTheWayRepair,
         ] {
-            let line = repair_line(&english, key, &[("count", "2")]);
+            let line = repair_line(
+                &english,
+                key,
+                &[("count", "2"), ("reason", "the card is full")],
+            );
             let buttons = "Repair, in Settings' Server settings, records";
             assert!(line.contains(buttons), "{line}");
             assert!(!line.contains('{'), "{line}");
