@@ -7,6 +7,8 @@ use crate::hash::Fingerprint;
 use crate::platforms::{NoTarget, Platforms};
 use crate::romm::{ArchiveMember, Game, GameFile};
 
+pub mod neo_geo;
+
 /// RomM's own region order, used when its config can't be read.
 pub const ROMM_REGION_ORDER: [&str; 5] = ["us", "wor", "ss", "eu", "jp"];
 
@@ -131,6 +133,17 @@ impl Choice {
     }
 }
 
+impl From<&GameFile> for RommFile {
+    fn from(file: &GameFile) -> Self {
+        RommFile {
+            id: file.id,
+            name: file.file_name.clone(),
+            size: file.file_size_bytes,
+            md5: file.md5_hash.clone(),
+        }
+    }
+}
+
 impl RommFile {
     /// Whether it's a zip, whose hash in RomM isn't the zip's own.
     pub fn is_zip(&self) -> bool {
@@ -160,6 +173,17 @@ pub enum Skip {
     UnusableName,
     /// An earlier game, whose name this holds, already goes to the same path.
     SamePath(String),
+    /// It's a Neo Geo game, and the one Neo Geo core the plugin supports isn't on the Pocket.
+    NoNeoGeoCore,
+    /// It's a Neo Geo game, and the Neo Geo core's files can't be read, so whether the core plays it
+    /// isn't known.
+    NeoGeoCoreUnread,
+    /// It's a Neo Geo game that isn't in Darksoft's format, such as a MAME zip.
+    NotDarksoft,
+    /// The Neo Geo core has no instance JSON for its folder, which this holds.
+    NoInstanceJson(String),
+    /// It's a Neo Geo game without these files, which the core loads.
+    SetLacksFiles(Vec<String>),
 }
 
 /// A file that could be a game's.
@@ -311,12 +335,7 @@ fn choose_one(
     Ok(Choice {
         platform: target.platform,
         path: format!("{stem}.{}", candidate.extension),
-        file: RommFile {
-            id: candidate.file.id,
-            name: candidate.file.file_name.clone(),
-            size: candidate.file.file_size_bytes,
-            md5: candidate.file.md5_hash.clone(),
-        },
+        file: RommFile::from(candidate.file),
         unpack,
     })
 }
@@ -545,6 +564,7 @@ mod tests {
             file_size_bytes: 1024,
             md5_hash: Some("8e2ab8b3ef6f2d1e8e2ab8b3ef6f2d1e".into()),
             category: None,
+            is_top_level: true,
             archive_members: None,
         }
     }
@@ -556,6 +576,8 @@ mod tests {
             system: system.into(),
             is_physical: false,
             missing_from_fs: false,
+            fs_name: None,
+            has_multiple_files: false,
             files,
         }
     }

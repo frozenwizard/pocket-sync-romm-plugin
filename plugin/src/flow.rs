@@ -6,9 +6,11 @@ use std::time::Duration;
 
 use crate::bios::{self, NotFound};
 use crate::card::{
-    self, AssetPath, BiosFile, Card, FileError, IoProblem, PocketCollection, PocketId,
-    PocketIdError, Recovered, SaveMove, Setting, Unreadable, UnreadableCore,
+    self, AssetPath, BiosFile, Card, FileError, InstanceJsonProblem, InstanceJsons, IoProblem,
+    NEO_GEO_CORE, PocketCollection, PocketId, PocketIdError, Recovered, RejectedInstanceJson,
+    SaveMove, Setting, Unreadable, UnreadableCore,
 };
+use crate::choose::neo_geo::NoInstanceJsons;
 use crate::choose::{self, Choice, ROMM_REGION_ORDER, Skip, Unpack};
 use crate::clock;
 use crate::hash::same_md5;
@@ -3540,6 +3542,69 @@ fn skip_line(strings: &Strings, game: &Game, skip: &Skip) -> String {
         Skip::SeveralFiles(names) => line(Key::SeveralGameFiles, &[("files", &names.join(", "))]),
         Skip::UnusableName => line(Key::UnusableName, &[]),
         Skip::SamePath(first) => line(Key::SamePath, &[("first", first)]),
+        Skip::NoNeoGeoCore => line(Key::NoNeoGeoCore, &[("core", NEO_GEO_CORE)]),
+        Skip::NeoGeoCoreUnread => line(Key::NeoGeoCoreUnread, &[]),
+        Skip::NotDarksoft => line(Key::NotDarksoft, &[]),
+        Skip::NoInstanceJson(folder) => line(Key::NoInstanceJson, &[("folder", folder)]),
+        Skip::SetLacksFiles(files) => line(Key::SetLacksFiles, &[("files", &files.join(", "))]),
+    }
+}
+
+/// The Neo Geo core's instance JSONs on `card`, or why there are none. Each one that's rejected is
+/// logged and left out, and when they can't be read at all, the log says why.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "planning Neo Geo games uses it")
+)]
+fn neo_geo_instance_jsons(
+    card: &Card,
+    strings: &Strings,
+    pocket_sync: &mut impl PocketSync,
+) -> Result<InstanceJsons, NoInstanceJsons> {
+    let found = card.instance_jsons().map_err(|error| {
+        let key = Key::InstanceJsonsUnreadable;
+        log_file_error(strings, key, &[], &error, pocket_sync);
+        NoInstanceJsons::Unread
+    })?;
+    let found = found.ok_or(NoInstanceJsons::NoCore)?;
+    for rejected in &found.rejected {
+        log_rejected_instance_json(strings, rejected, pocket_sync);
+    }
+    Ok(found)
+}
+
+/// Says why one of the Neo Geo core's instance JSONs is left out.
+fn log_rejected_instance_json(
+    strings: &Strings,
+    rejected: &RejectedInstanceJson,
+    pocket_sync: &mut impl PocketSync,
+) {
+    let core = ("core", NEO_GEO_CORE);
+    match rejected {
+        RejectedInstanceJson::Entry(error) => {
+            let key = Key::InstanceJsonEntryUnreadable;
+            log_file_error(strings, key, &[core], error, pocket_sync);
+        }
+        RejectedInstanceJson::Name(file) => {
+            let key = Key::InstanceJsonNameUnreadable;
+            pocket_sync.log(&strings.fill(key, &[core, ("file", file)]));
+        }
+        RejectedInstanceJson::File { file, problem } => {
+            let file = ("file", file.as_str());
+            match problem {
+                InstanceJsonProblem::Unreadable(error) => {
+                    let key = Key::InstanceJsonUnreadable;
+                    log_file_error(strings, key, &[core, file], error, pocket_sync);
+                }
+                InstanceJsonProblem::NotPlain(name) => {
+                    let values = [core, file, ("name", name)];
+                    pocket_sync.log(&strings.fill(Key::InstanceJsonNotPlain, &values));
+                }
+                InstanceJsonProblem::NoFiles => {
+                    pocket_sync.log(&strings.fill(Key::InstanceJsonNoFiles, &[core, file]));
+                }
+            }
+        }
     }
 }
 
@@ -7116,12 +7181,114 @@ mod tests {
             system: "gb".into(),
             is_physical: false,
             missing_from_fs: false,
+            fs_name: None,
+            has_multiple_files: false,
             files: vec![],
         };
         let line = skip_line(&english(), &tetris, &Skip::ZipNotListed);
         let advice =
             "choose Sync settings, Games, Zips RomM didn't list, then Look inside, in Settings.";
         assert!(line.ends_with(advice), "{line}");
+    }
+
+    #[test]
+    fn a_skipped_neo_geo_game_says_why_and_names_its_folder() {
+        let clone = Game {
+            id: 7,
+            name: Some("Super Baseball 2020".into()),
+            system: "neogeoaes".into(),
+            is_physical: false,
+            missing_from_fs: false,
+            fs_name: Some("2020bba".into()),
+            has_multiple_files: true,
+            files: vec![],
+        };
+        for (skip, why) in [
+            (
+                Skip::NoNeoGeoCore,
+                "Neo Geo games need the Mazamars312.NeoGeo core, which isn't on this Pocket.",
+            ),
+            (
+                Skip::NeoGeoCoreUnread,
+                "the Neo Geo core's files on the card can't be read.",
+            ),
+            (
+                Skip::NotDarksoft,
+                "it isn't in Darksoft's format, a folder of files such as prom and crom0, the \
+                 only one the Neo Geo core takes.",
+            ),
+            (
+                Skip::NoInstanceJson("2020bba".into()),
+                "the Neo Geo core has no instance JSON for 2020bba.",
+            ),
+            (
+                Skip::SetLacksFiles(vec!["prom".into(), "crom0".into()]),
+                "it has no prom, crom0, which the Neo Geo core needs.",
+            ),
+        ] {
+            assert_eq!(
+                skip_line(&english(), &clone, &skip),
+                format!("⏭️ Super Baseball 2020 (2020bba): skipped, {why}")
+            );
+        }
+    }
+
+    #[test]
+    fn each_rejected_instance_json_is_logged_and_the_others_are_used() {
+        let root = card::test_card();
+        std::fs::create_dir(root.path().join("Cores/Mazamars312.NeoGeo")).unwrap();
+        let write = |file: &str, text: &str| {
+            let folder = root.path().join("Assets/ng/Mazamars312.NeoGeo");
+            test_json::write_text(&folder.join(file), text);
+        };
+        let instance = |folder: &str, slots: &str| {
+            format!(r#"{{"instance": {{"data_path": "{folder}", "data_slots": [{slots}]}}}}"#)
+        };
+        let prom = r#"{"id": 4, "filename": "prom"}"#;
+        write("Broken.json", "{");
+        write("Climbs.json", &instance("../common", prom));
+        write("Empty.json", &instance("mslug", ""));
+        write("Metal Slug 2.json", &instance("mslug2", prom));
+        let mut pocket_sync = FakePocketSync::default();
+        let card = Card::new(root.path());
+        let found = neo_geo_instance_jsons(&card, &english(), &mut pocket_sync).unwrap();
+        assert!(found.for_folder("mslug2").is_some());
+        let at = "⏭️ Assets/ng/Mazamars312.NeoGeo";
+        assert_eq!(
+            pocket_sync.lines,
+            [
+                format!(
+                    "{at}/Broken.json on the card can't be read: the file ends early, at line 1, \
+                     column 1. RomM Sync skips that instance JSON."
+                ),
+                format!(
+                    "{at}/Climbs.json on the card names \"../common\", which isn't a file or \
+                     folder name the card can hold, so RomM Sync skips that instance JSON."
+                ),
+                format!(
+                    "{at}/Empty.json on the card lists no files, so RomM Sync skips that \
+                     instance JSON."
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_neo_geo_core_that_cant_be_read_is_logged() {
+        let root = card::test_card();
+        std::fs::create_dir(root.path().join("Cores/Mazamars312.NeoGeo")).unwrap();
+        let folder = root.path().join("Assets/ng/Mazamars312.NeoGeo");
+        test_json::write_text(&folder, "a file");
+        let mut pocket_sync = FakePocketSync::default();
+        let card = Card::new(root.path());
+        let found = neo_geo_instance_jsons(&card, &english(), &mut pocket_sync);
+        assert_eq!(found, Err(NoInstanceJsons::Unread));
+        let [line] = &pocket_sync.lines[..] else {
+            panic!("{:#?}", pocket_sync.lines);
+        };
+        let start = "❌ The Neo Geo core's files on the card can't be read: ";
+        assert!(line.starts_with(start), "{line}");
+        assert!(line.ends_with("RomM Sync skips Neo Geo games."), "{line}");
     }
 
     #[test]

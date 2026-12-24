@@ -544,6 +544,8 @@ mod tests {
             system: "gb".into(),
             is_physical: false,
             missing_from_fs: false,
+            fs_name: None,
+            has_multiple_files: false,
             files: vec![],
         }
     }

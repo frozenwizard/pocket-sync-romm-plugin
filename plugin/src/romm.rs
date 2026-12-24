@@ -11,6 +11,7 @@ use serde::{Deserialize, Deserializer};
 use url::Url;
 
 use crate::hash::Fingerprint;
+use crate::platforms;
 use crate::pocket_sync::{PocketSync, Request, Response};
 
 /// The URL RomM's paths join onto, made by `base_url`. It ends in `/`, so a server under a sub-path
@@ -206,13 +207,25 @@ pub struct Game {
     /// RomM's last scan couldn't find its file, as when a share wasn't mounted. A later scan that
     /// finds it clears this.
     pub missing_from_fs: bool,
+    /// The name of its file on RomM's disk, or of its folder when it's one.
+    #[serde(default, deserialize_with = "non_empty")]
+    pub fs_name: Option<String>,
+    /// It's a folder of several files, as a Neo Geo game in Darksoft's format is.
+    #[serde(default)]
+    pub has_multiple_files: bool,
     pub files: Vec<GameFile>,
 }
 
 impl Game {
-    /// Its name for the log: RomM's, or `#<id>` when RomM hasn't matched it.
+    /// Its name for the log: RomM's, or `#<id>` when RomM hasn't matched it. A Neo Geo game's has
+    /// its folder too, or its file when it's one file, since RomM gives clones the same name:
+    /// `Super Baseball 2020 (2020bba)`, `Metal Slug 2 (mslug2.zip)`.
     pub fn log_name(&self) -> String {
-        self.name.clone().unwrap_or_else(|| format!("#{}", self.id))
+        let name = self.name.clone().unwrap_or_else(|| format!("#{}", self.id));
+        match &self.fs_name {
+            Some(fs_name) if platforms::is_neo_geo(&self.system) => format!("{name} ({fs_name})"),
+            _ => name,
+        }
     }
 }
 
@@ -227,6 +240,9 @@ pub struct GameFile {
     pub md5_hash: Option<String>,
     /// `game`, `dlc`, `hack`, `manual`…, or `None` when uncategorised.
     pub category: Option<String>,
+    /// Whether it's directly in its game's folder, not in one inside it.
+    #[serde(default)]
+    pub is_top_level: bool,
     /// The files inside, when it's an archive.
     pub archive_members: Option<Vec<ArchiveMember>>,
 }
@@ -1045,6 +1061,25 @@ mod tests {
     }
 
     #[test]
+    fn only_a_neo_geo_games_name_has_its_folder() {
+        let game = |system: &str, name: Option<&str>| {
+            let game = json::json!({
+                "id": 7, "name": name, "platform_slug": system, "is_physical": false,
+                "missing_from_fs": false, "fs_name": "2020bba", "has_multiple_files": true,
+                "files": [
+                    {"id": 1, "file_name": "prom", "file_size_bytes": 1, "is_top_level": true}
+                ],
+            });
+            json::from_value::<Game>(game).unwrap()
+        };
+        let clone = game("neogeoaes", Some("Super Baseball 2020"));
+        assert!(clone.has_multiple_files && clone.files[0].is_top_level);
+        assert_eq!(clone.log_name(), "Super Baseball 2020 (2020bba)");
+        assert_eq!(game("neogeomvs", None).log_name(), "#7 (2020bba)");
+        assert_eq!(game("gba", Some("Game")).log_name(), "Game");
+    }
+
+    #[test]
     fn an_empty_or_missing_hash_is_no_hash() {
         // The file's `md5_hash`, read from `md5_hash`, or with no such field when it's `None`.
         let read = |md5_hash: Option<json::Value>| {
@@ -1321,6 +1356,7 @@ mod tests {
             file_size_bytes: 32768,
             md5_hash: None,
             category: category.map(Into::into),
+            is_top_level: true,
             archive_members: None,
         };
         for category in [None, Some("game")] {

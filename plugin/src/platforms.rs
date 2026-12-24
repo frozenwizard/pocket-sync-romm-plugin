@@ -105,6 +105,15 @@ const EXTENSIONS: &[(&str, &[&str])] = &[
     ("arduboy", &["hex"]),
 ];
 
+/// RomM's systems for Neo Geo games, whose files are chosen through the Neo Geo core's instance
+/// JSONs (Architecture §9.6), not as the games of `SYSTEMS` are.
+const NEO_GEO_SYSTEMS: [&str; 2] = ["neogeoaes", "neogeomvs"];
+
+/// Whether games of RomM system `system` are Neo Geo games.
+pub fn is_neo_geo(system: &str) -> bool {
+    NEO_GEO_SYSTEMS.contains(&system)
+}
+
 /// Where a game goes on the Pocket.
 #[derive(Debug, PartialEq)]
 pub struct Target {
