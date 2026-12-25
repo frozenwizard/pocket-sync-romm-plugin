@@ -119,12 +119,14 @@ Decided by the maintainer on 2026-12-25. Backing them up is technically possible
 
 Decided by the maintainer on 2026-12-25. The design is in the spec, [10.8](../Architecture.md#108-memories).
 
-- **What:** Memories made by cores, for games the plugin copied. Each is uploaded to its game's states in RomM, with its picture.
+- **What:** Memories made by cores, for the games the plugin copied or for every game RomM has, as the setting says. Each is uploaded to its game's states in RomM, with its picture.
 - **One way:** the plugin doesn't put a Memory back on the card, and never changes or deletes one. Restoring is on the spec's Later list. One deleted on the Pocket stays in RomM. One deleted in RomM comes back with the next sync, while it's still on the Pocket.
-- **Matching:** by the game's full file name in the Memory's header. The game must also be on the core's system. If the core is uninstalled, the name alone decides, and a Memory that fits games on more than one system is skipped and the log says so.
-- **Setting:** in **Sync settings**, off by default. "**Memories:** Don't back up / Back up to RomM", with the description "Copies the save states you make on the Pocket to their games in RomM. (Memories of cartridges aren't included)."
+- **Matching:** by the game's full file name in the Memory's header, first among the games the plugin copied, then, when everything is backed up, by searching RomM. The game must also be on the core's system. If the core is uninstalled, the name alone decides. A Memory that fits more than one game is skipped and the log says so.
+- **Setting:** in **Sync settings**, off by default. "**Memories:** Don't back up / Back up synced games / Back up everything", with the description "Copies the save states you make on the Pocket to their games in RomM. (Memories of cartridges aren't included)."
 - **When:** on Sync now, right after saves, before any game is renamed, removed or copied. Memories made under a game's old name are then uploaded before the rename. Old names aren't tracked, so a Memory whose upload fails in the sync that renames its game is never backed up. That's accepted.
-- **Only what's missing:** a sync asks RomM which states each game has and uploads the Memories missing from them, by file name. Nothing is recorded on the Pocket. One that fails is logged, and the rest go on.
+- **Only what's missing:** a sync asks RomM for all the user's states in one request, and uploads only the Memories that aren't among them, by file name and then by hash (`content_hash`, the file's MD5), since RomM's States tab can rename a state. A state whose file RomM has lost doesn't count. Nothing is recorded on the Pocket. One that fails is logged, and the rest go on. If a game was deleted from RomM, the rest of its Memories are skipped and the log says the game wasn't found.
+- **Which Pocket:** each upload names the Pocket's RomM device (`device_id`, which needs `devices.write`), so RomM records where it came from.
+- **Label:** each uploaded state gets the label `Analogue Pocket`. RomM's labels are plain text with no value (at most 20 of 255 characters each), and setting them replaces the ones already there. The date a Memory was made isn't added: its file name starts with it.
 - **Log:** one line for each game, not each Memory.
 - **"Last played"** changes in RomM with each upload, so the first backup makes every game with Memories look just played. That's accepted, and the README will say so.
 - **Release:** a small milestone of its own between Neo Geo and M5, released as v0.4.0.
