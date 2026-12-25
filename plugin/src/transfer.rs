@@ -305,25 +305,82 @@ pub fn copy_bios_file(
     firmware: &Firmware,
     over: Option<&AssetPath>,
 ) -> Result<BiosRecord, CopyError> {
+    let (staged, checked) = download_firmware(pocket_sync, copier, firmware)?;
+    let downloaded = staged.path(DOWNLOADED);
+    place(copier.card, &downloaded, checked.size, over, &bios.path)?;
+    Ok(bios_record(firmware, checked))
+}
+
+/// A zip of BIOS files in RomM's firmware, downloaded and checked in `host/tmp/`, for
+/// `copy_zipped_bios_file` to copy each from. It's deleted when dropped.
+pub struct BiosZip<'a> {
+    firmware: &'a Firmware,
+    staged: Staged,
+}
+
+/// Downloads RomM's firmware file `firmware`, a zip of BIOS files, as `copy_bios_file` does.
+pub fn download_bios_zip<'a>(
+    pocket_sync: &mut impl PocketSync,
+    copier: &Copier,
+    firmware: &'a Firmware,
+) -> Result<BiosZip<'a>, CopyError> {
+    let (staged, _) = download_firmware(pocket_sync, copier, firmware)?;
+    Ok(BiosZip { firmware, staged })
+}
+
+/// Downloads RomM's firmware file `firmware` as `DOWNLOADED` in `host/tmp/bios-<firmware ID>/`, and
+/// checks it against RomM's size and MD5. Returns the folder and the file's fingerprint.
+fn download_firmware(
+    pocket_sync: &mut impl PocketSync,
+    copier: &Copier,
+    firmware: &Firmware,
+) -> Result<(Staged, Fingerprint), CopyError> {
     let staged = stage(copier, &format!("bios-{}", firmware.id))?;
     let download = romm::firmware_file(copier.base, copier.sign_in, firmware);
-    let downloaded = staged.path(DOWNLOADED);
-    let checked = download_checked(
-        pocket_sync,
-        copier,
-        &download,
-        firmware.file_size_bytes,
-        firmware.md5_hash.as_deref(),
-        &downloaded,
-    )?;
-    place(copier.card, &downloaded, checked.size, over, &bios.path)?;
-    Ok(BiosRecord {
-        size: checked.size,
-        md5: checked.md5,
+    let (size, md5) = (firmware.file_size_bytes, firmware.md5_hash.as_deref());
+    let to = staged.path(DOWNLOADED);
+    let checked = download_checked(pocket_sync, copier, &download, size, md5, &to)?;
+    Ok((staged, checked))
+}
+
+/// Copies BIOS file `bios` out of `zip` onto the Pocket, as `copy_bios_file` does, once it's shown
+/// to be `dump`. It's the file with its name in the zip, whatever folder it's in there.
+pub fn copy_zipped_bios_file(
+    copier: &Copier,
+    zip: &BiosZip,
+    bios: &BiosFile,
+    dump: &Fingerprint,
+    over: Option<&AssetPath>,
+) -> Result<BiosRecord, CopyError> {
+    let downloaded = zip.staged.path(DOWNLOADED);
+    let archive = open_zip(&downloaded)?;
+    let named = |name: &str| {
+        !name.starts_with("__MACOSX/") && choose::base_name(name).eq_ignore_ascii_case(&bios.name)
+    };
+    // One whose name can't be read isn't it.
+    let mut names = archive.file_names().filter_map(Result::ok);
+    let name = names.find(|name| named(name)).ok_or(GameError::NotInZip)?;
+    let member = ArchiveMember {
+        name: name.into(),
+        size: dump.size,
+        md5_hash: Some(dump.md5.clone()),
+    };
+    let unzipped = zip.staged.path(UNZIPPED);
+    let checked = unzip(&downloaded, &member, &unzipped)?;
+    place(copier.card, &unzipped, checked.size, over, &bios.path)?;
+    Ok(bios_record(zip.firmware, checked))
+}
+
+/// The record of a BIOS file on the card as `written` describes, from RomM's firmware file
+/// `firmware`, or from inside it.
+pub fn bios_record(firmware: &Firmware, written: Fingerprint) -> BiosRecord {
+    BiosRecord {
+        size: written.size,
+        md5: written.md5.to_ascii_lowercase(),
         romm_firmware_id: firmware.id,
         romm_file_name: firmware.file_name.clone(),
         romm_file_md5: firmware.md5_hash.clone(),
-    })
+    }
 }
 
 /// The record of `game`, chosen as `choice`, whose file is at `path` on the card already, identical
@@ -357,19 +414,6 @@ pub fn adopted(
         vec![record],
         destination.added_at.into(),
     ))
-}
-
-/// The record of a BIOS file on the card already, identical to RomM's firmware file `firmware`:
-/// Repair adopts it without copying it. `None` when RomM has no MD5 for it.
-pub fn adopted_bios_file(firmware: &Firmware) -> Option<BiosRecord> {
-    let romms = firmware.fingerprint()?;
-    Some(BiosRecord {
-        size: romms.size,
-        md5: romms.md5.to_ascii_lowercase(),
-        romm_firmware_id: firmware.id,
-        romm_file_name: firmware.file_name.clone(),
-        romm_file_md5: firmware.md5_hash.clone(),
-    })
 }
 
 /// A new folder in `host/tmp/` named `name`, for one file's download. Copying stops when it can't
@@ -652,6 +696,8 @@ mod tests {
             system: "gb".into(),
             is_physical: false,
             missing_from_fs: false,
+            platform_id: None,
+            platform_fs_slug: None,
             fs_name: None,
             has_multiple_files: false,
             files: vec![],
@@ -1085,6 +1131,59 @@ mod tests {
         assert_eq!(copied, Ok(record));
     }
 
+    /// The Neo Geo BIOS file `name`.
+    fn neo_geo_bios(name: &str) -> BiosFile {
+        BiosFile {
+            platform: "ng".into(),
+            name: name.into(),
+            path: format!("Assets/ng/common/{name}"),
+        }
+    }
+
+    #[test]
+    fn bios_files_come_out_of_one_downloaded_zip_and_only_as_the_dump_asked_for() {
+        let root = card::test_card();
+        let zip = zip_with(&[
+            ("__MACOSX/sfix.sfix", b"a Mac's copy"),
+            ("sfix.sfix", b"the letters"),
+            ("neogeo/000-LO.lo", b"the zooming"),
+        ]);
+        let firmware = Firmware {
+            file_name: "neogeo.zip".into(),
+            file_size_bytes: zip.len() as u64,
+            ..ngp_bios(Some(md5(&zip)))
+        };
+        let url = "https://romm.example.com/api/firmware/9/content/neogeo.zip";
+        let mut pocket_sync = FakePocketSync::default();
+        pocket_sync.respond("GET", url, 206, zip);
+        let copying = Copying::onto(&root);
+        let copier = copying.copier();
+        let zip = download_bios_zip(&mut pocket_sync, &copier, &firmware).unwrap();
+        let copy = |name: &str, bytes: &[u8]| {
+            let dump = Fingerprint {
+                size: bytes.len() as u64,
+                md5: md5(bytes),
+            };
+            copy_zipped_bios_file(&copier, &zip, &neo_geo_bios(name), &dump, None)
+        };
+        let record = copy("sfix.sfix", b"the letters").unwrap();
+        assert_eq!(record.md5, md5(b"the letters"));
+        assert_eq!(record.romm_file_name, "neogeo.zip");
+        assert_eq!(record.romm_file_md5, firmware.md5_hash);
+        copy("000-lo.lo", b"the zooming").unwrap();
+        let on_card = |name: &str| fs::read(root.path().join("Assets/ng/common").join(name));
+        assert_eq!(on_card("sfix.sfix").unwrap(), b"the letters");
+        assert_eq!(on_card("000-lo.lo").unwrap(), b"the zooming");
+        fs::remove_file(root.path().join("Assets/ng/common/sfix.sfix")).unwrap();
+        let wrong = copy("sfix.sfix", b"THE LETTERS");
+        assert_eq!(wrong, Err(GameError::WrongMember.into()));
+        assert!(on_card("sfix.sfix").is_err());
+        let missing = copy("uni-bios_4_0.rom", b"the BIOS");
+        assert_eq!(missing, Err(GameError::NotInZip.into()));
+        drop(zip);
+        assert_eq!(copying.staged(), Vec::<String>::new());
+    }
+
     #[test]
     fn a_damaged_bios_file_is_copied_over_and_a_file_identical_to_romms_recorded_as_it_is() {
         let root = card::test_card();
@@ -1109,10 +1208,9 @@ mod tests {
             Some(&AssetPath::new(BIOS_PATH).unwrap()),
         );
         assert_eq!(fs::read(root.path().join(BIOS_PATH)).unwrap(), BIOS);
-        let adopted = adopted_bios_file(&firmware).unwrap();
+        let adopted = bios_record(&firmware, firmware.fingerprint().unwrap());
         assert_eq!(adopted.md5, md5(BIOS));
         assert_eq!(copied.unwrap().md5, adopted.md5);
-        assert_eq!(adopted_bios_file(&ngp_bios(None)), None);
     }
 
     #[test]

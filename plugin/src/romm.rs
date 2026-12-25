@@ -210,6 +210,12 @@ pub struct Game {
     /// The name of its file on RomM's disk, or of its folder when it's one.
     #[serde(default, deserialize_with = "non_empty")]
     pub fs_name: Option<String>,
+    /// RomM's ID for its system. Two systems can have the same `system`, told apart by this.
+    #[serde(default)]
+    pub platform_id: Option<u64>,
+    /// The name of its system's folder in RomM's library, which no other system has.
+    #[serde(default, deserialize_with = "non_empty")]
+    pub platform_fs_slug: Option<String>,
     /// It's a folder of several files, as a Neo Geo game in Darksoft's format is.
     #[serde(default)]
     pub has_multiple_files: bool,

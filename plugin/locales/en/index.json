@@ -282,6 +282,8 @@
     "bios_not_copied": "⚠️ BIOS file {path} wasn't copied: {reason}",
     "bios_copying_stopped": "⚠️ RomM Sync stopped copying BIOS files: {reason}. No games were copied either.",
     "bios_not_in_romm": "⚠️ RomM has no copy of these BIOS files: {paths}. Add them to RomM's firmware to have them copied.",
+    "no_neo_geo_zip": "⚠️ RomM has no copy the core takes of these Neo Geo BIOS files: {paths}. Upload MAME's neogeo.zip, which holds them, to the firmware of RomM's {system} system to have them copied.",
+    "not_in_neo_geo_zip": "⚠️ BIOS file {path} wasn't copied: {file} on RomM's {system} system doesn't hold the version the Neo Geo core takes. Upload a newer neogeo.zip from MAME there to have it copied.",
     "bios_copied": "BIOS files copied: {copied} of {total}",
     "reading_saves": "Reading the saves RomM has for this Pocket's games on {host} (games: {count})…",
     "saves_unread": "❌ Couldn't read the saves RomM has for this Pocket's games. {reason} No saves were synced.",

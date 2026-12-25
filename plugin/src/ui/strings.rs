@@ -292,6 +292,8 @@ keys! {
     BiosNotCopied => "log.bios_not_copied",
     BiosCopyingStopped => "log.bios_copying_stopped",
     BiosNotInRomm => "log.bios_not_in_romm",
+    NoNeoGeoZip => "log.no_neo_geo_zip",
+    NotInNeoGeoZip => "log.not_in_neo_geo_zip",
     BiosCopied => "log.bios_copied",
     ReadingSaves => "log.reading_saves",
     SavesUnread => "log.saves_unread",
