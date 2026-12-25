@@ -23,6 +23,7 @@ No tool does this today. Pocket Sync manages cores, firmware and save backups, b
 6. Every single-file cartridge system whose RomM-to-Pocket mapping is confirmed.
 7. The BIOS files the Pocket's games need, from RomM's firmware.
 8. Neo Geo games in Darksoft format, with their BIOS files and memory card saves ([9.6](#96-neo-geo-games)).
+9. A backup in RomM of the Memories (save states) cores make, for players who turn it on ([10.8](#108-memories)).
 
 ### Later milestones
 
@@ -30,7 +31,7 @@ No tool does this today. Pocket Sync manages cores, firmware and save backups, b
 - **Shared saves:** carry a game on between the Pocket and Rommarch, RomP or RomM's web player, switched on one system at a time after testing on a real Pocket ([ADR 0001](adr/0001-pocket-saves-stay-separate.md), [10.7](#107-shared-saves-later)).
 - **Restore deleted saves:** a Settings option that brings back RomM's copy of saves deleted on the Pocket, one button per game plus **All**. It goes under Sync settings' **Saves**, which then opens a question of its own, with the Saves setting and Restore deleted saves.
 - **Translations** into other languages (v1 is English only). Support for them is built in M0.
-- **Save states** (the Pocket's Memories).
+- **Restore Memories:** putting a Memory RomM has back on the Pocket, once it's known whether the Pocket accepts one copied back ([10.8](#108-memories)).
 - **pupdate** as a second plugin host.
 - **Neo Geo BIOS files from other systems:** looking for `neogeo.zip` under RomM's arcade system and the other Neo Geo systems too, not only the one the Neo Geo games are on ([9.5](#95-bios-files)).
 - **The other Neo Geo cores:** Mazamars312's Analogizer build and uniplexed.NeoMillie. They load games from the same folders as Mazamars312.NeoGeo, but each has its own instance JSONs and saves ([research](research/neo-geo.md#the-cores)).
@@ -41,6 +42,7 @@ No tool does this today. Pocket Sync manages cores, firmware and save backups, b
 - Browsing the library inside the plugin. Pocket Sync gives plugins a log and buttons, nothing more, so games are chosen in RomM.
 - Syncing in the background or when the card is connected. Pocket Sync runs plugins only when the user starts them.
 - Arcade and CD-based systems (large files, conversions, per-core layouts), and Neo Geo games in any format but Darksoft's, such as MAME zips ([9.6](#96-neo-geo-games)).
+- Memories of cartridges ([10.8](#108-memories)).
 - Neo Geo's backup RAM (`backup.bak`), one file every Neo Geo game shares ([10.1](#101-where-saves-live)).
 - Smart and virtual collections as the Pocket collection.
 
@@ -64,7 +66,8 @@ The parts of the card this plugin reads or writes:
 | `Saves/<platform>/common/<file stem>.rtc` | A separate clock file some cores write (mincer_ray.GBA) | Never synced in v1; moves with its game when the game gets a new name |
 | `Saves/ng/Mazamars312.NeoGeo/<name>.sav` | A Neo Geo game's memory card, named after the instance JSON the core loaded it with | Save sync ([10.1](#101-where-saves-live)) |
 | `backup.bak` in `Saves/ng/common/` or a Neo Geo core's folder | A Neo Geo core's backup RAM, shared by every game | Not touched |
-| `Memories/` | Save states | Not touched |
+| `Memories/Save States/<author>.<core>/*.sta` | Memories (save states) a core made | Backed up to RomM when that's turned on ([10.8](#108-memories)); read only |
+| The rest of `Memories/` | Memories of cartridges, screenshots | Not touched |
 | `pocket_sync.json` | Pocket Sync's own settings | Not touched |
 | `romm-sync/` | This plugin's files on the card | See [7.1](#71-on-the-card) |
 
@@ -163,7 +166,7 @@ The same Pocket on a second computer needs no setup: the card carries the addres
 1. **Preflight:** check the card looks like a Pocket card (`Cores/`, `Assets/`, `Platforms/`); load the card's files, including the address and sign-in in `server.json`; check the server; delete leftover `.part` files in the plugin's folders; empty `host/tmp/`. A manifest recorded with another device than `server.json`'s asks the new-device question before anything else ([13](#13-safety-rules), rule 8).
 2. **(M6) Claim install requests** and add the playable games to the Pocket collection ([section 11](#11-install-on-device)).
 3. **Plan games:** fetch the Pocket collection's games with their files and compare them with the manifest, the card and the installed cores. This gives add, update, rename, remove, re-add and skip lists ([9.3](#93-planning)), and the BIOS files the games need ([9.5](#95-bios-files)). Games skipped because something is already where they go are counted in one line, which points to **Repair** in Settings' Server settings ([5.5](#55-options-and-settings)): it records those a stopped sync copied.
-4. **Saves:** unless saves are skipped in Settings ([5.5](#55-options-and-settings)), sync the saves of games in the manifest, including games about to be removed, on the RomM files they were copied from. A game whose RomM file changed under the same ID waits for step 7, or for a later sync when this one doesn't copy that file ([10.1](#101-where-saves-live)). Ask about each save conflict ([5.4](#54-save-conflicts)). A game to be removed whose save's last sync doesn't finish, as when its conflict is skipped, stays on the card for now (**Hold**, [9.3](#93-planning)).
+4. **Saves:** unless saves are skipped in Settings ([5.5](#55-options-and-settings)), sync the saves of games in the manifest, including games about to be removed, on the RomM files they were copied from. A game whose RomM file changed under the same ID waits for step 7, or for a later sync when this one doesn't copy that file ([10.1](#101-where-saves-live)). Ask about each save conflict ([5.4](#54-save-conflicts)). A game to be removed whose save's last sync doesn't finish, as when its conflict is skipped, stays on the card for now (**Hold**, [9.3](#93-planning)). Then, when Memories are backed up in Settings, upload the Memories RomM doesn't have, of games in the manifest, including games about to be renamed or removed ([10.8](#108-memories)).
 5. **Confirm, when removing games:** a sync that removes games asks first, saying how many it removes and what it copies, a sentence to a line:
 
    ```
@@ -174,7 +177,7 @@ The same Pocket on a second computer needs no setup: the card carries the addres
    [Sync] [Show details] [Cancel]
    ```
 
-   **Show details** writes the lists to the log and asks again; **Cancel** changes nothing more, the saves synced in step 4 staying synced, and goes back to the menu. A sync that removes nothing doesn't ask: it logs how many games and BIOS files it copies, and how big, and goes on.
+   **Show details** writes the lists to the log and asks again; **Cancel** changes nothing more, the saves synced and the Memories backed up in step 4 staying so, and goes back to the menu. A sync that removes nothing doesn't ask: it logs how many games and BIOS files it copies, and how big, and goes on.
 6. **Transfer:** removals first (frees space), then renames, then BIOS files ([9.5](#95-bios-files)), then updates and additions, staged in `host/tmp/` ([9.4](#94-transfer-pipeline)). BIOS files come before any game download, and are copied even when there are no games to copy.
 7. **Saves for new games:** unless saves are skipped in Settings, once the manifest records them, written as Finish would, run the save decisions ([10.3](#103-decisions)) for games added in this run, and for games now on another or a changed RomM file ([10.1](#101-where-saves-live)), asking about any conflict as in step 4. A game re-added because its file went missing keeps its save record and was handled in step 4, unless its RomM file changed.
 8. **(M6) Report install requests:** `done`, `already_installed` or `failed` with a reason.
@@ -222,6 +225,7 @@ The menu's **Settings**, once connected, offers **Sync settings**, **Server sett
   - **Zips RomM didn't list:** **Skip them**, or **Look inside**, saved as `unzip_unlisted_zips` in `server.json` ([9.2](#92-choosing-what-to-copy)).
 - **BIOS files:** **Copy them**, or **Skip them**, saved as `copy_bios_files` in `server.json` ([9.5](#95-bios-files)).
 - **Saves:** **Sync them**, or **Skip them**, saved as `sync_saves` in `server.json` ([section 10](#10-save-sync)). Skipped, a sync reads, syncs and backs up no save, and the saves of games leaving the Pocket aren't synced one last time, though they stay on the card as always; the log says saves are skipped. A save still moves with its game when the game gets a new name ([9.3](#93-planning)), so the core finds it. Syncing again carries on from the save records, asking about any save that changed on both sides meanwhile.
+- **Memories:** **Don't back up**, or **Back up to RomM**, saved as `back_up_memories` in `server.json` ([10.8](#108-memories)). Its question says "Copies the save states you make on the Pocket to their games in RomM. (Memories of cartridges aren't included)." Not backed up, a sync doesn't read `Memories/`, and what RomM already has stays there.
 
 **Server settings** is about the server and collection the Pocket syncs with, with **Back** to Settings:
 - **Change collection:** pick another regular collection, with the question in [5.1](#51-first-run-with-a-pocket), step 7. The next sync plans the difference, and asks before removing the old collection's games ([5.2](#52-sync-now), step 5).
@@ -268,6 +272,7 @@ The plugin is one Rust crate with modules split along these lines. Logic that do
 | `staging` | `host/tmp/`: a folder for each file being copied, deleted once it's copied or fails, and the whole of it emptied when a run starts and when a sync finishes |
 | `clock` | The time now, as RFC 3339, for the plugin's files |
 | `saves` | Decisions, upload, download, conflicts |
+| `memories` | Finding the Memories cores made, reading each one's header and picture, and matching it to its game ([10.8](#108-memories)) |
 | `installs` | (M6) Claiming, adding to the collection, reporting outcomes |
 | `store` | Save backups in `host/backups/` |
 
@@ -306,7 +311,8 @@ Every file has a `schema` number, so a later plugin can tell an older file. `dev
   "copy_games_without_core": false,
   "unzip_unlisted_zips": false,
   "copy_bios_files": true,
-  "sync_saves": true
+  "sync_saves": true,
+  "back_up_memories": false
 }
 ```
 
@@ -319,6 +325,7 @@ Every file has a `schema` number, so a later plugin can tell an older file. `dev
 - `unzip_unlisted_zips`, when `true`, downloads zips RomM didn't list the contents of and looks inside them ([9.2](#92-choosing-what-to-copy), step 4). Missing or anything else means `false`, and those games are skipped.
 - `copy_bios_files` copies the BIOS files the Pocket's games need from RomM's firmware ([9.5](#95-bios-files)) unless it's `false`. Missing or anything else means `true`. When it's `false`, BIOS files already copied stay on the card.
 - `sync_saves` syncs the Pocket's saves with RomM ([section 10](#10-save-sync)) unless it's `false`. Missing or anything else means `true`.
+- `back_up_memories`, when `true`, uploads the Memories cores made to their games in RomM ([10.8](#108-memories)). Missing or anything else means `false`.
 - Unpair deletes the whole file ([5.5](#55-options-and-settings)); `device.json` stays.
 - Changing the address (in Options, or by hand) keeps every other field, including fields the plugin doesn't know. The plugin reads the file again each time it needs it, so edits made while it waits are used.
 - A `server.json` with no address in `host` (missing, empty or not text) asks for the address, and entering one keeps the file's other fields. One that can't be read stops the run, wherever it's read, and is left alone, since it may hold the sign-in.
@@ -421,6 +428,8 @@ Permissions requested when pairing, covering every planned milestone so nobody h
 | Upload a save | `POST /api/snapshots`, multipart: part `manifest`, JSON `{rom_file_id, channel_id, label, expected_current_id, save: {hash, shape: "SINGLE", format: "native"}, emulator: "analogue-pocket"}`, and part `save`, the file. Without `channel_id`, the push makes a new channel with the `label` | `assets.write` |
 | Download a save | `GET /api/saves/{save_id}/content`, the current snapshot's save | `assets.read` |
 | Record the Pocket as holding a snapshot | `GET /api/snapshots/{id}?hold=true` | `assets.read` |
+| The save states RomM has for a game, to upload only the Memories it doesn't have | `GET /api/states?rom_id=…` | `assets.read` |
+| Back up a Memory | `POST /api/states?rom_id=…&emulator=analogue-pocket&core=…&core_version=…`, multipart: part `stateFile`, the `.sta`, and part `screenshotFile`, its picture as a PNG of the same name | `assets.write` |
 | Keep the copy not chosen in a save conflict | `PATCH /api/snapshots/{id}` `{"is_pinned": true}` | `assets.write` |
 | (M6) Accept installs | `PUT /api/devices/{device_id}` `{"capabilities": {"remote_install": true}}` | `devices.write` |
 | (M6) Add claimed games to the collection | `POST /api/collections/{id}/roms` `{rom_ids}` | `collections.write` |
@@ -684,6 +693,21 @@ A later milestone lets a game carry on between the Pocket and libretro clients (
 - The milestone chooses between converting in the plugin and adding Pocket formats to RomM's own save conversion (argosy-sigil, unreleased).
 - Switching a system over needs no special handling: its first sync meets two never-synced saves and asks unless they're identical.
 
+### 10.8 Memories
+
+The Pocket's Memories are save states: `.sta` files in `Memories/Save States/`, in a folder for each core. When the **Memories** setting is on ([5.5](#55-options-and-settings)), a sync uploads the ones RomM doesn't have to their games' states, with their pictures. The format, and what was tried on a real Pocket and server, are in [research/memories.md](research/memories.md).
+
+1. **Backup only.** The plugin never writes, renames or deletes anything in `Memories/`, and doesn't put a Memory back (a later milestone may, [section 2](#2-scope)). One deleted on the Pocket stays in RomM. One deleted in RomM comes back with the next sync, while it's still on the Pocket.
+2. **Which ones:** the `.sta` files in the cores' folders. Those directly in `Memories/Save States/` are of cartridges and are left out: they hold no name, only the cartridge's signature, which nothing available turns into a game ([research](research/memories.md#decision-cartridge-memories-arent-supported)).
+3. **Matching:** the Memory's header holds the game's full file name with its extension, and the game is the one in the manifest whose card file has that name, on a platform the core lists in its `core.json` ([9.1](#91-systems)). When that core is uninstalled, the name alone decides, and a Memory whose name fits games on more than one system is skipped and the log says so. The header's text is read as UTF-8, or as code page 437 when it isn't valid UTF-8, as the Pocket writes the "é" of "Pokémon", and accents are compared in one form (NFC). The Memory's own file name isn't used, since the Pocket cuts the game's name short in it. One that fits none is of a game the plugin didn't copy, and is left alone.
+4. **When:** after the saves in step 4 of [5.2](#52-sync-now), before any game is renamed, removed or copied. Memories made under a game's old name are then uploaded before the rename. Old names aren't tracked, so two kinds are never backed up: those made before a rename while the setting was off, and those whose upload fails in the sync that renames their game.
+5. **Upload:** for each game with Memories, the plugin asks RomM for the states it has and uploads only the Memories missing from them, by file name. Each keeps its own file name, with the core and its version from the header. Nothing is recorded on the Pocket. When RomM's list can't be fetched, that game's Memories wait for the next sync, and the log says so.
+6. **Failures:** a Memory that can't be read or uploaded is logged, and the rest go on. The next sync tries it again, since RomM still doesn't have it, unless its game was renamed meanwhile (4). One whose picture can't be read is uploaded without it.
+7. **Removed games:** the Memories RomM doesn't have are uploaded one last time in the same step. A failed upload doesn't hold the game on the Pocket, since its Memories stay on the card either way.
+8. **The log** has one line for each game with Memories to upload: "Backing up 74 Memories of Final Fantasy V Advance… ✅".
+
+Each upload sets the game's "last played" in RomM to the time of the upload, which the plugin can't prevent. So the first backup makes every game with Memories look just played, and later ones only those with a new Memory. The README says so.
+
 ## 11. Install on device
 
 Designed now, built in M6.
@@ -747,7 +771,7 @@ Other device's records ──► Pair as new device ──► Clear the manifest
                        └─► Cancel ──Choice──► Menu
 Menu ──Settings──► Sync settings ──Choice──► Games ──Choice──► a game setting ──Choice──► [its value changed] save ──► Games
                                                            └─► Back ──► Sync settings
-                                         └─► BIOS files / Saves ──Choice──► [its value changed] save ──► Sync settings
+                                         └─► BIOS files / Saves / Memories ──Choice──► [its value changed] save ──► Sync settings
                                          └─► Back ──► Settings
                 └─► Server settings ──Choice──► Change collection ──Choice──► Collection
                                              └─► Change server address ──Text──► Connect
@@ -830,7 +854,8 @@ Cases worth a test each:
 - two Pockets on one computer;
 - the same card paired with a different RomM server;
 - Neo Geo games: a Darksoft set with an instance JSON, one without, one missing a file, a MAME zip, a zipped set, a copy that fails partway, a sync stopped mid-game, then Repair, Repair on a folder filled by hand with one file that differs, and a game on the Pocket whose instance JSON or core is gone;
-- Neo Geo BIOS files from `neogeo.zip` on the Darksoft system, and from a system without one.
+- Neo Geo BIOS files from `neogeo.zip` on the Darksoft system, and from a system without one;
+- Memories: one RomM doesn't have, one it already has, one of a cartridge, one of a game the plugin didn't copy, a game name too long for the file name, two systems with the same file name with and without the core, one from another system's core with a copied game's file name, a game name with an accent, an upload that fails, a list of states that can't be fetched, and a game renamed or removed in the same sync.
 
 ## 17. Build and release
 
@@ -870,11 +895,12 @@ Each milestone is small, tested commits, with its tests passing before the next 
 | M3 | Games: update, rename, remove, repair | Updates and renames from what RomM says about each file against the manifest, without reading the card; confirmed removals; **Repair** in Settings, which checks the card's files, adopts existing ones and recovers after a cut-off sync, BIOS files included; `Range` downloads |
 | M4 | Saves | RomM 5.5 required, Pocket channels, decisions, conflicts, backups, final sync for removed games |
 | NG | Neo Geo | Neo Geo games in Darksoft format, as folders and as zips, through Mazamars312.NeoGeo's instance JSONs ([9.6](#96-neo-geo-games)); their BIOS files from `neogeo.zip` ([9.5](#95-bios-files)); their memory card saves ([10.1](#101-where-saves-live)) |
+| MEM | Memories | The Memories cores made backed up to their games' states in RomM, with their pictures, when the **Memories** setting is on ([10.8](#108-memories)); the README explains the setting and its effect on RomM's "last played"; the v0.4.0 release |
 | M5 | First stable release (v1) | Each mapped system checked on a real Pocket, its cores' BIOS files in the table of known ones ([9.5](#95-bios-files)), README, `plugin.json`, the v1.0.0 release, a real-Pocket test on all three operating systems |
 | M6 | Install on device | Accept installs, claim, add to the collection, report outcomes |
-| Later | Shared saves (per system), Restore deleted saves (Settings), translations into other languages, save states, pupdate, fetching only changed games ([9.3](#93-planning), end), Neo Geo BIOS files from other systems and the other Neo Geo cores ([section 2](#2-scope)) | |
+| Later | Shared saves (per system), Restore deleted saves (Settings), translations into other languages, Restore Memories, pupdate, fetching only changed games ([9.3](#93-planning), end), Neo Geo BIOS files from other systems and the other Neo Geo cores ([section 2](#2-scope)) | |
 
-M0 to M4 and NG are built; M5 is next. Test releases, numbered v0.x, can come out between milestones so the plugin can be tried on a real Pocket before v1. The first, v0.1.0, came out at M2. Each one's notes say what doesn't work yet. No release has part of NG: its steps merge together once memory card saves sync, so nobody plays Neo Geo games believing their saves are in RomM.
+M0 to M4 and NG are built; MEM is next, then M5. Test releases, numbered v0.x, can come out between milestones so the plugin can be tried on a real Pocket before v1. The first, v0.1.0, came out at M2. Each one's notes say what doesn't work yet.
 
 ## 19. Open questions
 
