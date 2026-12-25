@@ -322,7 +322,7 @@ impl AssetPath {
     pub fn save(&self, extension: &str) -> String {
         let in_assets = &self.0[ASSETS.len() + 1..];
         let (folder, name) = in_assets.rsplit_once('/').unwrap_or(("", in_assets));
-        let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+        let stem = without_extension(name);
         match folder {
             "" => format!("{SAVES}/{stem}.{extension}"),
             folder => format!("{SAVES}/{folder}/{stem}.{extension}"),
@@ -815,6 +815,14 @@ fn plain_name(name: &str) -> bool {
 /// The name of the file at `path`, without its folder.
 pub fn file_name(path: &str) -> &str {
     path.rsplit_once('/').map_or(path, |(_, name)| name)
+}
+
+/// `path` without its file's extension.
+pub fn without_extension(path: &str) -> &str {
+    match path.rsplit_once('.') {
+        Some((stem, extension)) if !extension.contains('/') => stem,
+        _ => path,
+    }
 }
 
 /// Whether paths `a` and `b` name the same file on the card. FAT32 and exFAT don't tell capitals

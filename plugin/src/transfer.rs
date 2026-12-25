@@ -3,9 +3,10 @@
 //! Architecture.md, sections 9.4 and 9.5. A file is never held in memory whole, only a piece of its
 //! download at a time, so a file of any size can be copied.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use zip::ZipArchive;
@@ -76,10 +77,13 @@ pub enum GameError {
     WrongHash,
     /// Its zip can't be read.
     ZipUnreadable,
-    /// The file to take from its zip isn't in it.
-    NotInZip,
-    /// The file from its zip isn't the one RomM listed: its size or MD5 differs.
-    WrongMember,
+    /// It's a Neo Geo game whose zip, which RomM didn't list, holds none of the files its core loads:
+    /// it isn't a Darksoft set.
+    NotDarksoft,
+    /// This file, to take from its zip, isn't in it.
+    NotInZip(String),
+    /// This file from its zip isn't the one RomM listed: its size or MD5 differs.
+    WrongMember(String),
     /// Its zip, which RomM didn't list, holds no file with one of these extensions, the platform's.
     NoFileInZip(Vec<String>),
     /// Its zip, which RomM didn't list, holds several files that could be the game, and RomM's
@@ -134,47 +138,65 @@ pub fn copy_game(
 ) -> Result<GameRecord, CopyError> {
     let file = &choice.file;
     let staged = stage(copier, &game.id.to_string())?;
-    let download = romm::game_file(copier.base, copier.sign_in, game.id, file.id, &file.name);
     let downloaded = staged.path(DOWNLOADED);
-    // RomM's hash for a zip is over the files inside it, so a zip is checked by size only.
-    let expected_md5 = file.md5.as_deref().filter(|_| !file.is_zip());
-    let checked = download_checked(
-        pocket_sync,
-        copier,
-        &download,
-        file.size,
-        expected_md5,
-        &downloaded,
-    )?;
-    let (from, checked, source, path) = match &choice.unpack {
-        Unpack::No => (downloaded, checked, Source::File, choice.path.clone()),
-        Unpack::Listed(member) => {
-            let unzipped = staged.path(UNZIPPED);
-            let checked = unzip(&downloaded, member, &unzipped)?;
-            (unzipped, checked, Source::ZipMember, choice.path.clone())
-        }
-        Unpack::Unlisted {
-            extensions,
-            stem,
-            region_order,
-        } => {
-            let unzipped = staged.path(UNZIPPED);
-            let (extension, checked) =
-                unzip_unlisted(&downloaded, extensions, region_order, &unzipped)?;
-            // The plan checked the path only with the platform's first extension. Writing never
-            // replaces what's at the one it holds.
-            let path = format!("{stem}.{extension}");
-            (unzipped, checked, Source::ZipMember, path)
-        }
-    };
+    let checked = download_file(pocket_sync, copier, game, file, &downloaded)?;
+    let (from, checked, path) = unpack(choice, downloaded, checked, staged.path(UNZIPPED))?;
     let path = place(copier.card, &from, checked.size, destination.over, &path)?;
-    let record = file_record(file, path, checked, source);
+    let record = file_record(file, path, checked, choice.source());
     Ok(GameRecord::new(
         game.log_name(),
         destination.platform.into(),
         vec![record],
         destination.added_at.into(),
     ))
+}
+
+/// Downloads `file` of `game` to `to` and checks it.
+fn download_file(
+    pocket_sync: &mut impl PocketSync,
+    copier: &Copier,
+    game: &Game,
+    file: &RommFile,
+    to: &Path,
+) -> Result<Fingerprint, CopyError> {
+    let download = romm::game_file(copier.base, copier.sign_in, game.id, file.id, &file.name);
+    // RomM's hash for a zip is over the files inside it, so a zip is checked by size only.
+    let expected_md5 = file.md5.as_deref().filter(|_| !file.is_zip());
+    download_checked(pocket_sync, copier, &download, file.size, expected_md5, to)
+}
+
+/// The file `choice` puts on the card, out of its RomM file, at `downloaded` with fingerprint
+/// `checked`: where it is, unzipped to `unzipped` when that's a zip, its fingerprint, and its path
+/// on the card.
+fn unpack(
+    choice: &Choice,
+    downloaded: PathBuf,
+    checked: Fingerprint,
+    unzipped: PathBuf,
+) -> Result<(PathBuf, Fingerprint, String), CopyError> {
+    let path = choice.path.clone();
+    Ok(match &choice.unpack {
+        Unpack::No => (downloaded, checked, path),
+        Unpack::Listed(member) => {
+            let checked = unzip(&downloaded, member, &unzipped)?;
+            (unzipped, checked, path)
+        }
+        Unpack::UnlistedNamed(name) => {
+            let checked = unzip_named(&downloaded, name, &unzipped)?;
+            (unzipped, checked, path)
+        }
+        Unpack::UnlistedByExtension {
+            extensions,
+            stem,
+            region_order,
+        } => {
+            let (extension, checked) =
+                unzip_unlisted(&downloaded, extensions, region_order, &unzipped)?;
+            // The plan checked the path only with the platform's first extension. Writing never
+            // replaces what's at the one it holds.
+            (unzipped, checked, format!("{stem}.{extension}"))
+        }
+    })
 }
 
 /// Why a Neo Geo game's files weren't all copied.
@@ -196,10 +218,10 @@ impl From<CopyError> for SetError {
 /// Copies `files` of Neo Geo game `game` onto the Pocket, each over the game's own file at its path,
 /// as `recorded` has it, or where nothing is, and returns the game's record for the manifest:
 /// `recorded`'s other files too. `recorded` is `None` for a game that isn't on the Pocket yet.
-/// `added_at` is when it was first put there. Every file is downloaded into `host/tmp/<game ID>/`
-/// and checked before any is written to the card. When one can't be written, those written where
-/// nothing was are deleted, so the card never keeps files the manifest doesn't record, and those
-/// replaced are in the error (Architecture §9.6, step 6).
+/// `added_at` is when it was first put there. Every file is downloaded into `host/tmp/<game ID>/`,
+/// a zip several of them are in only once, and checked before any is written to the card. When one
+/// can't be written, those written where nothing was are deleted, so the card never keeps files the
+/// manifest doesn't record, and those replaced are in the error (Architecture §9.6, step 6).
 pub fn copy_set(
     pocket_sync: &mut impl PocketSync,
     copier: &Copier,
@@ -210,13 +232,23 @@ pub fn copy_set(
 ) -> Result<GameRecord, SetError> {
     let staged = stage(copier, &game.id.to_string())?;
     let mut checked = Vec::new();
+    // By RomM's file ID: several files may come out of one zip.
+    let mut downloads = HashMap::new();
     for (index, choice) in files.iter().enumerate() {
         let file = &choice.file;
-        let download = romm::game_file(copier.base, copier.sign_in, game.id, file.id, &file.name);
-        let to = staged.path(&format!("{DOWNLOADED}-{index}"));
-        let md5 = file.md5.as_deref();
-        let fingerprint = download_checked(pocket_sync, copier, &download, file.size, md5, &to)?;
-        checked.push((choice, to, fingerprint));
+        let downloaded = staged.path(&format!("{DOWNLOADED}-{}", file.id));
+        let fingerprint = match downloads.get(&file.id) {
+            Some(fingerprint) => Fingerprint::clone(fingerprint),
+            None => {
+                let fingerprint = download_file(pocket_sync, copier, game, file, &downloaded)?;
+                check_darksoft(&downloaded, files)?;
+                downloads.insert(file.id, fingerprint.clone());
+                fingerprint
+            }
+        };
+        let unzipped = staged.path(&format!("{UNZIPPED}-{index}"));
+        let (from, fingerprint, _) = unpack(choice, downloaded, fingerprint, unzipped)?;
+        checked.push((choice, from, fingerprint));
     }
     let set_record = |files| {
         let platform = card::NEO_GEO_PLATFORM.into();
@@ -241,7 +273,7 @@ pub fn copy_set(
             let replaced = replaced.then(|| Box::new(set_record(kept)));
             return Err(SetError { error, replaced });
         }
-        let record = file_record(&choice.file, path.into(), fingerprint, Source::File);
+        let record = file_record(&choice.file, path.into(), fingerprint, choice.source());
         match own {
             Some(own) if over.is_some() => {
                 kept[own] = record.clone();
@@ -273,7 +305,7 @@ pub fn adopted_set(
             continue;
         };
         let path = choice.path.clone();
-        let record = file_record(&choice.file, path, romms, Source::File);
+        let record = file_record(&choice.file, path, romms, choice.source());
         match records
             .iter_mut()
             .find(|own| card::same_path(&own.path, &record.path))
@@ -388,7 +420,9 @@ pub fn copy_zipped_bios_file(
     };
     // One whose name can't be read isn't it.
     let mut names = archive.file_names().filter_map(Result::ok);
-    let name = names.find(|name| named(name)).ok_or(GameError::NotInZip)?;
+    let name = names
+        .find(|name| named(name))
+        .ok_or_else(|| GameError::NotInZip(bios.name.clone()))?;
     let member = ArchiveMember {
         name: name.into(),
         size: dump.size,
@@ -422,21 +456,7 @@ pub fn adopted(
     destination: &Destination,
 ) -> Option<GameRecord> {
     let romms = choice.fingerprint()?;
-    let file = &choice.file;
-    let source = match choice.unpack {
-        Unpack::No => Source::File,
-        _ => Source::ZipMember,
-    };
-    let record = FileRecord {
-        path: path.into(),
-        size: romms.size,
-        md5: romms.md5.to_ascii_lowercase(),
-        romm_file_id: file.id,
-        romm_file_name: file.name.clone(),
-        romm_file_size: file.size,
-        romm_file_md5: file.md5.clone(),
-        source,
-    };
+    let record = file_record(&choice.file, path.into(), romms, choice.source());
     Some(GameRecord::new(
         game.log_name(),
         destination.platform.into(),
@@ -608,34 +628,26 @@ fn open_zip(zip: &Path) -> Result<ZipArchive<BufReader<File>>, CopyError> {
 fn unzip(zip: &Path, member: &ArchiveMember, to: &Path) -> Result<Fingerprint, CopyError> {
     let mut archive = open_zip(zip)?;
     let mut file = archive.by_name(&member.name).map_err(|error| match error {
-        ZipError::FileNotFound => GameError::NotInZip,
+        ZipError::FileNotFound => GameError::NotInZip(member.name.clone()),
         _ => GameError::ZipUnreadable,
     })?;
     // Checked before unzipping, so a file of another size isn't unzipped in vain.
     if file.size() != member.size {
-        return Err(GameError::WrongMember.into());
+        return Err(GameError::WrongMember(member.name.clone()).into());
     }
     let unzipped = unzip_to(&mut file, to)?;
     let matches = unzipped.size == member.size
         && (member.md5_hash.as_deref()).is_none_or(|expected| same_md5(&unzipped.md5, expected));
     if !matches {
-        return Err(GameError::WrongMember.into());
+        return Err(GameError::WrongMember(member.name.clone()).into());
     }
     Ok(unzipped)
 }
 
-/// Unzips the one file in the zip at `zip`, which RomM didn't list, with one of `extensions`, a
-/// platform's, to `to`, beside it. Returns its extension as `extensions` spells it, and its
-/// fingerprint; the zip's own CRC checks it. Of several, RomM's `region_order` picks one. Folders,
-/// and the `__MACOSX` copies a Mac adds, aren't files.
-fn unzip_unlisted(
-    zip: &Path,
-    extensions: &[String],
-    region_order: &[String],
-    to: &Path,
-) -> Result<(String, Fingerprint), CopyError> {
-    let mut archive = open_zip(zip)?;
-    let mut candidates = Vec::new();
+/// The files of `archive`, by index and full name. Folders, and the `__MACOSX` copies a Mac adds,
+/// aren't files.
+fn files_in(archive: &mut ZipArchive<BufReader<File>>) -> Result<Vec<(usize, String)>, CopyError> {
+    let mut files = Vec::new();
     for index in 0..archive.len() {
         let entry = archive
             .by_index_raw(index)
@@ -644,12 +656,67 @@ fn unzip_unlisted(
             .name()
             .map_err(|_| GameError::ZipUnreadable)?
             .to_string();
-        let base = choose::base_name(&name);
-        if entry.is_dir() || name.starts_with("__MACOSX/") || base.starts_with("._") {
-            continue;
+        let copied_by_mac =
+            name.starts_with("__MACOSX/") || choose::base_name(&name).starts_with("._");
+        if !entry.is_dir() && !copied_by_mac {
+            files.push((index, name));
         }
-        if let Some(extension) = choose::accepted_extension(extensions, base) {
-            candidates.push((index, name.clone(), extension.to_string()));
+    }
+    Ok(files)
+}
+
+/// The index in its zip of the file named `name`, as the card compares names, in any folder, among
+/// `files`, which `files_in` gave.
+fn index_named(files: &[(usize, String)], name: &str) -> Option<usize> {
+    let mut files = files.iter();
+    let file = files.find(|(_, file)| card::same_path(choose::base_name(file), name));
+    file.map(|(index, _)| *index)
+}
+
+/// Checks that the zip at `zip`, when RomM didn't list it, holds any of the Neo Geo game's `files` to
+/// take out of it. One that holds only some fails when the first it lacks is taken out.
+fn check_darksoft(zip: &Path, files: &[Choice]) -> Result<(), CopyError> {
+    let mut named = files.iter().filter_map(|choice| match &choice.unpack {
+        Unpack::UnlistedNamed(name) => Some(name),
+        _ => None,
+    });
+    let Some(first) = named.next() else {
+        return Ok(());
+    };
+    let held = files_in(&mut open_zip(zip)?)?;
+    let is_held = |name: &String| index_named(&held, name).is_some();
+    match is_held(first) || named.any(is_held) {
+        true => Ok(()),
+        false => Err(GameError::NotDarksoft.into()),
+    }
+}
+
+/// Unzips the file named `name`, as the card compares names, in any folder of the zip at `zip`,
+/// which RomM didn't list, to `to`, beside it. Returns its fingerprint; the zip's own CRC checks it.
+fn unzip_named(zip: &Path, name: &str, to: &Path) -> Result<Fingerprint, CopyError> {
+    let mut archive = open_zip(zip)?;
+    let files = files_in(&mut archive)?;
+    let index = index_named(&files, name).ok_or_else(|| GameError::NotInZip(name.into()))?;
+    let mut file = archive
+        .by_index(index)
+        .map_err(|_| GameError::ZipUnreadable)?;
+    unzip_to(&mut file, to)
+}
+
+/// Unzips the one file in the zip at `zip`, which RomM didn't list, with one of `extensions`, a
+/// platform's, to `to`, beside it. Returns its extension as `extensions` spells it, and its
+/// fingerprint; the zip's own CRC checks it. Of several, RomM's `region_order` picks one.
+fn unzip_unlisted(
+    zip: &Path,
+    extensions: &[String],
+    region_order: &[String],
+    to: &Path,
+) -> Result<(String, Fingerprint), CopyError> {
+    let mut archive = open_zip(zip)?;
+    let mut candidates = Vec::new();
+    for (index, name) in files_in(&mut archive)? {
+        if let Some(extension) = choose::accepted_extension(extensions, choose::base_name(&name)) {
+            candidates.push((index, name, extension.to_string()));
         }
     }
     let chosen = match candidates.len() {
@@ -697,6 +764,18 @@ fn unzip_to(file: &mut impl Read, to: &Path) -> Result<Fingerprint, CopyError> {
     Ok(fingerprinter.finish())
 }
 
+/// A zip holding each of `files`, a name and its contents, for tests.
+#[cfg(test)]
+pub fn test_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+    for (name, contents) in files {
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file(*name, options).unwrap();
+        zip.write_all(contents).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -706,10 +785,7 @@ mod tests {
     use crate::pocket_sync::FakePocketSync;
     use crate::romm::{base_url, test_sign_in};
     use std::fs;
-    use std::io::Cursor;
     use tempfile::TempDir;
-    use zip::ZipWriter;
-    use zip::write::SimpleFileOptions;
 
     const GAME: &[u8] = b"a Game Boy game";
     const TETRIS: &str =
@@ -746,17 +822,7 @@ mod tests {
     /// A zip holding `GAME` under each of `names`.
     fn zip_of(names: &[&str]) -> Vec<u8> {
         let files: Vec<_> = names.iter().map(|name| (*name, GAME)).collect();
-        zip_with(&files)
-    }
-
-    /// A zip holding each of `files`, a name and its contents.
-    fn zip_with(files: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-        for (name, contents) in files {
-            zip.start_file(*name, SimpleFileOptions::default()).unwrap();
-            zip.write_all(contents).unwrap();
-        }
-        zip.finish().unwrap().into_inner()
+        test_zip(&files)
     }
 
     /// Tetris chosen as a zip RomM didn't list, for a platform taking `extensions`.
@@ -764,7 +830,7 @@ mod tests {
         let mut choice = test_choice("Tetris (World).zip", zip.len() as u64, None);
         let stem = "Assets/gb/common/Tetris (World)";
         choice.path = format!("{stem}.{}", extensions[0]);
-        choice.unpack = Unpack::Unlisted {
+        choice.unpack = Unpack::UnlistedByExtension {
             extensions: extensions
                 .iter()
                 .map(|extension| extension.to_string())
@@ -944,13 +1010,19 @@ mod tests {
             member(1, None),
         ] {
             let (copied, root) = copy(&zipped(&zip, listed), ZIPPED, &zip);
-            assert_eq!(copied, Err(GameError::WrongMember.into()));
+            assert_eq!(
+                copied,
+                Err(GameError::WrongMember("roms/Tetris (World).gb".into()).into())
+            );
             assert_eq!(game_on_card(&root), None);
         }
         let mut missing = member(GAME.len() as u64, None);
         missing.name = "Tetris (World).gb".into();
         let (copied, _) = copy(&zipped(&zip, missing), ZIPPED, &zip);
-        assert_eq!(copied, Err(GameError::NotInZip.into()));
+        assert_eq!(
+            copied,
+            Err(GameError::NotInZip("Tetris (World).gb".into()).into())
+        );
         let not_a_zip = b"not a zip at all";
         let choice = zipped(not_a_zip, member(GAME.len() as u64, None));
         let (copied, _) = copy(&choice, ZIPPED, not_a_zip);
@@ -959,7 +1031,7 @@ mod tests {
 
     #[test]
     fn the_file_in_a_zip_romm_didnt_list_is_named_after_the_zip() {
-        let zip = zip_with(&[("roms/tetris.gb", GAME), ("readme.txt", b"read me")]);
+        let zip = test_zip(&[("roms/tetris.gb", GAME), ("readme.txt", b"read me")]);
         let (copied, root) = copy(&unlisted(&zip, &["gb"]), ZIPPED, &zip);
         assert_eq!(game_on_card(&root), Some(GAME.to_vec()));
         let record = &copied.unwrap().files[0];
@@ -971,7 +1043,7 @@ mod tests {
 
     #[test]
     fn folders_and_the_copies_a_mac_adds_arent_files_in_an_unlisted_zip() {
-        let zip = zip_with(&[
+        let zip = test_zip(&[
             ("roms/", b""),
             ("roms/tetris.gb", GAME),
             ("__MACOSX/roms/._tetris.gb", b"Mac metadata"),
@@ -984,7 +1056,7 @@ mod tests {
 
     #[test]
     fn romms_region_order_picks_between_files_in_a_zip_it_didnt_list() {
-        let zip = zip_with(&[
+        let zip = test_zip(&[
             ("Tetris (Japan).gb", b"the Japanese game"),
             ("Tetris (USA).gb", GAME),
         ]);
@@ -1172,7 +1244,7 @@ mod tests {
     #[test]
     fn bios_files_come_out_of_one_downloaded_zip_and_only_as_the_dump_asked_for() {
         let root = card::test_card();
-        let zip = zip_with(&[
+        let zip = test_zip(&[
             ("__MACOSX/sfix.sfix", b"a Mac's copy"),
             ("sfix.sfix", b"the letters"),
             ("neogeo/000-LO.lo", b"the zooming"),
@@ -1205,10 +1277,16 @@ mod tests {
         assert_eq!(on_card("000-lo.lo").unwrap(), b"the zooming");
         fs::remove_file(root.path().join("Assets/ng/common/sfix.sfix")).unwrap();
         let wrong = copy("sfix.sfix", b"THE LETTERS");
-        assert_eq!(wrong, Err(GameError::WrongMember.into()));
+        assert!(matches!(
+            wrong,
+            Err(CopyError::Game(GameError::WrongMember(_)))
+        ));
         assert!(on_card("sfix.sfix").is_err());
         let missing = copy("uni-bios_4_0.rom", b"the BIOS");
-        assert_eq!(missing, Err(GameError::NotInZip.into()));
+        assert_eq!(
+            missing,
+            Err(GameError::NotInZip("uni-bios_4_0.rom".into()).into())
+        );
         drop(zip);
         assert_eq!(copying.staged(), Vec::<String>::new());
     }

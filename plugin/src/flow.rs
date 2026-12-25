@@ -1385,7 +1385,8 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
         unzip_unlisted,
         recorded_file,
     );
-    let mut chosen_sets = choose_neo_geo_games(&run.card, strings, &games, pocket_sync);
+    let mut chosen_sets =
+        choose_neo_geo_games(&run.card, strings, &games, unzip_unlisted, pocket_sync);
     let in_collection = games.iter().map(|game| game.id).collect();
     // Removed before anything is copied or renamed, which frees their paths.
     let removing = plan::removals(&manifest, &in_collection);
@@ -1663,10 +1664,12 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
 
 /// The files of each Neo Geo game in `games`, or why it's skipped, by the game's ID. The Neo Geo
 /// core's instance JSONs, which they're chosen by, are read from `card` only when there are any.
+/// `unzip_unlisted` is as `choose_sets` takes it.
 fn choose_neo_geo_games(
     card: &Card,
     strings: &Strings,
     games: &[Game],
+    unzip_unlisted: bool,
     pocket_sync: &mut impl PocketSync,
 ) -> HashMap<u64, Result<SetChoice, Skip>> {
     let neo_geo: Vec<&Game> = games
@@ -1678,7 +1681,7 @@ fn choose_neo_geo_games(
     }
     let instance_jsons = neo_geo_instance_jsons(card, strings, pocket_sync);
     let instance_jsons = instance_jsons.as_ref().map_err(|why| *why);
-    let chosen = choose_sets(neo_geo.iter().copied(), instance_jsons);
+    let chosen = choose_sets(neo_geo.iter().copied(), instance_jsons, unzip_unlisted);
     neo_geo.iter().map(|game| game.id).zip(chosen).collect()
 }
 
@@ -2298,6 +2301,14 @@ impl ToCopy {
             GameCopy::File { choice, .. } => std::slice::from_ref(choice.as_ref()),
             GameCopy::Set { files, .. } => files,
         }
+    }
+
+    /// How much it downloads: a zip several of its files come out of only once.
+    fn download_size(&self) -> u64 {
+        let mut counted = BTreeSet::new();
+        let choices = self.choices().iter();
+        let files = choices.filter(|choice| counted.insert(choice.file.id));
+        files.map(|choice| choice.file.size).sum()
     }
 
     /// Whether it replaces a file already on the Pocket.
@@ -3136,7 +3147,7 @@ fn adopt_set(manifest: &Manifest, game: &Game, files: &[Choice]) -> ToAdopt {
         adopted: Adopted::Set(
             files
                 .iter()
-                .map(|choice| choice.file.name.clone())
+                .map(|choice| choice.name().to_owned())
                 .collect(),
         ),
     }
@@ -3664,7 +3675,7 @@ fn copy_bios_files(
             Err(CopyError::Game(error)) => {
                 if let (
                     BiosSource::Zipped { zip, .. },
-                    GameError::NotInZip | GameError::WrongMember,
+                    GameError::NotInZip(_) | GameError::WrongMember(_),
                 ) = (source, &error)
                 {
                     let (file, system) = (zip.firmware.file_name.as_str(), zip.system.as_str());
@@ -3672,7 +3683,7 @@ fn copy_bios_files(
                     pocket_sync.log(&strings.fill(Key::NotInNeoGeoZip, &values));
                     continue;
                 }
-                let reason = copy_error_reason(strings, host, "", error);
+                let reason = copy_error_reason(strings, host, error);
                 let values = [("path", path)];
                 pocket_sync.log(&ui::with_reason(
                     strings,
@@ -3813,7 +3824,7 @@ fn copy_games(
             Ok(record) => {
                 if let GameCopy::File { choice, kind, .. } = copy {
                     // Only now is it known where a game from a zip RomM didn't list went.
-                    if let (Unpack::Unlisted { .. }, None, Some(file)) =
+                    if let (Unpack::UnlistedByExtension { .. }, None, Some(file)) =
                         (&choice.unpack, kind.over(), record.file())
                     {
                         let values = [("game", name.as_str()), ("path", file.path.as_str())];
@@ -3865,7 +3876,7 @@ fn log_copying(strings: &Strings, name: &str, copy: &GameCopy, pocket_sync: &mut
     let (choice, kind) = match copy {
         GameCopy::File { choice, kind, .. } => (choice, kind),
         GameCopy::Set { files, kind } => {
-            let names: Vec<&str> = files.iter().map(|file| file.file.name.as_str()).collect();
+            let names: Vec<&str> = files.iter().map(Choice::name).collect();
             let names = names.join(", ");
             let names = ("files", names.as_str());
             // They all go into the game's folder.
@@ -3877,9 +3888,13 @@ fn log_copying(strings: &Strings, name: &str, copy: &GameCopy, pocket_sync: &mut
             pocket_sync.write(&match kind {
                 SetCopyKind::Update => strings.fill(Key::UpdatingFiles, &[game, path, names]),
                 SetCopyKind::Repair => strings.fill(Key::RepairingFiles, &[game, path, names]),
-                SetCopyKind::Add | SetCopyKind::ReAdd => {
-                    strings.fill(Key::CopyingGame, &[game, path])
-                }
+                SetCopyKind::Add | SetCopyKind::ReAdd => match files.first() {
+                    Some(file) if file.file.is_zip() => {
+                        let zip = ("zip", file.file.name.as_str());
+                        strings.fill(Key::CopyingGameFromZip, &[game, path, zip])
+                    }
+                    _ => strings.fill(Key::CopyingGame, &[game, path]),
+                },
             });
             return;
         }
@@ -3923,8 +3938,7 @@ fn replaced(run: &Run, name: &str, old: &AssetPath, pocket_sync: &mut impl Pocke
 
 /// How much the games of `to_copy` download.
 fn total_size(to_copy: &[ToCopy]) -> u64 {
-    let files = to_copy.iter().flat_map(ToCopy::choices);
-    files.map(|choice| choice.file.size).sum()
+    to_copy.iter().map(ToCopy::download_size).sum()
 }
 
 /// How much the BIOS files of `to_copy` download. The `neogeo.zip` several come out of is
@@ -3968,20 +3982,12 @@ fn log_copy_error(
         true => Key::GameNotUpdated,
         false => Key::GameNotCopied,
     };
-    let member = match to_copy.choices() {
-        [choice] => match &choice.unpack {
-            Unpack::Listed(member) => member.name.as_str(),
-            _ => "",
-        },
-        _ => "",
-    };
-    let reason = copy_error_reason(strings, host, member, error);
+    let reason = copy_error_reason(strings, host, error);
     pocket_sync.log(&ui::with_reason(strings, key, &[("game", name)], &reason));
 }
 
-/// Why a game or BIOS file wasn't copied, for the log. `member` names the file taken from a game's
-/// zip, if any.
-fn copy_error_reason(strings: &Strings, host: &str, member: &str, error: GameError) -> String {
+/// Why a game or BIOS file wasn't copied, for the log.
+fn copy_error_reason(strings: &Strings, host: &str, error: GameError) -> String {
     match error {
         GameError::Download(error) => request_error(strings, host, error),
         GameError::FileGone => strings.get(Key::FileGoneFromRomm).into(),
@@ -3992,8 +3998,9 @@ fn copy_error_reason(strings: &Strings, host: &str, member: &str, error: GameErr
         }
         GameError::WrongHash => strings.get(Key::DownloadWrongHash).into(),
         GameError::ZipUnreadable => strings.get(Key::GameZipUnreadable).into(),
-        GameError::NotInZip => strings.fill(Key::NotInZip, &[("file", member)]),
-        GameError::WrongMember => strings.fill(Key::WrongMember, &[("file", member)]),
+        GameError::NotDarksoft => strings.get(Key::ZipNotDarksoft).into(),
+        GameError::NotInZip(file) => strings.fill(Key::NotInZip, &[("file", &file)]),
+        GameError::WrongMember(file) => strings.fill(Key::WrongMember, &[("file", &file)]),
         GameError::NoFileInZip(extensions) => {
             let extensions = platforms::dotted(&extensions);
             strings.fill(Key::NoFileInZip, &[("extensions", &extensions)])
@@ -4012,8 +4019,12 @@ fn copying_line(strings: &Strings, name: &str, choice: &Choice) -> String {
     let zip = ("zip", choice.file.name.as_str());
     match &choice.unpack {
         Unpack::No => strings.fill(Key::CopyingGame, &[game, path]),
-        Unpack::Listed(_) => strings.fill(Key::CopyingGameFromZip, &[game, path, zip]),
-        Unpack::Unlisted { .. } => strings.fill(Key::CopyingGameFromUnlistedZip, &[game, zip]),
+        Unpack::Listed(_) | Unpack::UnlistedNamed(_) => {
+            strings.fill(Key::CopyingGameFromZip, &[game, path, zip])
+        }
+        Unpack::UnlistedByExtension { .. } => {
+            strings.fill(Key::CopyingGameFromUnlistedZip, &[game, zip])
+        }
     }
 }
 
@@ -6982,19 +6993,20 @@ mod tests {
         assert!(!manifest_file(&root, "").exists());
     }
 
+    /// Turns on looking inside zips RomM didn't list the contents of, in `server.json`.
+    fn look_inside_unlisted_zips(root: &TempDir) {
+        let server = test_json::file(root, "server.json");
+        let mut file = test_json::read(&server);
+        file["unzip_unlisted_zips"] = json!(true);
+        test_json::write(&server, &file);
+    }
+
     #[test]
     fn sync_now_looks_inside_zips_romm_didnt_list_when_server_json_says_so() {
         let root = signed_in_card();
         install_core(&root, "gb", &["gb"]);
-        let server = test_json::file(&root, "server.json");
-        let mut file = test_json::read(&server);
-        file["unzip_unlisted_zips"] = json!(true);
-        test_json::write(&server, &file);
-        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        let options = zip::write::SimpleFileOptions::default();
-        zip.start_file("Tetris (World).gb", options).unwrap();
-        std::io::Write::write_all(&mut zip, TETRIS_BYTES).unwrap();
-        let zip = zip.finish().unwrap().into_inner();
+        look_inside_unlisted_zips(&root);
+        let zip = transfer::test_zip(&[("Tetris (World).gb", TETRIS_BYTES)]);
         let tetris_zip = json!({
             "id": 33, "file_name": "Tetris (World).zip", "file_size_bytes": zip.len(),
             "md5_hash": "", "category": null, "archive_members": null
@@ -7734,7 +7746,7 @@ mod tests {
             ),
             (
                 Skip::NotDarksoft,
-                "it isn't in Darksoft's format, a folder of files such as prom and crom0, the \
+                "it isn't in Darksoft's format, a folder or zip of files such as prom and crom0, the \
                  only one the Neo Geo core takes.",
             ),
             (
@@ -8176,6 +8188,158 @@ mod tests {
         assert_logged(&pocket_sync.lines, &line);
     }
 
+    /// Metal Slug 2's files zipped, in a folder, with a file the core doesn't load.
+    fn metal_slug_zip(files: &[(&str, u64, &[u8])]) -> Vec<u8> {
+        let named = |name: &str| format!("mslug2/{name}");
+        let files: Vec<_> = files
+            .iter()
+            .map(|(name, _, bytes)| (named(name), *bytes))
+            .collect();
+        let mut files: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), *bytes))
+            .collect();
+        files.push(("mslug2/readme.txt", b"hello"));
+        transfer::test_zip(&files)
+    }
+
+    /// RomM with Metal Slug 2 as the zip `bytes`, whose contents it lists as `members`.
+    fn romm_listing_zipped_metal_slug(
+        bytes: &[u8],
+        members: extism_pdk::json::Value,
+    ) -> FakePocketSync {
+        // RomM's hash for a zip is over the files inside, so it's never the zip's own.
+        let file = json!({"id": 74, "file_name": "mslug2.zip", "file_size_bytes": bytes.len(),
+            "md5_hash": crate::hash::md5(&[bytes, b"inside"].concat()), "category": "game",
+            "is_top_level": true, "archive_members": members});
+        romm_with_games(
+            &json!([{"id": 40, "name": "Metal Slug 2", "platform_slug": "neogeoaes",
+            "platform_id": 42, "platform_fs_slug": "neogeomvs",
+            "is_physical": false, "missing_from_fs": false, "fs_name": "mslug2.zip",
+            "has_multiple_files": false, "files": [file]}]),
+        )
+    }
+
+    /// RomM's listing of `metal_slug_zip`.
+    fn metal_slug_members(files: &[(&str, u64, &[u8])]) -> extism_pdk::json::Value {
+        let members = files.iter().map(|(name, _, bytes)| {
+            json!({"name": format!("mslug2/{name}"), "size": bytes.len(),
+                "md5_hash": crate::hash::md5(bytes)})
+        });
+        members.collect::<Vec<_>>().into()
+    }
+
+    const MSLUG2_ZIP_URL: &str =
+        "https://romm.example.com/api/roms/40/content/mslug2.zip?file_ids=74";
+
+    #[test]
+    fn a_zipped_neo_geo_game_is_downloaded_once_updated_and_repaired() {
+        let root = card_with_neo_geo();
+        let (zip, members) = (
+            metal_slug_zip(&MSLUG2_FILES),
+            metal_slug_members(&MSLUG2_FILES),
+        );
+        let mut pocket_sync = romm_listing_zipped_metal_slug(&zip, members.clone());
+        // Answered once: asking again fails the test.
+        pocket_sync.respond("GET", MSLUG2_ZIP_URL, 206, zip.as_slice());
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
+        assert_eq!(metal_slug_folder(&root).unwrap(), ["crom0", "prom"]);
+        assert_eq!(metal_slug_file(&root, "crom0"), "the sprites");
+        let line = "Copying Metal Slug 2 (mslug2.zip) to Assets/ng/common/mslug2, unzipped from mslug2.zip…";
+        assert_logged(&pocket_sync.lines, &done(line.into()));
+        let record = metal_slug_record(&root);
+        assert_eq!(record["files"][0]["source"], "zip-member");
+        assert_eq!(record["files"][0]["romm_file_id"], 74);
+        // On the Pocket now, so nothing is downloaded.
+        let mut pocket_sync = romm_listing_zipped_metal_slug(&zip, members.clone());
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
+        assert_eq!(metal_slug_record(&root), record);
+        // Repair records what's identical to the files RomM listed, without downloading.
+        forget_games(&root);
+        let mut pocket_sync = romm_listing_zipped_metal_slug(&zip, members);
+        repair_neo_geo(&root, &mut pocket_sync);
+        assert_eq!(metal_slug_record(&root)["files"], record["files"]);
+        let (zip, members) = (
+            metal_slug_zip(&NEW_SPRITES),
+            metal_slug_members(&NEW_SPRITES),
+        );
+        let mut pocket_sync = romm_listing_zipped_metal_slug(&zip, members);
+        pocket_sync.respond("GET", MSLUG2_ZIP_URL, 206, zip.as_slice());
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
+        assert_eq!(metal_slug_file(&root, "crom0"), "better sprites");
+        // prom didn't change, so it isn't copied again.
+        let values = [
+            ("game", "Metal Slug 2 (mslug2.zip)"),
+            ("path", MSLUG2),
+            ("files", "crom0"),
+        ];
+        let line = done(english().fill(Key::UpdatingFiles, &values));
+        assert_logged(&pocket_sync.lines, &line);
+    }
+
+    #[test]
+    fn a_neo_geo_zip_whose_other_files_changed_isnt_downloaded_again() {
+        let root = card_with_neo_geo();
+        let (mut zip, members) = (
+            metal_slug_zip(&MSLUG2_FILES),
+            metal_slug_members(&MSLUG2_FILES),
+        );
+        let mut pocket_sync = romm_listing_zipped_metal_slug(&zip, members.clone());
+        pocket_sync.respond("GET", MSLUG2_ZIP_URL, 206, zip.as_slice());
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
+        let files = metal_slug_record(&root)["files"].clone();
+        // Another size and hash, as with a new readme: a download fails the test.
+        zip.push(0);
+        let mut pocket_sync = romm_listing_zipped_metal_slug(&zip, members.clone());
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
+        repair_neo_geo(&root, &mut romm_listing_zipped_metal_slug(&zip, members));
+        // Nor when RomM has the same files as a folder.
+        ends_at_menu(&root, &mut romm_listing_metal_slug(), &["Sync now"]);
+        assert_eq!(metal_slug_record(&root)["files"], files);
+    }
+
+    #[test]
+    fn a_neo_geo_zip_romm_didnt_list_is_looked_inside_when_set() {
+        let root = card_with_neo_geo();
+        let zip = metal_slug_zip(&MSLUG2_FILES);
+        let mut pocket_sync = romm_listing_zipped_metal_slug(&zip, json!(null));
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
+        assert_eq!(metal_slug_folder(&root), None);
+        look_inside_unlisted_zips(&root);
+        // One without a file the core loads leaves the card as it was, and the log names the file.
+        let lacking = metal_slug_zip(&MSLUG2_FILES[..1]);
+        let mut pocket_sync = romm_listing_zipped_metal_slug(&lacking, json!(null));
+        pocket_sync.respond("GET", MSLUG2_ZIP_URL, 206, lacking.as_slice());
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
+        assert_eq!(metal_slug_folder(&root), None);
+        let reason = english().fill(Key::NotInZip, &[("file", "crom0")]);
+        let values = [
+            ("game", "Metal Slug 2 (mslug2.zip)"),
+            ("reason", reason.as_str()),
+        ];
+        assert_logged(
+            &pocket_sync.lines,
+            &english().fill(Key::GameNotCopied, &values),
+        );
+        // Nor is a MAME zip copied.
+        let mame = metal_slug_zip(&[("241-p1.p1", 0, b"MAME's program")]);
+        let mut pocket_sync = romm_listing_zipped_metal_slug(&mame, json!(null));
+        pocket_sync.respond("GET", MSLUG2_ZIP_URL, 206, mame.as_slice());
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
+        assert_eq!(metal_slug_folder(&root), None);
+        let strings = english();
+        let reason = ("reason", strings.get(Key::ZipNotDarksoft));
+        let values = [("game", "Metal Slug 2 (mslug2.zip)"), reason];
+        assert_logged(
+            &pocket_sync.lines,
+            &strings.fill(Key::GameNotCopied, &values),
+        );
+        let mut pocket_sync = romm_listing_zipped_metal_slug(&zip, json!(null));
+        pocket_sync.respond("GET", MSLUG2_ZIP_URL, 206, zip.as_slice());
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
+        assert_eq!(metal_slug_folder(&root).unwrap(), ["crom0", "prom"]);
+    }
+
     /// Forgets every game the card at `root` records, as a first sync stopped before recording what it
     /// copied leaves it.
     fn forget_games(root: &TempDir) {
@@ -8394,11 +8558,7 @@ mod tests {
     #[test]
     fn neo_geo_bios_files_come_from_the_zip_on_the_games_system_downloaded_once() {
         let root = card_needing_neo_geo_bios();
-        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        let options = zip::write::SimpleFileOptions::default();
-        zip.start_file("sfix.sfix", options).unwrap();
-        std::io::Write::write_all(&mut zip, b"another dump").unwrap();
-        let zip = zip.finish().unwrap().into_inner();
+        let zip = transfer::test_zip(&[("sfix.sfix", b"another dump")]);
         let on_system = |id: u64, system: u64| {
             let mut file = firmware_file(id, "neogeo.zip", &zip, "a");
             file["platform_id"] = json!(system);

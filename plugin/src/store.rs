@@ -96,7 +96,7 @@ impl Backups {
         let platform = if parts.len() > 2 { parts[1] } else { "" };
         let name = parts.last().copied().unwrap_or_default();
         // The save takes the game's name without its extension.
-        let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+        let stem = crate::card::without_extension(name);
         self.folder
             .join(pocket.to_string())
             .join(folder_name(platform))

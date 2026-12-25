@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use crate::card::{self, NOT_ON_CARD};
 use crate::hash::Fingerprint;
+use crate::manifest::Source;
 use crate::platforms::{NoTarget, Platforms};
 use crate::romm::{ArchiveMember, Game, GameFile};
 
@@ -81,11 +82,14 @@ pub enum Unpack {
     No,
     /// The file RomM listed inside its zip is taken out, when the core doesn't take zips.
     Listed(ArchiveMember),
+    /// RomM didn't list what's in its zip, so once the zip is downloaded, the file with this name,
+    /// in any folder inside it, is taken out: a Neo Geo game's, whose names are known.
+    UnlistedNamed(String),
     /// RomM didn't list what's in its zip, so once the zip is downloaded, the one file in it with
     /// one of `extensions` is taken out, RomM's `region_order` picking between several. It's named
     /// after the zip: `stem` is its path without the extension, which comes from the file. The
     /// choice's path, used until then, has the first of `extensions`.
-    Unlisted {
+    UnlistedByExtension {
         extensions: Vec<String>,
         stem: String,
         region_order: Vec<String>,
@@ -117,13 +121,26 @@ impl Choice {
         Some(Fingerprint { size, md5 })
     }
 
+    /// The name it goes on the card with. A Neo Geo game's files may all come out of one RomM file.
+    pub fn name(&self) -> &str {
+        card::file_name(&self.path)
+    }
+
+    /// What the file it puts on the card is, for the manifest.
+    pub fn source(&self) -> Source {
+        match self.unpack {
+            Unpack::No => Source::File,
+            _ => Source::ZipMember,
+        }
+    }
+
     /// The same choice, going to `folder` instead: the folder a game already on the Pocket is in.
     /// A game stays there even when a core that comes first for its system was installed since,
     /// which would put it in another platform's folder now (Architecture §9.5, step 1).
     pub fn in_folder(mut self, folder: &str) -> Choice {
         let moved = |path: &str| format!("{folder}/{}", card::file_name(path));
         self.path = moved(&self.path);
-        if let Unpack::Unlisted { stem, .. } = &mut self.unpack {
+        if let Unpack::UnlistedByExtension { stem, .. } = &mut self.unpack {
             *stem = moved(stem);
         }
         self
@@ -323,7 +340,7 @@ fn choose_one(
     let unpack = match candidate.origin {
         Origin::File => Unpack::No,
         Origin::Listed(member) => Unpack::Listed(member.clone()),
-        Origin::UnlistedZip => Unpack::Unlisted {
+        Origin::UnlistedZip => Unpack::UnlistedByExtension {
             extensions: once_each(target.extensions.clone()),
             stem: stem.clone(),
             region_order: region_order.to_vec(),
@@ -368,7 +385,7 @@ pub fn base_name(name: &str) -> &str {
 /// The name file `name` gets on the card, without its extension: the characters the card can't hold
 /// replaced with `_`. `None` when nothing's left of the name.
 fn card_stem(name: &str) -> Option<String> {
-    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    let stem = card::without_extension(name);
     let stem: String = stem
         .chars()
         .map(|c| {
@@ -650,7 +667,7 @@ mod tests {
         let chosen = choose(&[metroid], &platforms(), &region_order(), true, |_| None).remove(0);
         let chosen = chosen.unwrap();
         assert_eq!(chosen.path, "Assets/gba/common/Metroid Fusion (USA).gba");
-        let unpack = Unpack::Unlisted {
+        let unpack = Unpack::UnlistedByExtension {
             extensions: vec!["gba".into()],
             stem: "Assets/gba/common/Metroid Fusion (USA)".into(),
             region_order: region_order(),
