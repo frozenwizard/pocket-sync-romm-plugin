@@ -12,7 +12,7 @@ use super::{ASSETS, CORES, Card, FileError, IoProblem, plain_name, read_json, sa
 pub const NEO_GEO_CORE: &str = "Mazamars312.NeoGeo";
 
 /// The Pocket's platform for Neo Geo games.
-const NEO_GEO_PLATFORM: &str = "ng";
+pub const NEO_GEO_PLATFORM: &str = "ng";
 
 /// One of the Neo Geo core's instance JSONs: which files it loads a game from. Its names are plain
 /// ones the card can hold, so it can't send a game's files anywhere else on the card.
@@ -61,10 +61,6 @@ pub struct InstanceJsons {
 
 impl InstanceJsons {
     /// The instance JSON of the game in `folder`, compared as the card compares names.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "choosing Neo Geo games' files uses it")
-    )]
     pub fn for_folder(&self, folder: &str) -> Option<&InstanceJson> {
         self.usable
             .iter()
@@ -123,10 +119,6 @@ impl Card {
     /// core isn't installed. The core can be uninstalled and leave them behind, so they don't show
     /// it's there. The error says why the card can't be checked for the core, or the folder can't
     /// be listed.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "choosing Neo Geo games' files uses it")
-    )]
     pub fn instance_jsons(&self) -> Result<Option<InstanceJsons>, FileError> {
         // A card that can't be read mustn't pass for one without the core.
         match fs::metadata(self.root.join(CORES).join(NEO_GEO_CORE)) {
@@ -187,6 +179,15 @@ impl Card {
             }
         }
         Ok(Some(found))
+    }
+}
+
+/// `usable` as the Neo Geo core's instance JSONs.
+#[cfg(test)]
+pub fn test_instance_jsons(usable: Vec<InstanceJson>) -> InstanceJsons {
+    InstanceJsons {
+        usable,
+        rejected: Vec::new(),
     }
 }
 

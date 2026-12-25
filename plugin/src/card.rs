@@ -19,6 +19,11 @@ mod cores;
 mod neo_geo;
 
 pub use cores::{BiosFile, Core, Extensions, UnreadableCore};
+#[cfg(test)]
+pub use neo_geo::{InstanceJson, test_instance_jsons};
+pub use neo_geo::{
+    InstanceJsonProblem, InstanceJsons, NEO_GEO_CORE, NEO_GEO_PLATFORM, RejectedInstanceJson,
+};
 
 /// The folder the Pocket's cores write saves to, mirroring `Assets/`.
 const SAVES: &str = "Saves";
