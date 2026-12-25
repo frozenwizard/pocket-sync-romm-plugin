@@ -2,9 +2,10 @@
 //! of RomM's firmware files each one is. See Architecture.md, section 9.5, and
 //! docs/research/pocket-cores.md.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::card::{BiosFile, FileError};
+use crate::card::{BiosFile, FileError, NEO_GEO_PLATFORM};
+use crate::hash::Fingerprint;
 use crate::manifest::Manifest;
 use crate::plan::OnCard;
 use crate::platforms;
@@ -46,7 +47,37 @@ const KNOWN: &[(&str, &str, &[&str])] = &[
     // jotego's cores: made with the MRA tool, but each is the plain BIOS dump.
     ("jtngp", "ngp.rom", &[NGP_BIOS]),
     ("jtngpc", "ngpc.rom", &[NGPC_BIOS]),
+    (
+        NEO_GEO_PLATFORM,
+        "uni-bios_4_0.rom",
+        &["938a0bda7d9a357240718c2cec319878d36b8f72"],
+    ),
+    (
+        NEO_GEO_PLATFORM,
+        "000-lo.lo",
+        &["5992277debadeb64d1c1c64b0a92d9293eaf7e4a"],
+    ),
+    (
+        NEO_GEO_PLATFORM,
+        "sfix.sfix",
+        &["fd4a618cdcdbf849374f0a50dd8efe9dbab706c3"],
+    ),
 ];
+
+/// MAME's zip of the Neo Geo's BIOS files, usually the only place RomM has them. RomM doesn't list
+/// what's in it (docs/research/neo-geo.md).
+const NEO_GEO_ZIP: &str = "neogeo.zip";
+
+/// The Neo Geo's BIOS files in `NEO_GEO_ZIP`, by name, with the MD5 of the dump the core takes: the
+/// same dumps as in `KNOWN`. MD5 is what the plugin computes of a file as it unzips it.
+const IN_NEO_GEO_ZIP: &[(&str, &str)] = &[
+    ("uni-bios_4_0.rom", "4f0aeda8d2d145f596826b62d563c4ef"),
+    ("000-lo.lo", "fc7599f3f871578fe9a0453662d1c966"),
+    ("sfix.sfix", "aa2b5d0eae4158ffc0d7d63481c7830b"),
+];
+
+/// The size of each file in `IN_NEO_GEO_ZIP`.
+const NEO_GEO_BIOS_SIZE: u64 = 131_072;
 
 /// What to do with a BIOS file the Pocket's games need.
 #[derive(Debug, PartialEq)]
@@ -130,6 +161,31 @@ fn known_dumps(bios: &BiosFile) -> Option<&'static [&'static str]> {
             *platform == bios.platform && name.eq_ignore_ascii_case(&bios.name)
         })
         .map(|(_, _, dumps)| *dumps)
+}
+
+/// The dump of BIOS file `bios` that MAME's `neogeo.zip` holds, when it's one of the Neo Geo's.
+pub fn in_neo_geo_zip(bios: &BiosFile) -> Option<Fingerprint> {
+    let mut dumps = IN_NEO_GEO_ZIP.iter();
+    let (_, md5) = dumps
+        .find(|(name, _)| name.eq_ignore_ascii_case(&bios.name))
+        .filter(|_| bios.platform == NEO_GEO_PLATFORM)?;
+    Some(Fingerprint {
+        size: NEO_GEO_BIOS_SIZE,
+        md5: (*md5).into(),
+    })
+}
+
+/// The `neogeo.zip` in `firmware` on one of `systems`, the RomM systems the Pocket's Neo Geo games
+/// are on, by RomM's ID: the one on the system with the lowest ID, of several.
+pub fn neo_geo_zip<'a>(
+    firmware: &'a [Firmware],
+    systems: &BTreeMap<u64, String>,
+) -> Option<&'a Firmware> {
+    firmware
+        .iter()
+        .filter(|file| !file.missing_from_fs && systems.contains_key(&file.platform_id))
+        .filter(|file| file.file_name.eq_ignore_ascii_case(NEO_GEO_ZIP))
+        .min_by_key(|file| (file.platform_id, file.id))
 }
 
 /// RomM's firmware file that BIOS file `bios` is, of `firmware`. A BIOS file the plugin knows is
@@ -408,5 +464,38 @@ mod tests {
                 assert!(dump.len() == 40 && hex, "{platform}/{name}: {dump}");
             }
         }
+    }
+
+    #[test]
+    fn each_neo_geo_bios_file_in_the_zip_is_known() {
+        for (name, md5) in IN_NEO_GEO_ZIP {
+            let bios = bios(NEO_GEO_PLATFORM, name);
+            assert!(is_known(&bios), "{name}");
+            assert_eq!(in_neo_geo_zip(&bios).unwrap().md5, *md5);
+        }
+        assert_eq!(in_neo_geo_zip(&bios("gb", "dmg_bios.bin")), None);
+    }
+
+    #[test]
+    fn the_neo_geo_zip_is_the_one_on_the_games_system() {
+        let gone = Firmware {
+            missing_from_fs: true,
+            ..firmware(1, 41, "neogeo.zip", "a")
+        };
+        // 11 is another system, such as arcade.
+        let all = [
+            gone,
+            firmware(2, 11, "neogeo.zip", "a"),
+            firmware(3, 42, "neogeo.zip", "a"),
+            firmware(4, 41, "NeoGeo.zip", "a"),
+            firmware(5, 41, "other.zip", "a"),
+        ];
+        let on = |ids: &[u64]| {
+            let systems = ids.iter().map(|id| (*id, String::new())).collect();
+            neo_geo_zip(&all, &systems).map(|zip| zip.id)
+        };
+        assert_eq!(on(&[42]), Some(3));
+        assert_eq!(on(&[42, 41]), Some(4));
+        assert_eq!(on(&[43]), None);
     }
 }

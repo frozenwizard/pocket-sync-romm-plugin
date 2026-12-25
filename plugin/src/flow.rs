@@ -2,6 +2,7 @@
 //! See Architecture.md, section 12.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::rc::Rc;
 use std::time::Duration;
 
 use crate::bios::{self, NotFound};
@@ -13,7 +14,7 @@ use crate::card::{
 use crate::choose::neo_geo::{NoInstanceJsons, SetChoice, choose_sets};
 use crate::choose::{self, Choice, ROMM_REGION_ORDER, Skip, Unpack};
 use crate::clock;
-use crate::hash::same_md5;
+use crate::hash::{Fingerprint, same_md5};
 use crate::manifest::{
     self, BiosRecord, DeviceMatch, FileRecord, GameRecord, Manifest, SaveMoved, SaveRecord,
 };
@@ -1407,6 +1408,9 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
     // The platforms of the games on the Pocket once this sync is done, whose BIOS files it needs.
     // Games it removes don't count (Architecture §9.5, step 1).
     let mut games_platforms = BTreeSet::new();
+    // The RomM systems of the Neo Geo games among them, by RomM's ID, each with its folder's name:
+    // their BIOS files may come from the `neogeo.zip` there.
+    let mut neo_geo_systems = BTreeMap::new();
     for (game, chosen) in games.into_iter().zip(chosen) {
         if let Some(chosen_set) = chosen_sets.remove(&game.id) {
             let choice = match chosen_set {
@@ -1417,6 +1421,8 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
                 }
             };
             let (id, records) = (game.id, &mut manifest);
+            let folder = game.platform_fs_slug.as_ref().unwrap_or(&game.system);
+            let system = game.platform_id.map(|id| (id, folder.clone()));
             let planned = plan_neo_geo_game(
                 strings,
                 game,
@@ -1435,6 +1441,7 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
                 SetPlanned::Skipped => {}
             }
             games_platforms.insert(NEO_GEO_PLATFORM.to_string());
+            neo_geo_systems.extend(system);
             continue;
         }
         let choice = match chosen {
@@ -1557,8 +1564,15 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
     let bios = match copy_bios {
         true => {
             let needed = bios::needed(&bios_files, &games_platforms);
-            let matched =
-                match_bios_files(run, &copying, &manifest, &needed, &card_files, pocket_sync);
+            let matched = match_bios_files(
+                run,
+                &copying,
+                &manifest,
+                &needed,
+                &neo_geo_systems,
+                &card_files,
+                pocket_sync,
+            );
             match matched {
                 Ok(matched) => matched,
                 Err(end) => return end,
@@ -2356,11 +2370,57 @@ struct ToAdopt {
     replacing: Option<AssetPath>,
 }
 
-/// A BIOS file to copy onto the Pocket, from RomM's firmware file `firmware`, as `kind` says.
+/// A BIOS file to copy onto the Pocket from `source`, as `kind` says.
 struct BiosToCopy {
     bios: BiosFile,
     kind: BiosCopy,
+    source: BiosSource,
+}
+
+/// Where in RomM's firmware a BIOS file is.
+enum BiosSource {
+    /// This file, as it is.
+    File(Firmware),
+    /// In `zip`, which every BIOS file from it shares, as `dump`.
+    Zipped {
+        zip: Rc<NeoGeoZip>,
+        dump: Fingerprint,
+    },
+}
+
+/// The `neogeo.zip` the Neo Geo's BIOS files come out of.
+struct NeoGeoZip {
     firmware: Firmware,
+    /// The folder name of the RomM system it's on, for the log.
+    system: String,
+}
+
+impl BiosSource {
+    /// The RomM file it's in.
+    fn firmware(&self) -> &Firmware {
+        match self {
+            BiosSource::File(firmware) => firmware,
+            BiosSource::Zipped { zip, .. } => &zip.firmware,
+        }
+    }
+
+    /// The size and MD5 the BIOS file has. `None` when RomM has no MD5 for it.
+    fn fingerprint(&self) -> Option<Fingerprint> {
+        match self {
+            BiosSource::File(firmware) => firmware.fingerprint(),
+            BiosSource::Zipped { dump, .. } => Some(dump.clone()),
+        }
+    }
+
+    /// What the log calls it for BIOS file `bios`: RomM's name for its file, or
+    /// `neogeo.zip/sfix.sfix` for one in the zip.
+    fn name(&self, bios: &BiosFile) -> String {
+        let file_name = &self.firmware().file_name;
+        match self {
+            BiosSource::File(_) => file_name.clone(),
+            BiosSource::Zipped { .. } => format!("{file_name}/{}", bios.name),
+        }
+    }
 }
 
 /// How a BIOS file is copied onto the Pocket.
@@ -3229,12 +3289,15 @@ struct Copying<'a> {
 /// doesn't record, to adopt those identical to RomM's. RomM's firmware is read only when one of
 /// these needs it, and its systems only when one of those has to be matched by name. The error is
 /// the question Sync now ends with, when RomM stops accepting the sign-in; when RomM's firmware
-/// can't be read otherwise, no BIOS files are copied, and the games are.
+/// can't be read otherwise, no BIOS files are copied, and the games are. A Neo Geo BIOS file RomM
+/// has no copy of comes out of the `neogeo.zip` on one of `neo_geo_systems`, the RomM systems the
+/// Pocket's Neo Geo games are on.
 fn match_bios_files(
     run: &Run,
     copying: &Copying,
     manifest: &Manifest,
     needed: &[&BiosFile],
+    neo_geo_systems: &BTreeMap<u64, String>,
     card: &CardFiles,
     pocket_sync: &mut impl PocketSync,
 ) -> Result<BiosPlanned, PluginMessage> {
@@ -3324,7 +3387,14 @@ fn match_bios_files(
         },
     };
     let no_systems = HashMap::new();
+    let neo_geo_zip = bios::neo_geo_zip(&firmware, neo_geo_systems).map(|zip| {
+        Rc::new(NeoGeoZip {
+            firmware: zip.clone(),
+            system: neo_geo_systems[&zip.platform_id].clone(),
+        })
+    });
     let mut not_in_romm = Vec::new();
+    let mut no_neo_geo_zip = Vec::new();
     let mut planned = BiosPlanned::default();
     for (bios, kind) in to_match {
         let path = bios.path.as_str();
@@ -3333,21 +3403,28 @@ fn match_bios_files(
             continue;
         }
         let systems = systems.as_ref().unwrap_or(&no_systems);
-        let found = bios::find(bios, &firmware, systems);
+        let is_neo_geo = bios::in_neo_geo_zip(bios).is_some();
+        let found = bios_source(bios, &firmware, systems, neo_geo_zip.as_ref());
         // A file the manifest doesn't record, which RomM has no copy of, is left as Sync now
         // leaves it.
         if found.is_err() && matches!(kind, ToMatch::Unrecorded) {
             continue;
         }
-        let file = match found {
-            Ok(file) => file,
+        let source = match found {
+            Ok(source) => source,
             Err(NotFound::NotInRomm) => {
-                not_in_romm.push(path);
+                match is_neo_geo {
+                    true => no_neo_geo_zip.push(path),
+                    false => not_in_romm.push(path),
+                }
                 continue;
             }
             Err(NotFound::NotKnown(names)) => {
                 let values = [("path", path), ("files", &names.join(", "))];
                 pocket_sync.log(&strings.fill(Key::BiosNotKnown, &values));
+                if is_neo_geo {
+                    no_neo_geo_zip.push(path);
+                }
                 continue;
             }
             Err(NotFound::Several(names)) => {
@@ -3356,15 +3433,17 @@ fn match_bios_files(
                 continue;
             }
         };
-        let values = [("path", path), ("file", file.file_name.as_str())];
+        let expected = source.fingerprint();
+        let romm_name = source.name(bios);
+        let values = [("path", path), ("file", romm_name.as_str())];
         // Whether the file at its path is identical to RomM's, which is then recorded as it is.
-        let identical = match (&kind, file.fingerprint()) {
+        let identical = match (&kind, &expected) {
             (ToMatch::Copy(_), _) | (ToMatch::Damaged(_), None) => false,
             (ToMatch::Unrecorded, None) => {
                 pocket_sync.log(&strings.fill(Key::BiosNoHash, &values));
                 continue;
             }
-            (_, Some(romms)) => match card.holds(path, &romms) {
+            (_, Some(expected)) => match card.holds(path, expected) {
                 Ok(identical) => identical,
                 Err(error) => {
                     let values = [("path", path)];
@@ -3374,7 +3453,8 @@ fn match_bios_files(
             },
         };
         if identical {
-            if let Some(record) = transfer::adopted_bios_file(file) {
+            if let Some(expected) = expected {
+                let record = transfer::bios_record(source.firmware(), expected);
                 let path = path.to_string();
                 planned.adopts.push(BiosToAdopt { path, record });
             }
@@ -3391,8 +3471,14 @@ fn match_bios_files(
         planned.to_copy.push(BiosToCopy {
             bios: bios.clone(),
             kind,
-            firmware: file.clone(),
+            source,
         });
+    }
+    if !no_neo_geo_zip.is_empty() {
+        let paths = no_neo_geo_zip.join(", ");
+        let system = neo_geo_systems.values().next().map_or("", String::as_str);
+        let values = [("paths", paths.as_str()), ("system", system)];
+        pocket_sync.log(&strings.fill(Key::NoNeoGeoZip, &values));
     }
     if !not_in_romm.is_empty() {
         let paths = not_in_romm.join(", ");
@@ -3404,6 +3490,27 @@ fn match_bios_files(
         pocket_sync.log(&strings.fill(Key::BiosToCopy, &[("count", &count), ("size", &size)]));
     }
     Ok(planned)
+}
+
+/// Where in `firmware`, RomM's, BIOS file `bios` is: the file `bios::find` gives, or else, for one of
+/// the Neo Geo's, `zip`.
+fn bios_source(
+    bios: &BiosFile,
+    firmware: &[Firmware],
+    systems: &HashMap<u64, String>,
+    zip: Option<&Rc<NeoGeoZip>>,
+) -> Result<BiosSource, NotFound> {
+    let missing = match bios::find(bios, firmware, systems) {
+        Ok(file) => return Ok(BiosSource::File(file.clone())),
+        Err(missing) => missing,
+    };
+    match (zip, bios::in_neo_geo_zip(bios)) {
+        (Some(zip), Some(dump)) => {
+            let zip = Rc::clone(zip);
+            Ok(BiosSource::Zipped { zip, dump })
+        }
+        _ => Err(missing),
+    }
 }
 
 /// Copies each BIOS file of `to_copy` from RomM's firmware at `host` with `copier`, and records it
@@ -3423,16 +3530,21 @@ fn copy_bios_files(
     }
     let strings = &run.strings;
     let mut copied = 0;
+    // The `neogeo.zip` they come out of, once it's downloaded for the first of them, or why it
+    // couldn't be: it's asked for once.
+    let mut downloaded = None;
+    let mut not_downloaded: Option<String> = None;
     // The question the sync ends with, once the summary is logged.
     let mut end = None;
-    for BiosToCopy {
-        bios,
-        kind,
-        firmware: file,
-    } in to_copy
-    {
+    for BiosToCopy { bios, kind, source } in to_copy {
         let path = bios.path.as_str();
-        let values = [("path", path), ("file", &file.file_name)];
+        if let (BiosSource::Zipped { .. }, Some(reason)) = (source, &not_downloaded) {
+            let key = Key::BiosNotCopied;
+            pocket_sync.log(&ui::with_reason(strings, key, &[("path", path)], reason));
+            continue;
+        }
+        let romm_name = source.name(bios);
+        let values = [("path", path), ("file", romm_name.as_str())];
         let over = match kind {
             BiosCopy::Add => None,
             BiosCopy::ReAdd => {
@@ -3448,7 +3560,21 @@ fn copy_bios_files(
         if over.is_none() {
             pocket_sync.write(&strings.fill(Key::CopyingBios, &values));
         }
-        let copied_file = transfer::copy_bios_file(pocket_sync, copier, bios, file, over);
+        let copied_file = match source {
+            BiosSource::File(file) => {
+                transfer::copy_bios_file(pocket_sync, copier, bios, file, over)
+            }
+            BiosSource::Zipped { zip, dump } => {
+                let ready = match downloaded.take() {
+                    Some(ready) => Ok(ready),
+                    None => transfer::download_bios_zip(pocket_sync, copier, &zip.firmware),
+                };
+                ready.and_then(|ready| {
+                    let ready = downloaded.insert(ready);
+                    transfer::copy_zipped_bios_file(copier, ready, bios, dump, over)
+                })
+            }
+        };
         end_line(strings, copied_file.is_ok(), pocket_sync);
         match copied_file {
             Ok(record) => {
@@ -3456,6 +3582,16 @@ fn copy_bios_files(
                 copied += 1;
             }
             Err(CopyError::Game(error)) => {
+                if let (
+                    BiosSource::Zipped { zip, .. },
+                    GameError::NotInZip | GameError::WrongMember,
+                ) = (source, &error)
+                {
+                    let (file, system) = (zip.firmware.file_name.as_str(), zip.system.as_str());
+                    let values = [("path", path), ("file", file), ("system", system)];
+                    pocket_sync.log(&strings.fill(Key::NotInNeoGeoZip, &values));
+                    continue;
+                }
                 let reason = copy_error_reason(strings, host, "", error);
                 let values = [("path", path)];
                 pocket_sync.log(&ui::with_reason(
@@ -3464,6 +3600,9 @@ fn copy_bios_files(
                     &values,
                     &reason,
                 ));
+                if matches!(source, BiosSource::Zipped { .. }) && downloaded.is_none() {
+                    not_downloaded = Some(reason);
+                }
             }
             Err(CopyError::Stop(stop)) => {
                 match stop_reason(strings, stop) {
@@ -3705,11 +3844,14 @@ fn total_size(to_copy: &[ToCopy]) -> u64 {
     files.map(|choice| choice.file.size).sum()
 }
 
-/// How much the BIOS files of `to_copy` download.
+/// How much the BIOS files of `to_copy` download. The `neogeo.zip` several come out of is
+/// downloaded once.
 fn bios_size(to_copy: &[BiosToCopy]) -> u64 {
-    to_copy
-        .iter()
-        .map(|to_copy| to_copy.firmware.file_size_bytes)
+    let zipped = |to_copy: &&BiosToCopy| matches!(to_copy.source, BiosSource::Zipped { .. });
+    let whole = to_copy.iter().filter(|to_copy| !zipped(to_copy));
+    whole
+        .chain(to_copy.iter().find(zipped))
+        .map(|to_copy| to_copy.source.firmware().file_size_bytes)
         .sum()
 }
 
@@ -7472,6 +7614,8 @@ mod tests {
             system: "gb".into(),
             is_physical: false,
             missing_from_fs: false,
+            platform_id: None,
+            platform_fs_slug: None,
             fs_name: None,
             has_multiple_files: false,
             files: vec![],
@@ -7490,6 +7634,8 @@ mod tests {
             system: "neogeoaes".into(),
             is_physical: false,
             missing_from_fs: false,
+            platform_id: None,
+            platform_fs_slug: None,
             fs_name: Some("2020bba".into()),
             has_multiple_files: true,
             files: vec![],
@@ -7618,6 +7764,7 @@ mod tests {
             .collect();
         romm_with_games(
             &json!([{"id": 40, "name": "Metal Slug 2", "platform_slug": "neogeoaes",
+            "platform_id": 42, "platform_fs_slug": "neogeomvs",
             "is_physical": false, "missing_from_fs": false, "fs_name": folder,
             "has_multiple_files": true, "files": files}]),
         )
@@ -7939,6 +8086,115 @@ mod tests {
         let values = [("game", "Metal Slug 2 (mslug2a)"), ("path", path)];
         let line = english().fill(Key::FolderRenameBlocked, &values);
         assert_logged(&pocket_sync.lines, &line);
+    }
+
+    /// `card_with_metal_slug`, whose core needs two of the Neo Geo's BIOS files.
+    fn card_needing_neo_geo_bios() -> TempDir {
+        let root = card_with_metal_slug();
+        let core = root.path().join("Cores/Mazamars312.NeoGeo");
+        let metadata = json!({"core": {"metadata": {"platform_ids": ["ng"]}}});
+        test_json::write(&core.join("core.json"), &metadata);
+        let slots = ["uni-bios_4_0.rom", "sfix.sfix"]
+            .map(|name| json!({"name": "BIOS", "filename": name, "parameters": 0}));
+        let data = json!({"data": {"data_slots": slots}});
+        test_json::write(&core.join("data.json"), &data);
+        root
+    }
+
+    #[test]
+    fn neo_geo_bios_files_come_from_the_zip_on_the_games_system_downloaded_once() {
+        let root = card_needing_neo_geo_bios();
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("sfix.sfix", options).unwrap();
+        std::io::Write::write_all(&mut zip, b"another dump").unwrap();
+        let zip = zip.finish().unwrap().into_inner();
+        let on_system = |id: u64, system: u64| {
+            let mut file = firmware_file(id, "neogeo.zip", &zip, "a");
+            file["platform_id"] = json!(system);
+            file
+        };
+        // The one under system 11, such as arcade, isn't looked at.
+        let firmware = json!([on_system(20, 11), on_system(21, 42)]);
+        let mut pocket_sync = romm_listing_metal_slug();
+        pocket_sync.respond("GET", FIRMWARE, 200, firmware.to_string());
+        // Answered once: asking again fails the test.
+        let url = "https://romm.example.com/api/firmware/21/content/neogeo.zip";
+        pocket_sync.respond("GET", url, 206, zip);
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
+        for (name, source) in [
+            ("uni-bios_4_0.rom", "neogeo.zip/uni-bios_4_0.rom"),
+            ("sfix.sfix", "neogeo.zip/sfix.sfix"),
+        ] {
+            let path = format!("Assets/ng/common/{name}");
+            let copying = [("path", path.as_str()), ("file", source)];
+            let line = failed(english().fill(Key::CopyingBios, &copying));
+            assert_logged(&pocket_sync.lines, &line);
+            // This zip has neither dump the core takes.
+            let (file, system) = (("file", "neogeo.zip"), ("system", "neogeomvs"));
+            let values = [("path", path.as_str()), file, system];
+            assert_logged(
+                &pocket_sync.lines,
+                &english().fill(Key::NotInNeoGeoZip, &values),
+            );
+            assert!(!root.path().join(path).exists());
+        }
+        assert_logged(&pocket_sync.lines, &bios_copied("0", "2"));
+    }
+
+    #[test]
+    fn a_neo_geo_zip_that_cant_be_downloaded_is_asked_for_once() {
+        let root = card_needing_neo_geo_bios();
+        let mut zip = firmware_file(21, "neogeo.zip", b"a zip", "a");
+        zip["platform_id"] = json!(42);
+        let mut pocket_sync = romm_listing_metal_slug();
+        pocket_sync.respond("GET", FIRMWARE, 200, json!([zip]).to_string());
+        // Not the file RomM listed. Answered once: asking again fails the test.
+        let url = "https://romm.example.com/api/firmware/21/content/neogeo.zip";
+        pocket_sync.respond("GET", url, 206, "A ZIP");
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
+        let reason = english().get(Key::DownloadWrongHash).to_string();
+        for name in ["uni-bios_4_0.rom", "sfix.sfix"] {
+            let path = format!("Assets/ng/common/{name}");
+            let values = [("path", path.as_str()), ("reason", reason.as_str())];
+            assert_logged(
+                &pocket_sync.lines,
+                &english().fill(Key::BiosNotCopied, &values),
+            );
+        }
+    }
+
+    #[test]
+    fn a_neo_geo_bios_file_romm_has_another_dump_of_needs_the_zip_too() {
+        let root = card_needing_neo_geo_bios();
+        put_file(&root, "Assets/ng/common/uni-bios_4_0.rom", b"the user's");
+        let other = json!([firmware_file(22, "sfix.sfix", b"another dump", "a")]);
+        let mut pocket_sync = romm_listing_metal_slug();
+        pocket_sync.respond("GET", FIRMWARE, 200, other.to_string());
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
+        let path = "Assets/ng/common/sfix.sfix";
+        let not_known =
+            english().fill(Key::BiosNotKnown, &[("path", path), ("files", "sfix.sfix")]);
+        assert_logged(&pocket_sync.lines, &not_known);
+        let values = [("paths", path), ("system", "neogeomvs")];
+        assert_logged(
+            &pocket_sync.lines,
+            &english().fill(Key::NoNeoGeoZip, &values),
+        );
+    }
+
+    #[test]
+    fn without_a_neo_geo_zip_the_log_says_where_to_upload_it() {
+        let root = card_needing_neo_geo_bios();
+        let mut pocket_sync = romm_listing_metal_slug();
+        pocket_sync.respond("GET", FIRMWARE, 200, "[]");
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
+        let paths = "Assets/ng/common/uni-bios_4_0.rom, Assets/ng/common/sfix.sfix";
+        let values = [("paths", paths), ("system", "neogeomvs")];
+        assert_logged(
+            &pocket_sync.lines,
+            &english().fill(Key::NoNeoGeoZip, &values),
+        );
     }
 
     #[test]

@@ -151,6 +151,8 @@ mod tests {
             system: "neogeoaes".into(),
             is_physical: false,
             missing_from_fs: false,
+            platform_id: None,
+            platform_fs_slug: None,
             fs_name: Some(fs_name.into()),
             has_multiple_files: true,
             files: (1..).zip(files).map(|(id, name)| file(id, name)).collect(),

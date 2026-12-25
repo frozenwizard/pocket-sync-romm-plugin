@@ -573,6 +573,8 @@ mod tests {
             system: system.into(),
             is_physical: false,
             missing_from_fs: false,
+            platform_id: None,
+            platform_fs_slug: None,
             fs_name: None,
             has_multiple_files: false,
             files,
