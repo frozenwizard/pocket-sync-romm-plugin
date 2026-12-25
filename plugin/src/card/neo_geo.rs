@@ -6,7 +6,9 @@ use std::io::ErrorKind;
 
 use serde::Deserialize;
 
-use super::{ASSETS, CORES, Card, FileError, IoProblem, plain_name, read_json, same_path};
+use super::{
+    ASSETS, CORES, Card, FileError, IoProblem, in_assets, plain_name, read_json, same_path,
+};
 
 /// The one Neo Geo core the plugin supports, by its folder in `Cores/`.
 pub const NEO_GEO_CORE: &str = "Mazamars312.NeoGeo";
@@ -188,6 +190,27 @@ pub fn test_instance_jsons(usable: Vec<InstanceJson>) -> InstanceJsons {
     InstanceJsons {
         usable,
         rejected: Vec::new(),
+    }
+}
+
+/// The folder holding the Neo Geo games' own folders, from the card's root.
+pub const SETS_FOLDER: &str = "Assets/ng/common/";
+
+impl Card {
+    /// Deletes the folder of the Neo Geo game one of whose managed files was at `path`, when that
+    /// file's going left it empty (Architecture §9.6, step 5). A folder holding anything else
+    /// stays, as does any that isn't a game's own in `Assets/ng/common/`. One that can't be deleted
+    /// stays too: an empty folder does no harm.
+    pub fn delete_empty_set_folder(&self, path: &str) {
+        let folder = path.rsplit_once('/').map(|(folder, _)| folder);
+        let set = folder.and_then(|folder| folder.strip_prefix(SETS_FOLDER));
+        if let (Some(folder), Some(set)) = (folder, set)
+            && in_assets(path)
+            && !set.contains('/')
+        {
+            // Never deletes a folder that isn't empty.
+            let _ = fs::remove_dir(self.root.join(folder));
+        }
     }
 }
 

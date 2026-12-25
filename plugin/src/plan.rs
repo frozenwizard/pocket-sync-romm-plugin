@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 
 use crate::card::{self, AssetPath, FileError};
+use crate::choose::neo_geo::SetChoice;
 use crate::choose::{Choice, Unpack};
 use crate::hash::{Fingerprint, same_md5};
 use crate::manifest::{FileRecord, GameRecord, Manifest};
@@ -55,6 +56,23 @@ pub enum Plan {
     NoHash,
     /// Repair: leave it as it is, the file at this path can't be read back to check it.
     NotReadBack(String, FileError),
+}
+
+/// What to do with a chosen Neo Geo game, planned as one (Architecture §9.6, step 5).
+#[derive(Debug, PartialEq)]
+pub enum SetPlan {
+    /// Copy all its files: it isn't on the Pocket yet.
+    Add,
+    /// Copy these files again, each to its recorded path: they're gone from the card.
+    ReAdd(Vec<Choice>),
+    /// Nothing: its files are on the Pocket.
+    OnPocket,
+    /// Skip it: something the plugin didn't put there is already at this path, one of its files'.
+    InTheWay(String),
+    /// Skip it: the plugin put this game, which stays on the Pocket, at one of its files' paths.
+    SamePath(u64),
+    /// Leave it: the manifest records one of its files at this path, outside `Assets/`.
+    NotInAssets(String),
 }
 
 /// What planning learns about the card's files.
@@ -337,6 +355,53 @@ fn extension(path: &str) -> Option<&str> {
     path.rsplit_once('.')
         .map(|(_, extension)| extension)
         .filter(|extension| !extension.contains('/'))
+}
+
+/// What to do with Neo Geo game `game_id`, chosen as `choice`, given what `plan` is given. A game on
+/// the Pocket stays in its recorded folder. A file of it that's gone from the card, and that the
+/// core no longer loads, isn't copied again.
+pub fn plan_set(
+    game_id: u64,
+    choice: &SetChoice,
+    manifest: &Manifest,
+    removing: &BTreeSet<u64>,
+    card: &impl OnCard,
+) -> SetPlan {
+    let files = match manifest.game(game_id) {
+        Some(record) => {
+            let outside = |file: &&FileRecord| !card::in_assets(&file.path);
+            if let Some(file) = record.files.iter().find(outside) {
+                return SetPlan::NotInAssets(file.path.clone());
+            }
+            let gone = record.files.iter().filter(|file| !card.has(&file.path));
+            let again: Vec<Choice> = gone
+                .filter_map(|gone| {
+                    let name = card::file_name(&gone.path);
+                    let mut files = choice.files.iter();
+                    let file =
+                        files.find(|file| card::same_path(card::file_name(&file.path), name))?;
+                    let path = gone.path.clone();
+                    Some(Choice {
+                        path,
+                        ..file.clone()
+                    })
+                })
+                .collect();
+            if again.is_empty() {
+                return SetPlan::OnPocket;
+            }
+            Some(again)
+        }
+        None => None,
+    };
+    for file in files.as_ref().unwrap_or(&choice.files) {
+        match taken(game_id, &file.path, manifest, removing, card) {
+            Some(Plan::SamePath(other)) => return SetPlan::SamePath(other),
+            Some(_) => return SetPlan::InTheWay(file.path.clone()),
+            None => {}
+        }
+    }
+    files.map_or(SetPlan::Add, SetPlan::ReAdd)
 }
 
 /// Why nothing of game `game_id` can go at `path`: a game that stays on the Pocket holds it, or

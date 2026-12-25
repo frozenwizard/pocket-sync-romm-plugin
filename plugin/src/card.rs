@@ -23,6 +23,7 @@ pub use cores::{BiosFile, Core, Extensions, UnreadableCore};
 pub use neo_geo::{InstanceJson, test_instance_jsons};
 pub use neo_geo::{
     InstanceJsonProblem, InstanceJsons, NEO_GEO_CORE, NEO_GEO_PLATFORM, RejectedInstanceJson,
+    SETS_FOLDER,
 };
 
 /// The folder the Pocket's cores write saves to, mirroring `Assets/`.
@@ -595,7 +596,8 @@ impl Card {
     }
 
     /// Deletes the managed game or BIOS file at `path`, from the card's root: the path the manifest
-    /// records it at (Architecture §7.3). It isn't read first. A path outside `Assets/` is left
+    /// records it at (Architecture §7.3), or where this sync just wrote it, when the rest of its
+    /// game couldn't be written (§9.6, step 6). It isn't read first. A path outside `Assets/` is left
     /// alone. The error says why it can't be deleted.
     pub fn delete_managed(&self, path: &str) -> Result<Deletion, FileError> {
         if !in_assets(path) {
@@ -808,6 +810,11 @@ fn plain_name(name: &str) -> bool {
         && !name
             .chars()
             .any(|c| c.is_control() || NOT_ON_CARD.contains(&c))
+}
+
+/// The name of the file at `path`, without its folder.
+pub fn file_name(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, name)| name)
 }
 
 /// Whether paths `a` and `b` name the same file on the card. FAT32 and exFAT don't tell capitals

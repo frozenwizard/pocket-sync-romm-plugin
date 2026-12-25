@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use super::{Choice, RommFile, Skip, Unpack};
-use crate::card::{InstanceJsons, NEO_GEO_PLATFORM, same_path};
+use crate::card::{InstanceJsons, NEO_GEO_PLATFORM, SETS_FOLDER, same_path};
 use crate::romm::Game;
 
 /// A Darksoft set's files, chosen to go on the Pocket.
@@ -37,12 +37,7 @@ impl From<NoInstanceJsons> for Skip {
 
 /// Each of `games`' files and where they go on the Pocket, or why it's skipped, in the order of
 /// `games`, which are all Neo Geo games. `instance_jsons` are the Neo Geo core's, or why there are
-/// none. Of two games with the same folder, as the card compares names, the first keeps
-/// it.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "planning Neo Geo games uses it")
-)]
+/// none. Of two games with the same folder, as the card compares names, the first keeps it.
 pub fn choose_sets<'a>(
     games: impl IntoIterator<Item = &'a Game>,
     instance_jsons: Result<&InstanceJsons, NoInstanceJsons>,
@@ -86,7 +81,7 @@ fn choose_set(
     let instance_json = instance_jsons
         .for_folder(folder)
         .ok_or_else(|| Skip::NoInstanceJson(folder.into()))?;
-    let folder_path = format!("Assets/{NEO_GEO_PLATFORM}/common/{folder}");
+    let folder_path = format!("{SETS_FOLDER}{folder}");
     let mut files = Vec::new();
     let mut lacking = Vec::new();
     for needed in &instance_json.files {

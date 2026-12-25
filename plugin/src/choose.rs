@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::card::NOT_ON_CARD;
+use crate::card::{self, NOT_ON_CARD};
 use crate::hash::Fingerprint;
 use crate::platforms::{NoTarget, Platforms};
 use crate::romm::{ArchiveMember, Game, GameFile};
@@ -62,7 +62,7 @@ const LANGUAGE_CODES: &[&str] = &[
 ];
 
 /// A game's file, chosen to go on the Pocket.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Choice {
     /// The Pocket platform it's copied for.
     pub platform: &'static str,
@@ -75,7 +75,7 @@ pub struct Choice {
 }
 
 /// How RomM's file becomes the one on the Pocket.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Unpack {
     /// It's copied as it is.
     No,
@@ -93,7 +93,7 @@ pub enum Unpack {
 }
 
 /// RomM's file a game's copy comes from: what the download asks for and checks.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RommFile {
     pub id: u64,
     pub name: String,
@@ -121,10 +121,7 @@ impl Choice {
     /// A game stays there even when a core that comes first for its system was installed since,
     /// which would put it in another platform's folder now (Architecture §9.5, step 1).
     pub fn in_folder(mut self, folder: &str) -> Choice {
-        let moved = |path: &str| {
-            let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
-            format!("{folder}/{name}")
-        };
+        let moved = |path: &str| format!("{folder}/{}", card::file_name(path));
         self.path = moved(&self.path);
         if let Unpack::Unlisted { stem, .. } = &mut self.unpack {
             *stem = moved(stem);
