@@ -1401,6 +1401,21 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
             (CopiedFrom::recorded(file) != CopiedFrom::in_romm(now)).then_some(game.id)
         })
         .collect();
+    // The Neo Geo games whose program RomM has no hash of now, whatever it had when the game was copied: RomM
+    // finds its channels by the hash it has now (§10.1).
+    let not_hashed_in_romm: BTreeSet<u64> = games
+        .iter()
+        .filter(|game| {
+            let record = manifest.game(game.id).filter(|record| record.is_neo_geo());
+            let recorded = record
+                .and_then(GameRecord::channel_file)
+                .filter(|file| file.source == Source::File);
+            let now =
+                recorded.and_then(|file| game.files.iter().find(|now| now.id == file.romm_file_id));
+            now.is_some_and(|now| now.md5_hash.is_none())
+        })
+        .map(|game| game.id)
+        .collect();
     let mut to_copy = Vec::new();
     let mut sets = Vec::new();
     let mut renames = Vec::new();
@@ -1629,6 +1644,9 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
             pocket_sync.log(&strings.fill(Key::SaveWaitsForFile, &[("game", name)]));
         }
         games = save_games(&planned.manifest, |id| !changed_in_romm.contains(&id));
+        for game in &mut games {
+            game.file_not_hashed |= not_hashed_in_romm.contains(&game.game_id);
+        }
     }
     let to_sync = SavesToSync {
         games,
@@ -1647,12 +1665,16 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
     };
     planned.saves_stopped = !pass.go_on || !saves_on;
     // Held until their saves are synced one last time (§9.3, Hold), unless saves are skipped. A Neo
-    // Geo game whose instance JSON isn't recorded, as when its first sync was cut off, has no save
-    // the plugin knows of, so nothing holds it.
+    // Geo game recorded without its instance JSON, as a build from before saves synced did, or
+    // without its program, as Repair does when it can't copy it, has no save the plugin can sync,
+    // so nothing holds it.
     if saves_on {
         let saveless = |id| {
             let record = planned.manifest.game(id);
-            record.is_some_and(|record| record.is_neo_geo() && record.save_named_after().is_none())
+            record.is_some_and(|record| {
+                let syncs = record.save_named_after().is_some() && record.channel_file().is_some();
+                record.is_neo_geo() && !syncs
+            })
         };
         planned.held = (planned.removing.iter())
             .filter(|&&id| !pass.settled.contains(&id) && !saveless(id))
@@ -8502,37 +8524,63 @@ mod tests {
     #[test]
     fn a_neo_geo_save_isnt_synced_when_romm_has_no_hash_of_its_program() {
         let root = card_with_neo_geo();
-        let unhashed = || {
-            let files = MSLUG2_FILES.map(|(name, id, bytes)| {
-                json!({"id": id, "file_name": name, "file_size_bytes": bytes.len(),
-                    "md5_hash": null, "category": "game", "is_top_level": true,
-                    "archive_members": null})
-            });
-            romm_with_games(
-                &json!([{"id": 40, "name": "Metal Slug 2", "platform_slug": "neogeoaes",
-                "platform_id": 42, "platform_fs_slug": "neogeomvs",
-                "is_physical": false, "missing_from_fs": false, "fs_name": "mslug2",
-                "has_multiple_files": true, "files": files}]),
-            )
-        };
-        let mut pocket_sync = unhashed();
+        let mut pocket_sync = romm_listing_metal_slug_unhashed();
         for (name, _, bytes) in MSLUG2_FILES {
             send_metal_slug_file(&mut pocket_sync, name, bytes);
         }
         ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
-        test_json::write_text(&root.path().join(MSLUG2_SAVE), "memory card");
-        // Nothing is pushed: RomM has no answer for one.
-        let mut pocket_sync = unhashed();
-        ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
-        let game = [("game", "Metal Slug 2 (mslug2)")];
-        assert_logged(
-            &pocket_sync.lines,
-            &english().fill(Key::SaveFileNotHashed, &game),
-        );
+        assert_metal_slug_save_not_synced(&root);
         // Nor does it hold the game on the Pocket.
         let mut pocket_sync = romm_with_games(&json!([]));
         ends_at_menu(&root, &mut pocket_sync, &["Sync now", "Sync"]);
         assert!(metal_slug_record(&root).is_null());
+    }
+
+    #[test]
+    fn a_neo_geo_save_isnt_synced_once_romm_loses_its_programs_hash() {
+        let root = card_with_metal_slug();
+        assert_metal_slug_save_not_synced(&root);
+    }
+
+    #[test]
+    fn a_neo_geo_game_recorded_without_its_program_isnt_held_for_its_save() {
+        let root = card_with_metal_slug();
+        let file = manifest_file(&root, "");
+        let mut manifest = test_json::read(&file);
+        let files = manifest["games"]["40"]["files"].as_array_mut().unwrap();
+        files.retain(|file| file["path"] != "Assets/ng/common/mslug2/prom");
+        assert_eq!(files.len(), 1);
+        test_json::write(&file, &manifest);
+        let mut pocket_sync = romm_with_games(&json!([]));
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now", "Sync"]);
+        assert!(metal_slug_record(&root).is_null());
+    }
+
+    /// Syncs a save of Metal Slug 2, recorded on the card at `root`, with RomM having no hash of its
+    /// files: nothing is pushed, since RomM has no answer for that, and the log says why.
+    fn assert_metal_slug_save_not_synced(root: &TempDir) {
+        test_json::write_text(&root.path().join(MSLUG2_SAVE), "memory card");
+        let mut pocket_sync = romm_listing_metal_slug_unhashed();
+        ends_at_menu(root, &mut pocket_sync, &["Sync now"]);
+        assert_eq!(times_sent(&pocket_sync, SNAPSHOTS), 0);
+        let game = [("game", "Metal Slug 2 (mslug2)")];
+        let line = english().fill(Key::SaveFileNotHashed, &game);
+        assert_logged(&pocket_sync.lines, &line);
+    }
+
+    /// `romm_listing_metal_slug`, with RomM having no hash of its files.
+    fn romm_listing_metal_slug_unhashed() -> FakePocketSync {
+        let files = MSLUG2_FILES.map(|(name, id, bytes)| {
+            json!({"id": id, "file_name": name, "file_size_bytes": bytes.len(),
+                    "md5_hash": null, "category": "game", "is_top_level": true,
+                    "archive_members": null})
+        });
+        romm_with_games(
+            &json!([{"id": 40, "name": "Metal Slug 2", "platform_slug": "neogeoaes",
+                "platform_id": 42, "platform_fs_slug": "neogeomvs",
+                "is_physical": false, "missing_from_fs": false, "fs_name": "mslug2",
+                "has_multiple_files": true, "files": files}]),
+        )
     }
 
     /// Forgets every game the card at `root` records, as a first sync stopped before recording what it
