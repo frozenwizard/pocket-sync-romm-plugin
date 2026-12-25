@@ -874,7 +874,7 @@ Each milestone is small, tested commits, with its tests passing before the next 
 | M6 | Install on device | Accept installs, claim, add to the collection, report outcomes |
 | Later | Shared saves (per system), Restore deleted saves (Settings), translations into other languages, save states, pupdate, fetching only changed games ([9.3](#93-planning), end), Neo Geo BIOS files from other systems and the other Neo Geo cores ([section 2](#2-scope)) | |
 
-M0 to M4 are built; NG is next, then M5. Test releases, numbered v0.x, can come out between milestones so the plugin can be tried on a real Pocket before v1. The first, v0.1.0, came out at M2. Each one's notes say what doesn't work yet. No release has part of NG: its steps merge together once memory card saves sync, so nobody plays Neo Geo games believing their saves are in RomM.
+M0 to M4 and NG are built; M5 is next. Test releases, numbered v0.x, can come out between milestones so the plugin can be tried on a real Pocket before v1. The first, v0.1.0, came out at M2. Each one's notes say what doesn't work yet. No release has part of NG: its steps merge together once memory card saves sync, so nobody plays Neo Geo games believing their saves are in RomM.
 
 ## 19. Open questions
 
