@@ -369,7 +369,7 @@ fn changed(romm: &RommFile, file: &FileRecord) -> bool {
 /// Whether RomM's file for `choice`, one of a Neo Geo game's, isn't the one the plugin wrote as
 /// `own`: by its own size and hash, since the zip it may be in changes with any file inside. Without
 /// a hash for it, whether RomM's file changed.
-fn set_file_changed(choice: &Choice, own: &FileRecord) -> bool {
+pub fn set_file_changed(choice: &Choice, own: &FileRecord) -> bool {
     match choice.fingerprint() {
         Some(romms) => romms.size != own.size || !same_md5(&romms.md5, &own.md5),
         None => changed(&choice.file, own),

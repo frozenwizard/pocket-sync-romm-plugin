@@ -20,7 +20,7 @@ mod neo_geo;
 
 pub use cores::{BiosFile, Core, Extensions, UnreadableCore};
 pub use neo_geo::{
-    FileMove, InstanceJsonProblem, InstanceJsons, NEO_GEO_CORE, NEO_GEO_PLATFORM,
+    FileMove, InstanceJsonProblem, InstanceJsons, NEO_GEO_CORE, NEO_GEO_PLATFORM, NEO_GEO_PROGRAM,
     RejectedInstanceJson, SETS_FOLDER,
 };
 #[cfg(test)]
@@ -314,7 +314,7 @@ impl AssetPath {
 
     /// The folder it's in, such as `Assets/gb/common`.
     pub fn folder(&self) -> &str {
-        self.0.rsplit_once('/').map_or("", |(folder, _)| folder)
+        folder(&self.0)
     }
 
     /// Where the Pocket's cores keep this game's save with `extension`, such as `sav`: the same
@@ -815,6 +815,11 @@ fn plain_name(name: &str) -> bool {
 /// The name of the file at `path`, without its folder.
 pub fn file_name(path: &str) -> &str {
     path.rsplit_once('/').map_or(path, |(_, name)| name)
+}
+
+/// The folder the file at `path` is in, or nothing when it's in none.
+pub fn folder(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
 }
 
 /// `path` without its file's extension.

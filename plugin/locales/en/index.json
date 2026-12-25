@@ -291,6 +291,7 @@
     "reading_saves": "Reading the saves RomM has for this Pocket's games on {host} (games: {count})…",
     "saves_unread": "❌ Couldn't read the saves RomM has for this Pocket's games. {reason} No saves were synced.",
     "save_shared": "⏭️ {game}'s save isn't synced: {path} is {other}'s save too, since their files have the same name in one folder.",
+    "save_file_not_hashed": "⏭️ {game}'s save isn't synced: RomM has no hash of its prom file, so it can't tell the game from other Neo Geo games, and could mix up their saves.",
     "save_file_gone": "⏭️ {game}'s save isn't synced: RomM no longer has the file it was copied from.",
     "save_waits_for_file": "⏭️ {game}'s save isn't synced until RomM's changed file of it is on the Pocket.",
     "save_file_gone_leaving": "⏭️ {game} is leaving the Pocket, but RomM no longer has the file it was copied from, so its save can't be synced one last time. The save stays on the Pocket.",

@@ -5,15 +5,18 @@ use std::collections::HashMap;
 
 use super::{Choice, RommFile, Skip, Unpack, base_name, is_zip};
 use crate::card::{
-    InstanceJsons, NEO_GEO_PLATFORM, SETS_FOLDER, file_name, same_path, without_extension,
+    InstanceJsons, NEO_GEO_CORE, NEO_GEO_PLATFORM, SETS_FOLDER, file_name, same_path,
+    without_extension,
 };
 use crate::romm::{Game, GameFile};
 
 /// A Darksoft set's files, chosen to go on the Pocket.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SetChoice {
     /// Where the game's folder is, from the card's root: `Assets/ng/common/mslug2`.
     pub folder_path: String,
+    /// Where the instance JSON the core loads it with is, from the card's root.
+    pub instance_json: String,
     /// The files the core loads, each going into the folder.
     pub files: Vec<Choice>,
 }
@@ -131,7 +134,12 @@ fn choose_set(
     if !lacking.is_empty() {
         return Err(Skip::SetLacksFiles(lacking));
     }
-    Ok(SetChoice { folder_path, files })
+    let name = &instance_json.name;
+    Ok(SetChoice {
+        folder_path,
+        instance_json: format!("Assets/{NEO_GEO_PLATFORM}/{NEO_GEO_CORE}/{name}.json"),
+        files,
+    })
 }
 
 /// Where RomM has a game's files.

@@ -207,12 +207,18 @@ pub struct SaveGame {
     pub game_id: u64,
     /// Its name, for the log.
     pub name: String,
-    /// Its file on the card, whose name its save takes.
+    /// The file on the card its save is named after: its own, or a Neo Geo game's instance JSON.
     pub path: AssetPath,
     /// The RomM file its file was copied from, whose Pocket channel holds its save (Architecture
     /// §10.1).
     pub file_id: u64,
-    /// Its save record, when the record's path is its file's save.
+    /// Whether that file is a Neo Geo game's program RomM has no hash of. RomM can't tell it from
+    /// other games', which have the same name, so its channels could be another game's.
+    pub file_not_hashed: bool,
+    /// The core that writes its save, to say in RomM. `None` when any of its platform's cores may
+    /// have.
+    pub core: Option<&'static str>,
+    /// Its save record, when the record's path is `save_path`.
     pub record: Option<SaveRecord>,
 }
 
@@ -401,7 +407,7 @@ impl From<ListError> for SaveError {
 pub fn sharing(manifest: &Manifest, leaving: impl Fn(u64) -> bool) -> HashMap<u64, String> {
     let mut by_save: HashMap<String, Vec<(u64, &str)>> = HashMap::new();
     for (id, record) in manifest.games_by_id() {
-        let Some(game) = record.file().and_then(|file| AssetPath::new(&file.path)) else {
+        let Some(game) = record.save_named_after() else {
             continue;
         };
         // Compared as the card compares names (`card::same_path`).
@@ -647,6 +653,7 @@ fn push_copy(
         file_name: save_path.rsplit('/').next().unwrap_or(&save_path),
         save: contents,
         md5,
+        core: game.core,
     };
     snapshots::push(pocket_sync, sync.base, sync.sign_in, &push)
 }
@@ -1297,6 +1304,8 @@ mod tests {
                     name: "Metroid Fusion".into(),
                     path: AssetPath::new(GAME).unwrap(),
                     file_id: 5678,
+                    file_not_hashed: false,
+                    core: None,
                     record,
                 };
                 let listing = Listing {
@@ -1677,6 +1686,8 @@ mod tests {
                     name: "Metroid Fusion".into(),
                     path: AssetPath::new(GAME).unwrap(),
                     file_id: 5678,
+                    file_not_hashed: false,
+                    core: None,
                     record: Some(record()),
                 },
                 sides,
