@@ -124,6 +124,8 @@ pub struct Push<'a> {
     pub save: &'a [u8],
     /// Its MD5, which RomM checks.
     pub md5: &'a str,
+    /// The core that wrote it, when that's known.
+    pub core: Option<&'a str>,
 }
 
 /// What RomM did with a push.
@@ -155,6 +157,8 @@ struct Manifest<'a> {
     expected_current_id: Option<u64>,
     save: ManifestSave<'a>,
     emulator: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    core: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -179,6 +183,7 @@ impl Push<'_> {
                 format: FORMAT,
             },
             emulator: EMULATOR,
+            core: self.core,
         }
     }
 }
@@ -680,6 +685,7 @@ mod tests {
             file_name: "Metroid Fusion (USA).sav",
             save: b"the save",
             md5: "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+            core: None,
         }
     }
 

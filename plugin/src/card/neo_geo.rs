@@ -14,6 +14,9 @@ use super::{
 /// The one Neo Geo core the plugin supports, by its folder in `Cores/`.
 pub const NEO_GEO_CORE: &str = "Mazamars312.NeoGeo";
 
+/// The file of a Neo Geo game that holds its program, which every instance JSON of the core's lists.
+pub const NEO_GEO_PROGRAM: &str = "prom";
+
 /// The Pocket's platform for Neo Geo games.
 pub const NEO_GEO_PLATFORM: &str = "ng";
 

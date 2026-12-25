@@ -301,6 +301,7 @@ keys! {
     ReadingSaves => "log.reading_saves",
     SavesUnread => "log.saves_unread",
     SaveShared => "log.save_shared",
+    SaveFileNotHashed => "log.save_file_not_hashed",
     SaveFileGone => "log.save_file_gone",
     SaveWaitsForFile => "log.save_waits_for_file",
     SaveFileGoneLeaving => "log.save_file_gone_leaving",

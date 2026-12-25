@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::card::{self, AssetPath, Card, FileError, FileMove, Recovered, Unreadable};
+use crate::choose::RommFile;
 use crate::hash::Fingerprint;
 
 /// The manifest's file in the plugin's folder.
@@ -39,6 +40,11 @@ pub struct GameRecord {
     /// The Pocket platform it was copied for, such as `gba`.
     pub platform: String,
     pub files: Vec<FileRecord>,
+    /// Of a Neo Geo game, where the instance JSON its core loads it with is, from the card's root,
+    /// which its save is named after (Architecture §10.1). Kept here so its save is still found when
+    /// the core or the instance JSON is gone. `None` for any other game.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    instance_json: Option<String>,
     /// Its save's last-synced state, read through `save`, which checks its path. `None` until it
     /// has a synced save.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -66,6 +72,7 @@ impl GameRecord {
             name,
             platform,
             files,
+            instance_json: None,
             save: None,
             added_at,
         }
@@ -93,21 +100,54 @@ impl GameRecord {
         self.files.iter().all(|file| on_card(&file.path))
     }
 
-    /// Its save record, when the record's path is its file's save, the only save the plugin acts on
-    /// (Architecture §7.3). A record naming any other file comes from a damaged or hand-edited
-    /// manifest, and counts as missing.
+    /// Whether it's a Neo Geo game, which has several files and is loaded with an instance JSON.
+    pub fn is_neo_geo(&self) -> bool {
+        self.platform == card::NEO_GEO_PLATFORM
+    }
+
+    /// The file on the card its save is named after: its own, or a Neo Geo game's instance JSON
+    /// (Architecture §10.1). `None` when that isn't in `Assets/`, which only a damaged or
+    /// hand-edited manifest records, or isn't known, so it has no save the plugin touches.
+    pub fn save_named_after(&self) -> Option<AssetPath> {
+        match self.is_neo_geo() {
+            true => AssetPath::new(self.instance_json.as_deref()?),
+            false => AssetPath::new(&self.file()?.path),
+        }
+    }
+
+    /// Its file whose RomM file holds its Pocket channel: its own, or a Neo Geo game's program,
+    /// since clones can share their other files, and RomM knows a channel's file by its contents
+    /// (Architecture §10.1). A zipped one's program came from the zip, which then holds the
+    /// channel.
+    pub fn channel_file(&self) -> Option<&FileRecord> {
+        if !self.is_neo_geo() {
+            return self.file();
+        }
+        let mut files = self.files.iter();
+        files.find(|file| card::same_path(card::file_name(&file.path), card::NEO_GEO_PROGRAM))
+    }
+
+    /// Records that its core loads it with the instance JSON at `path`, now that its save moved as
+    /// `save` says. Its save record follows (`follow_save`).
+    pub fn record_instance_json(&mut self, path: &AssetPath, save: SaveMoved) {
+        self.save = self.save().cloned();
+        self.instance_json = Some(path.as_str().into());
+        self.follow_save(save);
+    }
+
+    /// Its save record, when the record's path is where its save is (`save_path`), the only save
+    /// the plugin acts on (Architecture §7.3). A record naming any other file comes from a damaged
+    /// or hand-edited manifest, and counts as missing.
     pub fn save(&self) -> Option<&SaveRecord> {
         let save = self.save.as_ref()?;
         let path = self.save_path()?;
         card::same_path(&save.path, &path).then_some(save)
     }
 
-    /// Where its save is on the card: its file's name in `Saves/`, with `.sav`, where every core of
-    /// its platform keeps it (Architecture §10.1). `None` when its file isn't in `Assets/`, which
-    /// only a damaged or hand-edited manifest records, so it has no save the plugin touches.
+    /// Where its save is on the card: the name of the file it's named after in `Saves/`, with
+    /// `.sav`, where the cores of its platform keep it (Architecture §10.1).
     fn save_path(&self) -> Option<String> {
-        let file = AssetPath::new(&self.file()?.path)?;
-        Some(file.save(card::SAVE_EXTENSION))
+        Some(self.save_named_after()?.save(card::SAVE_EXTENSION))
     }
 
     /// Records its file as renamed on the Pocket to `to`, after RomM's file's new name
@@ -138,11 +178,12 @@ impl GameRecord {
         });
     }
 
-    /// Points its save record at its file's save, after the game got a new name and its save moved
-    /// as `save` says (Architecture §7.1). When the save didn't follow, the record is dropped: what's
-    /// at the new name isn't the save it describes. Save sync then treats that save as never synced
-    /// (§10.3), rather than as this game's save changed or deleted: a file there is asked about when
-    /// RomM has a save for the game and uploaded when it has none, and RomM's copy comes down to an
+    /// Points its save record at where its save is now (`save_path`), after what it's named after
+    /// got a new name, or a Neo Geo game another instance JSON, and its save moved as `save` says
+    /// (Architecture §7.1). When the save didn't follow, the record is dropped: what's at the new
+    /// name isn't the save it describes. Save sync then treats that save as never synced (§10.3),
+    /// rather than as this game's save changed or deleted: a file there is asked about when RomM
+    /// has a save for the game and uploaded when it has none, and RomM's copy comes down to an
     /// empty name.
     fn follow_save(&mut self, save: SaveMoved) {
         let path = match save {
@@ -176,6 +217,18 @@ pub struct FileRecord {
 }
 
 impl FileRecord {
+    /// Records that it's identical to RomM's `file`, or came out of it, as `source` says: RomM can
+    /// give the contents another file ID, or have them in another zip, than when it was copied.
+    pub fn follow_romm_file(&mut self, file: &RommFile, source: Source) {
+        self.romm_file_id = file.id;
+        self.romm_file_name = file.name.clone();
+        self.romm_file_size = file.size;
+        self.romm_file_md5 = file.md5.clone();
+        self.source = source;
+    }
+}
+
+impl FileRecord {
     /// The size and MD5 of the file as the plugin wrote it.
     pub fn fingerprint(&self) -> Fingerprint {
         let md5 = self.md5.clone();
@@ -190,8 +243,9 @@ impl FileRecord {
 /// Each sync compares both sides with it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SaveRecord {
-    /// Where the save is on the card, from the card's root: its game's file's name in `Saves/`,
-    /// with `.sav`, such as `Saves/gba/common/Metroid Fusion (USA).sav`.
+    /// Where the save is on the card, from the card's root: in `Saves/`, with the name of its
+    /// game's file, or of a Neo Geo game's instance JSON, and `.sav`, such as
+    /// `Saves/gba/common/Metroid Fusion (USA).sav`.
     pub path: String,
     /// The card file's MD5 when it was last synced.
     pub base_md5: String,
@@ -304,12 +358,15 @@ impl Manifest {
     }
 
     /// Records game `game_id` as `record`, a copy or adoption, keeping the save record the manifest
-    /// had for it. When the game has a new name, its save moved as `save` says, and the record
-    /// follows (`GameRecord::follow_save`); at the same name, `save` is `SaveMoved::WithGame`. Beyond
-    /// that, the record goes only when the game is removed, or when Repair drops a record it can't
-    /// use (Architecture §7.1).
+    /// had for it, and a Neo Geo game's instance JSON. When the game has a new name, its save moved
+    /// as `save` says, and the record follows (`GameRecord::follow_save`); at the same name, `save`
+    /// is `SaveMoved::WithGame`. Beyond that, the record goes only when the game is removed, or when
+    /// Repair drops a record it can't use (Architecture §7.1).
     pub fn record_keeping_save(&mut self, game_id: u64, mut record: GameRecord, save: SaveMoved) {
-        record.save = self.game(game_id).and_then(GameRecord::save).cloned();
+        if let Some(old) = self.game(game_id) {
+            record.save = old.save().cloned();
+            record.instance_json = old.instance_json.clone();
+        }
         record.follow_save(save);
         self.games.insert(game_id, record);
     }

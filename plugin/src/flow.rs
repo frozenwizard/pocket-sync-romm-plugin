@@ -16,7 +16,7 @@ use crate::choose::{self, Choice, ROMM_REGION_ORDER, Skip, Unpack};
 use crate::clock;
 use crate::hash::{Fingerprint, same_md5};
 use crate::manifest::{
-    self, BiosRecord, DeviceMatch, FileRecord, GameRecord, Manifest, SaveMoved, SaveRecord,
+    self, BiosRecord, DeviceMatch, FileRecord, GameRecord, Manifest, SaveMoved, SaveRecord, Source,
 };
 use crate::plan::{self, OnCard, Plan, SetCopyKind, SetPlan};
 use crate::platforms::{self, Platforms};
@@ -1396,12 +1396,13 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
     let changed_in_romm: BTreeSet<u64> = games
         .iter()
         .filter_map(|game| {
-            let file = manifest.game(game.id)?.file()?;
+            let file = manifest.game(game.id)?.channel_file()?;
             let now = game.files.iter().find(|now| now.id == file.romm_file_id)?;
             (CopiedFrom::recorded(file) != CopiedFrom::in_romm(now)).then_some(game.id)
         })
         .collect();
     let mut to_copy = Vec::new();
+    let mut sets = Vec::new();
     let mut renames = Vec::new();
     let mut adopts = Vec::new();
     let mut on_pocket = 0;
@@ -1422,6 +1423,7 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
                 }
             };
             let (id, records) = (game.id, &mut manifest);
+            sets.push((id, choice.clone()));
             let folder = game.platform_fs_slug.as_ref().unwrap_or(&game.system);
             let system = game.platform_id.map(|id| (id, folder.clone()));
             let planned = plan_neo_geo_game(
@@ -1609,6 +1611,7 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
         bios_adopts: bios.adopts,
         bios_files: bios.to_copy,
         games: to_copy,
+        chosen_sets: sets,
     };
     // Before the question about removing games, and the transfer (Architecture §5.2, step 4), on
     // the files the games were copied from, a game being removed included: its save is synced one
@@ -1644,14 +1647,15 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
     };
     planned.saves_stopped = !pass.go_on || !saves_on;
     // Held until their saves are synced one last time (§9.3, Hold), unless saves are skipped. A Neo
-    // Geo game has no save the plugin syncs yet, so nothing holds it.
+    // Geo game whose instance JSON isn't recorded, as when its first sync was cut off, has no save
+    // the plugin knows of, so nothing holds it.
     if saves_on {
-        let neo_geo = |id| {
+        let saveless = |id| {
             let record = planned.manifest.game(id);
-            record.is_some_and(|record| record.platform == NEO_GEO_PLATFORM)
+            record.is_some_and(|record| record.is_neo_geo() && record.save_named_after().is_none())
         };
         planned.held = (planned.removing.iter())
-            .filter(|&&id| !pass.settled.contains(&id) && !neo_geo(id))
+            .filter(|&&id| !pass.settled.contains(&id) && !saveless(id))
             .map(|&id| match pass.conflicted.contains(&id) {
                 true => (id, Hold::Conflict),
                 false => (id, Hold::NotSynced),
@@ -2230,6 +2234,8 @@ struct PlannedSync {
     bios_adopts: Vec<BiosToAdopt>,
     bios_files: Vec<BiosToCopy>,
     games: Vec<ToCopy>,
+    /// The Neo Geo games chosen, by ID, whose records follow what they're chosen as.
+    chosen_sets: Vec<(u64, SetChoice)>,
 }
 
 /// A game to copy onto the Pocket.
@@ -2601,6 +2607,7 @@ fn transfer(
         bios_adopts,
         bios_files,
         mut games,
+        chosen_sets,
     } = planned;
     if mode == Mode::Repair {
         clean_up(run, dropped, pocket_sync);
@@ -2635,6 +2642,8 @@ fn transfer(
         pocket_sync.log(&ui::repair_line(&run.strings, Key::SyncNotRecorded, &[]));
         return end;
     }
+    follow_romm_files(&mut manifest, &chosen_sets);
+    follow_instance_jsons(run, &mut manifest, &chosen_sets, pocket_sync);
     let recorded = match on_card.as_ref() == Some(&manifest) {
         true => true,
         false => save_manifest(run, &mut manifest, Key::ManifestNotSavedAtEnd, pocket_sync),
@@ -2730,25 +2739,30 @@ impl PartialEq for CopiedFrom {
 fn recorded_files(manifest: &Manifest) -> HashMap<u64, CopiedFrom> {
     manifest
         .games_by_id()
-        .filter_map(|(id, record)| Some((id, CopiedFrom::recorded(record.file()?))))
+        .filter_map(|(id, record)| Some((id, CopiedFrom::recorded(record.channel_file()?))))
         .collect()
 }
 
 /// The games of `manifest` whose saves a sync syncs, as `syncs` says of each ID, with their save
 /// records, each on the RomM file it was copied from, whose Pocket channel holds its save
-/// (Architecture §10.1). A game recorded outside `Assets/` has no save the plugin touches, and a Neo
-/// Geo game none it syncs yet.
+/// (Architecture §10.1). A game recorded outside `Assets/` has no save the plugin touches.
 fn save_games(manifest: &Manifest, syncs: impl Fn(u64) -> bool) -> Vec<SaveGame> {
     manifest
         .games_by_id()
-        .filter(|&(id, record)| syncs(id) && record.platform != NEO_GEO_PLATFORM)
+        .filter(|&(id, _)| syncs(id))
         .filter_map(|(id, record)| {
-            let file = record.file()?;
+            let file = record.channel_file()?;
+            let neo_geo = record.is_neo_geo();
             Some(SaveGame {
                 game_id: id,
                 name: record.name.clone(),
-                path: AssetPath::new(&file.path)?,
+                path: record.save_named_after()?,
                 file_id: file.romm_file_id,
+                // A zip has a name of its own.
+                file_not_hashed: neo_geo
+                    && file.source == Source::File
+                    && file.romm_file_md5.is_none(),
+                core: neo_geo.then_some(NEO_GEO_CORE),
                 record: record.save().cloned(),
             })
         })
@@ -2831,10 +2845,10 @@ impl SavesCount {
 /// save record goes in `manifest`, and in `on_card`, the manifest as the card holds it, which is
 /// written at once, so a run cut off later never mistakes the plugin's own upload for a change in
 /// RomM, and the sync's other changes are still written only when it finishes (§7.1). A game whose
-/// save is another game's too is skipped. Returns the save conflicts to ask about, and whether saves
-/// go on syncing: not once RomM refuses them, can't list them, or the manifest can't be written,
-/// when no conflicts are returned either. The error is the question the sync ends with, when RomM
-/// rejects the sign-in.
+/// save is another game's too, or whose file RomM can mistake for another's, is skipped. Returns the
+/// save conflicts to ask about, and whether saves go on syncing: not once RomM refuses them, can't
+/// list them, or the manifest can't be written, when no conflicts are returned either. The error is
+/// the question the sync ends with, when RomM rejects the sign-in.
 fn sync_saves(
     run: &Run,
     copying: &Copying,
@@ -2850,10 +2864,16 @@ fn sync_saves(
         sharing,
         removing,
     } = to_sync;
-    let (shared, games): (Vec<SaveGame>, _) = games
+    let (shared, games): (Vec<SaveGame>, Vec<SaveGame>) = games
         .into_iter()
         .partition(|game| sharing.contains_key(&game.game_id));
     let mut settled: BTreeSet<u64> = shared.iter().map(|game| game.game_id).collect();
+    let (not_hashed, games): (Vec<SaveGame>, Vec<SaveGame>) =
+        games.into_iter().partition(|game| game.file_not_hashed);
+    for game in &not_hashed {
+        pocket_sync.log(&strings.fill(Key::SaveFileNotHashed, &[("game", &game.name)]));
+        settled.insert(game.game_id);
+    }
     for game in &shared {
         let other = sharing.get(&game.game_id).map_or("", String::as_str);
         let path = game.save_path();
@@ -3174,7 +3194,7 @@ fn record_adopted(
         let path = record.files.first().map_or("", |file| file.path.as_str());
         match &adopted {
             Adopted::Set(files) => {
-                let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+                let folder = card::folder(path);
                 let files = files.join(", ");
                 let values = [name, ("path", folder), ("files", &files)];
                 pocket_sync.log(&strings.fill(Key::AdoptedFiles, &values));
@@ -3294,6 +3314,54 @@ fn record_rename(
     }
 }
 
+/// Records each file of `chosen_sets`, the Neo Geo games chosen by ID, as RomM has it now when its
+/// contents are the same, since the game's Pocket channel is on RomM's file (Architecture §10.1).
+fn follow_romm_files(manifest: &mut Manifest, chosen_sets: &[(u64, SetChoice)]) {
+    for (id, choice) in chosen_sets {
+        let Some(record) = manifest.game_mut(*id) else {
+            continue;
+        };
+        for file in &mut record.files {
+            if let Some(chosen) = choice.file_named(card::file_name(&file.path))
+                && !plan::set_file_changed(chosen, file)
+            {
+                file.follow_romm_file(&chosen.file, chosen.source());
+            }
+        }
+    }
+}
+
+/// Records the instance JSON the core loads each of `chosen_sets` with, the Neo Geo games chosen by
+/// ID, once they're on the Pocket in their choice's folder. A game's save moves with it when that
+/// changed (Architecture §10.1).
+fn follow_instance_jsons(
+    run: &Run,
+    manifest: &mut Manifest,
+    chosen_sets: &[(u64, SetChoice)],
+    pocket_sync: &mut impl PocketSync,
+) {
+    for (id, choice) in chosen_sets {
+        let Some(record) = manifest.game_mut(*id) else {
+            continue;
+        };
+        // One RomM renamed that couldn't be moved is still loaded with its old instance JSON.
+        let in_folder =
+            |file: &FileRecord| card::same_path(card::folder(&file.path), &choice.folder_path);
+        let Some(to) = AssetPath::new(&choice.instance_json) else {
+            continue;
+        };
+        let from = record.save_named_after();
+        if !record.files.iter().all(in_folder) || from.as_ref() == Some(&to) {
+            continue;
+        }
+        let save = match from {
+            Some(from) => move_saves(run, &record.name, &from, &to, pocket_sync),
+            None => SaveMoved::WithGame,
+        };
+        record.record_instance_json(&to, save);
+    }
+}
+
 /// The kinds of save the Pocket's cores keep beside a game: its save, and a Game Boy Advance
 /// cartridge's clock.
 const SAVE_EXTENSIONS: [&str; 2] = [card::SAVE_EXTENSION, "rtc"];
@@ -3350,9 +3418,11 @@ fn record_with_saves(
     record: GameRecord,
     pocket_sync: &mut impl PocketSync,
 ) {
-    let asset_path = |record: &GameRecord| AssetPath::new(&record.file()?.path);
-    let old = manifest.game(game_id).and_then(asset_path);
-    let save = match (old, asset_path(&record)) {
+    // A Neo Geo game's are moved once it's copied (`follow_instance_jsons`).
+    let old = manifest
+        .game(game_id)
+        .and_then(GameRecord::save_named_after);
+    let save = match (old, record.save_named_after()) {
         (Some(old), Some(new)) => move_saves(run, &record.name, &old, &new, pocket_sync),
         _ => SaveMoved::WithGame,
     };
@@ -5835,6 +5905,8 @@ mod tests {
                 name: name.into(),
                 path: AssetPath::new(path).unwrap(),
                 file_id,
+                file_not_hashed: false,
+                core: None,
                 record: manifest.game(game_id).unwrap().save().cloned(),
             },
             sides: saves::Conflict {
@@ -7836,6 +7908,9 @@ mod tests {
         let games = json!({"items": games}).to_string();
         pocket_sync.respond("GET", GAMES, 200, games);
         pocket_sync.respond("GET", CONFIG, 200, REGION_CONFIG);
+        // Metal Slug 2 has no save: neither its prom nor its zip has a channel.
+        no_channels_on(&mut pocket_sync, 71);
+        no_channels_on(&mut pocket_sync, 74);
         pocket_sync
     }
 
@@ -8240,9 +8315,9 @@ mod tests {
             metal_slug_members(&MSLUG2_FILES),
         );
         let mut pocket_sync = romm_listing_zipped_metal_slug(&zip, members.clone());
-        // Answered once: asking again fails the test.
         pocket_sync.respond("GET", MSLUG2_ZIP_URL, 206, zip.as_slice());
         ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
+        assert_eq!(times_sent(&pocket_sync, MSLUG2_ZIP_URL), 1);
         assert_eq!(metal_slug_folder(&root).unwrap(), ["crom0", "prom"]);
         assert_eq!(metal_slug_file(&root, "crom0"), "the sprites");
         let line = "Copying Metal Slug 2 (mslug2.zip) to Assets/ng/common/mslug2, unzipped from mslug2.zip…";
@@ -8287,7 +8362,6 @@ mod tests {
         let mut pocket_sync = romm_listing_zipped_metal_slug(&zip, members.clone());
         pocket_sync.respond("GET", MSLUG2_ZIP_URL, 206, zip.as_slice());
         ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
-        let files = metal_slug_record(&root)["files"].clone();
         // Another size and hash, as with a new readme: a download fails the test.
         zip.push(0);
         let mut pocket_sync = romm_listing_zipped_metal_slug(&zip, members.clone());
@@ -8295,7 +8369,10 @@ mod tests {
         repair_neo_geo(&root, &mut romm_listing_zipped_metal_slug(&zip, members));
         // Nor when RomM has the same files as a folder.
         ends_at_menu(&root, &mut romm_listing_metal_slug(), &["Sync now"]);
-        assert_eq!(metal_slug_record(&root)["files"], files);
+        // The record follows, so its save goes to the file RomM has now.
+        let record = metal_slug_record(&root);
+        assert_eq!(record["files"][0]["romm_file_id"], 71);
+        assert_eq!(record["files"][0]["source"], "file");
     }
 
     #[test]
@@ -8338,6 +8415,124 @@ mod tests {
         pocket_sync.respond("GET", MSLUG2_ZIP_URL, 206, zip.as_slice());
         ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
         assert_eq!(metal_slug_folder(&root).unwrap(), ["crom0", "prom"]);
+    }
+
+    /// How many times `url` was requested.
+    fn times_sent(pocket_sync: &FakePocketSync, url: &str) -> usize {
+        pocket_sync
+            .sent
+            .iter()
+            .filter(|sent| sent.url == url)
+            .count()
+    }
+
+    /// Where the core keeps Metal Slug 2's save, named after its instance JSON, which tests name
+    /// after its folder.
+    const MSLUG2_SAVE: &str = "Saves/ng/Mazamars312.NeoGeo/mslug2.sav";
+
+    /// Has RomM take a push of save `contents` as snapshot 1004, and gives the push's manifest from
+    /// a sync of the card at `root`.
+    fn pushed_neo_geo_save(
+        root: &TempDir,
+        pocket_sync: &mut FakePocketSync,
+        contents: &[u8],
+    ) -> extism_pdk::json::Value {
+        let answer = snapshot_json(1004, Some(&crate::hash::md5(contents)));
+        pocket_sync.respond("POST", SNAPSHOTS, 201, answer.to_string());
+        ends_at_menu(root, pocket_sync, &["Sync now"]);
+        let mut sent = pocket_sync.sent.iter();
+        let push = sent.find(|sent| sent.url == SNAPSHOTS);
+        let push = push.unwrap_or_else(|| panic!("nothing pushed: {:#?}", pocket_sync.lines));
+        extism_pdk::json::from_slice(&push.form_part("manifest")).unwrap()
+    }
+
+    #[test]
+    fn a_neo_geo_games_save_goes_to_its_programs_channel_naming_the_core() {
+        let root = card_with_metal_slug();
+        test_json::write_text(&root.path().join(MSLUG2_SAVE), "memory card");
+        // Every game's backup RAM, which isn't one game's.
+        let backup_ram = root.path().join("Saves/ng/Mazamars312.NeoGeo/backup.bak");
+        test_json::write_text(&backup_ram, "scores");
+        let mut pocket_sync = romm_listing_metal_slug();
+        let manifest = pushed_neo_geo_save(&root, &mut pocket_sync, b"memory card");
+        assert_eq!(manifest["rom_file_id"], 71);
+        assert_eq!(manifest["emulator"], "analogue-pocket");
+        assert_eq!(manifest["core"], "Mazamars312.NeoGeo");
+        assert_eq!(times_sent(&pocket_sync, SNAPSHOTS), 1);
+        let record = metal_slug_record(&root);
+        assert_eq!(record["save"]["path"], MSLUG2_SAVE);
+        assert_eq!(record["save"]["romm_file_id"], 71);
+        assert_eq!(fs::read_to_string(backup_ram).unwrap(), "scores");
+    }
+
+    #[test]
+    fn a_neo_geo_games_last_save_sync_needs_no_core() {
+        let root = card_with_metal_slug();
+        test_json::write_text(&root.path().join(MSLUG2_SAVE), "memory card");
+        fs::remove_dir_all(root.path().join("Cores/Mazamars312.NeoGeo")).unwrap();
+        let mut pocket_sync = romm_with_games(&json!([]));
+        let answer = snapshot_json(1004, Some(&crate::hash::md5(b"memory card")));
+        pocket_sync.respond("POST", SNAPSHOTS, 201, answer.to_string());
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now", "Sync"]);
+        assert_eq!(times_sent(&pocket_sync, SNAPSHOTS), 1);
+        assert!(metal_slug_record(&root).is_null());
+        assert!(root.path().join(MSLUG2_SAVE).exists());
+    }
+
+    #[test]
+    fn a_neo_geo_save_follows_its_game_to_the_new_folders_instance_json() {
+        let root = card_with_metal_slug();
+        test_json::write_text(&root.path().join(MSLUG2_SAVE), "memory card");
+        pushed_neo_geo_save(&root, &mut romm_listing_metal_slug(), b"memory card");
+        put_instance_json(&root, "mslug2a", &["prom", "crom0"]);
+        let mut pocket_sync = romm_listing_metal_slug_as("mslug2a", &MSLUG2_FILES);
+        let current = snapshot_json(1004, Some(&crate::hash::md5(b"memory card")));
+        let channel = json!([tetris_channel(71, Some(current))]);
+        pocket_sync.respond("GET", &recorded_channel_url(), 200, channel.to_string());
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
+        let new = "Saves/ng/Mazamars312.NeoGeo/mslug2a.sav";
+        assert_eq!(
+            fs::read_to_string(root.path().join(new)).unwrap(),
+            "memory card"
+        );
+        assert!(!root.path().join(MSLUG2_SAVE).exists());
+        assert_eq!(metal_slug_record(&root)["save"]["path"], new);
+    }
+
+    #[test]
+    fn a_neo_geo_save_isnt_synced_when_romm_has_no_hash_of_its_program() {
+        let root = card_with_neo_geo();
+        let unhashed = || {
+            let files = MSLUG2_FILES.map(|(name, id, bytes)| {
+                json!({"id": id, "file_name": name, "file_size_bytes": bytes.len(),
+                    "md5_hash": null, "category": "game", "is_top_level": true,
+                    "archive_members": null})
+            });
+            romm_with_games(
+                &json!([{"id": 40, "name": "Metal Slug 2", "platform_slug": "neogeoaes",
+                "platform_id": 42, "platform_fs_slug": "neogeomvs",
+                "is_physical": false, "missing_from_fs": false, "fs_name": "mslug2",
+                "has_multiple_files": true, "files": files}]),
+            )
+        };
+        let mut pocket_sync = unhashed();
+        for (name, _, bytes) in MSLUG2_FILES {
+            send_metal_slug_file(&mut pocket_sync, name, bytes);
+        }
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
+        test_json::write_text(&root.path().join(MSLUG2_SAVE), "memory card");
+        // Nothing is pushed: RomM has no answer for one.
+        let mut pocket_sync = unhashed();
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
+        let game = [("game", "Metal Slug 2 (mslug2)")];
+        assert_logged(
+            &pocket_sync.lines,
+            &english().fill(Key::SaveFileNotHashed, &game),
+        );
+        // Nor does it hold the game on the Pocket.
+        let mut pocket_sync = romm_with_games(&json!([]));
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now", "Sync"]);
+        assert!(metal_slug_record(&root).is_null());
     }
 
     /// Forgets every game the card at `root` records, as a first sync stopped before recording what it
@@ -8572,6 +8767,9 @@ mod tests {
         let url = "https://romm.example.com/api/firmware/21/content/neogeo.zip";
         pocket_sync.respond("GET", url, 206, zip);
         ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
+        let is_zip = |url: &str| url.ends_with("/neogeo.zip");
+        let downloads = pocket_sync.sent.iter().filter(|sent| is_zip(&sent.url));
+        assert_eq!(downloads.count(), 1);
         for (name, source) in [
             ("uni-bios_4_0.rom", "neogeo.zip/uni-bios_4_0.rom"),
             ("sfix.sfix", "neogeo.zip/sfix.sfix"),
@@ -8599,10 +8797,11 @@ mod tests {
         zip["platform_id"] = json!(42);
         let mut pocket_sync = romm_listing_metal_slug();
         pocket_sync.respond("GET", FIRMWARE, 200, json!([zip]).to_string());
-        // Not the file RomM listed. Answered once: asking again fails the test.
+        // Not the file RomM listed.
         let url = "https://romm.example.com/api/firmware/21/content/neogeo.zip";
         pocket_sync.respond("GET", url, 206, "A ZIP");
         ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
+        assert_eq!(times_sent(&pocket_sync, url), 1);
         let reason = english().get(Key::DownloadWrongHash).to_string();
         for name in ["uni-bios_4_0.rom", "sfix.sfix"] {
             let path = format!("Assets/ng/common/{name}");
