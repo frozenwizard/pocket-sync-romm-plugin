@@ -61,26 +61,54 @@ pub enum Plan {
 /// What to do with a chosen Neo Geo game, planned as one (Architecture §9.6, step 5).
 #[derive(Debug, PartialEq)]
 pub enum SetPlan {
-    /// Copy all its files: it isn't on the Pocket yet.
-    Add,
-    /// Copy these files again, each to its recorded path: they're gone from the card.
-    ReAdd(Vec<Choice>),
-    /// Copy these files, each over the game's own at its path or where nothing is: they changed in
-    /// RomM, or the core loads them now and didn't before. Those gone from the card are among them.
-    Update(Vec<Choice>),
-    /// Move its files: RomM renamed its folder.
-    Rename(Vec<FileMove>),
+    /// Copy the files of `copy`, as `kind` says, each over the game's own at its path or where
+    /// nothing is. Repair: first record those of `adopt`, on the card already and identical to
+    /// RomM's. One of the two may be empty.
+    Files {
+        copy: Vec<Choice>,
+        kind: SetCopyKind,
+        adopt: Vec<Choice>,
+    },
+    /// Move its files as `moves` says: RomM renamed its folder. Repair may instead finish a move a
+    /// stopped sync left partway: `moved` are the files that sync moved, to record, with `moves`
+    /// empty when that's all of them, and `copy` are those then to copy to the new folder, missing,
+    /// damaged or changed in RomM.
+    Rename {
+        moves: Vec<FileMove>,
+        moved: Vec<FileMove>,
+        copy: Vec<Choice>,
+    },
     /// Keep its folder: RomM renamed it, but something is already at this path, one of its files'
     /// new ones.
     RenameBlocked(String),
     /// Nothing: its files are on the Pocket, and RomM's are the ones they came from.
     OnPocket,
-    /// Skip it: something the plugin didn't put there is already at this path, one of its files'.
+    /// Skip it: something that isn't recorded as the plugin's is already at this path, one of its
+    /// files', and for Repair, isn't identical to RomM's.
     InTheWay(String),
     /// Skip it: the plugin put this game, which stays on the Pocket, at one of its files' paths.
     SamePath(u64),
     /// Leave it: the manifest records one of its files at this path, outside `Assets/`.
     NotInAssets(String),
+    /// Repair: skip it, something is at this path, one of its files', and RomM has no hash to show
+    /// it's the same file.
+    NoHash(String),
+    /// Repair: leave it as it is, its file at this path can't be read back to check it.
+    NotReadBack(String, FileError),
+}
+
+/// How a Neo Geo game's files are copied onto the Pocket. When they're copied for several reasons,
+/// it's the last of them here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SetCopyKind {
+    /// For the first time.
+    Add,
+    /// They're gone from the card.
+    ReAdd,
+    /// They changed in RomM, or the core loads them now and didn't before.
+    Update,
+    /// Repair: they aren't the files the plugin wrote.
+    Repair,
 }
 
 /// What planning learns about the card's files.
@@ -377,8 +405,8 @@ fn extension(path: &str) -> Option<&str> {
 /// What to do with Neo Geo game `game_id`, chosen as `choice`, given what `plan` is given. A game on
 /// the Pocket is updated in its recorded folder, and moved only once its files are RomM's, so one
 /// whose files changed too is moved by the next sync. One with no file left there goes to RomM's
-/// folder, where a sync stopped after moving it left its files. A file of it the core no longer loads stays,
-/// and isn't copied again.
+/// folder, and Repair finishes a move a stopped sync left partway. A file of it the core no longer
+/// loads stays, and isn't copied again.
 pub fn plan_set(
     game_id: u64,
     choice: &SetChoice,
@@ -386,70 +414,251 @@ pub fn plan_set(
     removing: &BTreeSet<u64>,
     card: &impl OnCard,
 ) -> SetPlan {
-    let taken = |path: &str| match taken(game_id, path, manifest, removing, card)? {
-        Plan::SamePath(other) => Some(SetPlan::SamePath(other)),
-        _ => Some(SetPlan::InTheWay(path.into())),
-    };
-    let skip_new = || choice.files.iter().find_map(|file| taken(&file.path));
-    let Some(record) = manifest.game(game_id) else {
-        return skip_new().unwrap_or(SetPlan::Add);
+    let taken = |path: &str| taken(game_id, path, manifest, removing, card);
+    plan_set_or_skip(manifest.game(game_id), choice, &taken, card).unwrap_or_else(|skip| skip)
+}
+
+/// `plan_set`, for the game recorded as `record`, if it is. `taken` says why nothing of it can go at
+/// a path. The error is the plan that leaves the whole game as it is.
+fn plan_set_or_skip(
+    record: Option<&GameRecord>,
+    choice: &SetChoice,
+    taken: &impl Fn(&str) -> Option<Plan>,
+    card: &impl OnCard,
+) -> Result<SetPlan, SetPlan> {
+    let Some(record) = record else {
+        return new_set(choice, SetCopyKind::Add, taken, card);
     };
     let mut recorded = Vec::new();
     for file in &record.files {
-        match AssetPath::new(&file.path) {
-            Some(at) => recorded.push((at, file)),
-            None => return SetPlan::NotInAssets(file.path.clone()),
-        }
+        let at = AssetPath::new(&file.path);
+        let at = at.ok_or_else(|| SetPlan::NotInAssets(file.path.clone()))?;
+        recorded.push((at, file));
     }
     let folder = recorded
         .first()
         .map_or(choice.folder_path.as_str(), |(at, _)| at.folder());
     let renamed = !card::same_path(folder, &choice.folder_path);
-    if renamed && !recorded.iter().any(|(at, _)| card.has(at.as_str())) {
-        return skip_new().unwrap_or_else(|| SetPlan::ReAdd(choice.files.clone()));
+    let mut moves = Vec::new();
+    // Those a stopped sync moved to RomM's folder already, before recording it.
+    let mut moved = Vec::new();
+    if renamed {
+        for (from, file) in &recorded {
+            let name = card::file_name(from.as_str());
+            let to = format!("{}/{name}", choice.folder_path);
+            let to = AssetPath::new(&to).ok_or(SetPlan::RenameBlocked(to))?;
+            let from = from.clone();
+            if card.has(from.as_str()) {
+                moves.push(FileMove { from, to });
+                continue;
+            }
+            if taken(to.as_str()) != Some(Plan::InTheWay) {
+                continue;
+            }
+            // Gone from its folder, with something at its new path: perhaps a stopped sync moved it.
+            // Sync now, which doesn't read it, leaves the game to Repair. Moving the rest would
+            // forget this file, and copying it to its old folder would leave it unable to follow.
+            let left = || SetPlan::InTheWay(to.as_str().into());
+            if !card.reads_back() {
+                return Err(left());
+            }
+            let chosen = choice.file_named(name);
+            let romms = chosen.and_then(|chosen| chosen.fingerprint());
+            let is_ours = holds(card, to.as_str(), &file.fingerprint())?
+                || match romms {
+                    Some(romms) => holds(card, to.as_str(), &romms)?,
+                    None => false,
+                };
+            if is_ours {
+                moved.push(FileMove { from, to });
+            } else if chosen.is_some() {
+                return Err(left());
+            }
+        }
+        if moves.is_empty() && moved.is_empty() {
+            return new_set(choice, SetCopyKind::ReAdd, taken, card);
+        }
+        if !moved.is_empty() {
+            return finish_move(choice, &recorded, moves, moved, taken, card);
+        }
     }
-    let mut to_copy = Vec::new();
-    let mut updates = false;
+    let mut files = SetFiles::default();
     for file in &choice.files {
         let name = card::file_name(&file.path);
-        let mut files = recorded.iter();
-        let own = files.find(|(at, _)| card::same_path(card::file_name(at.as_str()), name));
+        let named = |path: &str| card::same_path(card::file_name(path), name);
+        let own = recorded.iter().find(|(at, _)| named(at.as_str()));
         let path = own.map_or(format!("{folder}/{name}"), |(at, _)| at.as_str().into());
-        let on_card = own.is_some() && card.has(&path);
-        let differs = own.is_none_or(|(_, own)| changed(&file.file, own));
-        if on_card && !differs {
-            continue;
-        }
-        if !on_card && let Some(skip) = taken(&path) {
-            return skip;
-        }
-        updates |= on_card || own.is_none();
-        to_copy.push(Choice {
+        let file = Choice {
             path,
             ..file.clone()
-        });
-    }
-    if !to_copy.is_empty() {
-        return match updates {
-            true => SetPlan::Update(to_copy),
-            false => SetPlan::ReAdd(to_copy),
         };
+        files.plan(file, own.map(|(_, file)| *file), taken, card)?;
+    }
+    if !files.is_empty() {
+        return Ok(files.into());
     }
     if !renamed {
-        return SetPlan::OnPocket;
+        return Ok(SetPlan::OnPocket);
     }
-    let mut moves = Vec::new();
-    for (from, _) in recorded {
-        if !card.has(from.as_str()) {
-            continue;
-        }
-        let to = format!("{}/{}", choice.folder_path, card::file_name(from.as_str()));
-        match (AssetPath::new(&to), taken(&to)) {
-            (Some(to), None) => moves.push(FileMove { from, to }),
-            _ => return SetPlan::RenameBlocked(to),
+    free_to_move(&moves, taken)?;
+    Ok(SetPlan::Rename {
+        moves,
+        moved,
+        copy: Vec::new(),
+    })
+}
+
+/// Whether nothing is where `moves` puts a Neo Geo game's files. The error is the plan that keeps
+/// its folder.
+fn free_to_move(moves: &[FileMove], taken: &impl Fn(&str) -> Option<Plan>) -> Result<(), SetPlan> {
+    let blocked = |moving: &&FileMove| taken(moving.to.as_str()).is_some();
+    match moves.iter().find(blocked) {
+        Some(blocked) => Err(SetPlan::RenameBlocked(blocked.to.as_str().into())),
+        None => Ok(()),
+    }
+}
+
+/// Repair's plan for a Neo Geo game whose files, `recorded`, a stopped sync was moving to its
+/// choice's folder: `moved` are there already, and `moves` are still to move. Whatever else is to be
+/// copied goes to the new folder. The error is the plan that leaves the game as it is.
+fn finish_move(
+    choice: &SetChoice,
+    recorded: &[(AssetPath, &FileRecord)],
+    moves: Vec<FileMove>,
+    moved: Vec<FileMove>,
+    taken: &impl Fn(&str) -> Option<Plan>,
+    card: &impl OnCard,
+) -> Result<SetPlan, SetPlan> {
+    free_to_move(&moves, taken)?;
+    let mut copy = Vec::new();
+    for file in &choice.files {
+        let name = card::file_name(&file.path);
+        let named = |path: &AssetPath| card::same_path(card::file_name(path.as_str()), name);
+        let own = recorded.iter().find(|(at, _)| named(at));
+        let copied = match own {
+            Some((_, own)) if moved.iter().any(|moved| named(&moved.to)) => {
+                changed(&file.file, own)
+            }
+            Some((at, own)) if card.has(at.as_str()) => {
+                let mut files = SetFiles::default();
+                let path = at.as_str().into();
+                let here = Choice {
+                    path,
+                    ..file.clone()
+                };
+                files.plan(here, Some(own), taken, card)?;
+                !files.is_empty()
+            }
+            // Nowhere on the card, unless it's at its new path unrecorded: once the game is recorded
+            // there, the next Repair adopts it.
+            _ => {
+                let mut files = SetFiles::default();
+                files.plan(file.clone(), None, taken, card)?;
+                !files.copy.is_empty()
+            }
+        };
+        if copied {
+            copy.push(file.clone());
         }
     }
-    SetPlan::Rename(moves)
+    Ok(SetPlan::Rename { moves, moved, copy })
+}
+
+/// What to do with a Neo Geo game that has no file the manifest records on the card, going to its
+/// choice's folder, copied as `kind`. The error is the plan that skips it: the whole folder is left
+/// alone when one of its files there isn't identical to RomM's.
+fn new_set(
+    choice: &SetChoice,
+    kind: SetCopyKind,
+    taken: &impl Fn(&str) -> Option<Plan>,
+    card: &impl OnCard,
+) -> Result<SetPlan, SetPlan> {
+    let mut files = SetFiles::default();
+    for file in &choice.files {
+        files.plan(file.clone(), None, taken, card)?;
+    }
+    let SetFiles { copy, adopt, .. } = files;
+    Ok(SetPlan::Files { copy, kind, adopt })
+}
+
+/// The files of a Neo Geo game to copy, and to record as they are, as `SetPlan::Files` has them.
+#[derive(Default)]
+struct SetFiles {
+    copy: Vec<Choice>,
+    kind: Option<SetCopyKind>,
+    adopt: Vec<Choice>,
+}
+
+impl SetFiles {
+    /// Adds what to do with `file`, whose path is where it is or goes, and which the manifest
+    /// records there as `own`, if it does. Nothing is added when it's on the Pocket as it should
+    /// be. The error is the plan that leaves the whole game as it is.
+    fn plan(
+        &mut self,
+        file: Choice,
+        own: Option<&FileRecord>,
+        taken: &impl Fn(&str) -> Option<Plan>,
+        card: &impl OnCard,
+    ) -> Result<(), SetPlan> {
+        let path = file.path.as_str();
+        let kind = match own.filter(|_| card.has(path)) {
+            Some(own) => {
+                if card.reads_back() && !holds(card, path, &own.fingerprint())? {
+                    // An update stopped before recording it leaves RomM's file there.
+                    if let Some(romms) = file.fingerprint()
+                        && holds(card, path, &romms)?
+                    {
+                        self.adopt.push(file);
+                        return Ok(());
+                    }
+                    SetCopyKind::Repair
+                } else if changed(&file.file, own) {
+                    SetCopyKind::Update
+                } else {
+                    return Ok(());
+                }
+            }
+            None => match taken(path) {
+                None if own.is_some() => SetCopyKind::ReAdd,
+                None => SetCopyKind::Update,
+                Some(Plan::SamePath(other)) => return Err(SetPlan::SamePath(other)),
+                Some(_) if card.reads_back() => {
+                    let romms = file.fingerprint();
+                    let romms = romms.ok_or_else(|| SetPlan::NoHash(path.into()))?;
+                    if !holds(card, path, &romms)? {
+                        return Err(SetPlan::InTheWay(path.into()));
+                    }
+                    self.adopt.push(file);
+                    return Ok(());
+                }
+                Some(_) => return Err(SetPlan::InTheWay(path.into())),
+            },
+        };
+        self.kind = self.kind.max(Some(kind));
+        self.copy.push(file);
+        Ok(())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.copy.is_empty() && self.adopt.is_empty()
+    }
+}
+
+impl From<SetFiles> for SetPlan {
+    fn from(files: SetFiles) -> Self {
+        SetPlan::Files {
+            copy: files.copy,
+            // Only without a kind when there are none to copy.
+            kind: files.kind.unwrap_or(SetCopyKind::Add),
+            adopt: files.adopt,
+        }
+    }
+}
+
+/// `OnCard::holds`, the error being the plan that leaves a Neo Geo game as it is.
+fn holds(card: &impl OnCard, path: &str, fingerprint: &Fingerprint) -> Result<bool, SetPlan> {
+    let held = card.holds(path, fingerprint);
+    held.map_err(|error| SetPlan::NotReadBack(path.into(), error))
 }
 
 /// Why nothing of game `game_id` can go at `path`: a game that stays on the Pocket holds it, or

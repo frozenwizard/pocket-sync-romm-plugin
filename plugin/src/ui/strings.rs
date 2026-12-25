@@ -244,6 +244,8 @@ keys! {
     ReAdding => "log.re_adding",
     ReAddingFiles => "log.re_adding_files",
     UpdatingFiles => "log.updating_files",
+    RepairingFiles => "log.repairing_files",
+    AdoptedFiles => "log.adopted_files",
     RenamingFolder => "log.renaming_folder",
     FolderRenameBlocked => "log.folder_rename_blocked",
     CopyingGame => "log.copying_game",

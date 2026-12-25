@@ -208,8 +208,13 @@ impl Card {
     /// Moves the managed files of a Neo Geo game, whose folder RomM renamed, as `moves` says,
     /// never replacing anything there: that's `IoProblem::Exists`.
     /// When one can't be moved, those moved before it are moved back, and the error says at which
-    /// new path, and why. The folder left goes when that empties it.
-    pub fn rename_set(&self, moves: &[FileMove]) -> Result<(), (String, FileError)> {
+    /// new path, and why. The folder left goes when that empties it, as it does when a stopped sync
+    /// moved the last files in it, which are among `already_moved`.
+    pub fn rename_set(
+        &self,
+        moves: &[FileMove],
+        already_moved: &[FileMove],
+    ) -> Result<(), (String, FileError)> {
         for (index, FileMove { from, to }) in moves.iter().enumerate() {
             let moved = fs::create_dir_all(self.root.join(to.folder()))
                 .map_err(FileError::from)
@@ -224,7 +229,7 @@ impl Card {
                 return Err((to.as_str().into(), error));
             }
         }
-        for FileMove { from, .. } in moves {
+        for FileMove { from, .. } in moves.iter().chain(already_moved) {
             self.delete_empty_set_folder(from.as_str());
         }
         Ok(())
@@ -455,7 +460,7 @@ mod tests {
         });
         let exists = FileError::Io(IoProblem::Exists);
         let blocked = path("new", "crom0").as_str().to_string();
-        assert_eq!(card.rename_set(&moves), Err((blocked, exists)));
+        assert_eq!(card.rename_set(&moves, &[]), Err((blocked, exists)));
         assert!(card.has(path("old", "prom").as_str()));
         assert!(!card.has(path("new", "prom").as_str()));
     }

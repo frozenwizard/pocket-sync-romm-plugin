@@ -234,6 +234,8 @@
     "re_adding": "{game}'s file was deleted from the Pocket, so it's copied again.",
     "re_adding_files": "Files of {game} were deleted from the Pocket, so they're copied again: {files}.",
     "updating_files": "{game}: RomM's files changed, so these are copied to {path}: {files}…",
+    "repairing_files": "{game}: files in {path} are missing, damaged or changed in RomM, so RomM's are copied again: {files}…",
+    "adopted_files": "✅ {game}: files in {path} are identical to RomM's, so they're recorded as RomM Sync's without copying them again: {files}.",
     "renaming_folder": "Moving {game} to {path}, its folder's new name in RomM…",
     "folder_rename_blocked": "⚠️ {game}: RomM renamed its folder, but something is already at {path}, so it stays in its folder on the Pocket, and the next sync tries again.",
     "copying_game": "Copying {game} to {path}…",

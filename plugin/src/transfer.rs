@@ -257,6 +257,35 @@ pub fn copy_set(
     Ok(set_record(records))
 }
 
+/// The record of Neo Geo game `game` with `files`, on the card already and identical to RomM's:
+/// Repair adopts them without copying them. It keeps `recorded`'s other files in their folder.
+/// `added_at` is when the game was first put on the Pocket.
+pub fn adopted_set(
+    game: &Game,
+    files: &[Choice],
+    recorded: Option<&GameRecord>,
+    added_at: &str,
+) -> GameRecord {
+    let mut records = recorded.map_or(Vec::new(), |record| files_beside(record, files));
+    for choice in files {
+        // Only a file with a fingerprint is shown to be identical.
+        let Some(romms) = choice.fingerprint() else {
+            continue;
+        };
+        let path = choice.path.clone();
+        let record = file_record(&choice.file, path, romms, Source::File);
+        match records
+            .iter_mut()
+            .find(|own| card::same_path(&own.path, &record.path))
+        {
+            Some(own) => *own = record,
+            None => records.push(record),
+        }
+    }
+    let platform = card::NEO_GEO_PLATFORM.into();
+    GameRecord::new(game.log_name(), platform, records, added_at.into())
+}
+
 /// The files of `recorded` in the folder `files` go to. Those recorded in another are gone from the
 /// card: RomM renamed the game's folder, and it's copied to the new one.
 fn files_beside(recorded: &GameRecord, files: &[Choice]) -> Vec<FileRecord> {
@@ -285,7 +314,7 @@ fn file_record(file: &RommFile, path: String, written: Fingerprint, source: Sour
     FileRecord {
         path,
         size: written.size,
-        md5: written.md5,
+        md5: written.md5.to_ascii_lowercase(),
         romm_file_id: file.id,
         romm_file_name: file.name.clone(),
         romm_file_size: file.size,
