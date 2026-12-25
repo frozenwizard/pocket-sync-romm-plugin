@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use super::{Choice, RommFile, Skip, Unpack};
-use crate::card::{InstanceJsons, NEO_GEO_PLATFORM, SETS_FOLDER, same_path};
+use crate::card::{InstanceJsons, NEO_GEO_PLATFORM, SETS_FOLDER, file_name, same_path};
 use crate::romm::Game;
 
 /// A Darksoft set's files, chosen to go on the Pocket.
@@ -14,6 +14,14 @@ pub struct SetChoice {
     pub folder_path: String,
     /// The files the core loads, each going into the folder.
     pub files: Vec<Choice>,
+}
+
+impl SetChoice {
+    /// The file that goes into its folder as `name`, if one does.
+    pub fn file_named(&self, name: &str) -> Option<&Choice> {
+        let mut files = self.files.iter();
+        files.find(|file| same_path(file_name(&file.path), name))
+    }
 }
 
 /// Why there are no instance JSONs to choose Neo Geo games' files by.
