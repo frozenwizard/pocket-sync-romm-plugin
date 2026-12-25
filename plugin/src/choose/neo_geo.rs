@@ -3,9 +3,11 @@
 
 use std::collections::HashMap;
 
-use super::{Choice, RommFile, Skip, Unpack};
-use crate::card::{InstanceJsons, NEO_GEO_PLATFORM, SETS_FOLDER, file_name, same_path};
-use crate::romm::Game;
+use super::{Choice, RommFile, Skip, Unpack, base_name, is_zip};
+use crate::card::{
+    InstanceJsons, NEO_GEO_PLATFORM, SETS_FOLDER, file_name, same_path, without_extension,
+};
+use crate::romm::{Game, GameFile};
 
 /// A Darksoft set's files, chosen to go on the Pocket.
 #[derive(Debug, PartialEq)]
@@ -17,6 +19,12 @@ pub struct SetChoice {
 }
 
 impl SetChoice {
+    /// Whether it's in a zip RomM didn't list the contents of, so it may not be a Darksoft set.
+    fn is_unlisted(&self) -> bool {
+        let mut files = self.files.iter();
+        files.any(|file| matches!(file.unpack, Unpack::UnlistedNamed(_)))
+    }
+
     /// The file that goes into its folder as `name`, if one does.
     pub fn file_named(&self, name: &str) -> Option<&Choice> {
         let mut files = self.files.iter();
@@ -45,31 +53,42 @@ impl From<NoInstanceJsons> for Skip {
 
 /// Each of `games`' files and where they go on the Pocket, or why it's skipped, in the order of
 /// `games`, which are all Neo Geo games. `instance_jsons` are the Neo Geo core's, or why there are
-/// none. Of two games with the same folder, as the card compares names, the first keeps it.
+/// none. With `unzip_unlisted`, a zip RomM didn't list the contents of is chosen too, to look inside
+/// once downloaded. Of two games with the same folder, as the card compares names, the first keeps
+/// it, except that such a zip, which may not be a Darksoft set, gives way to a game that's known to be
+/// one.
 pub fn choose_sets<'a>(
     games: impl IntoIterator<Item = &'a Game>,
     instance_jsons: Result<&InstanceJsons, NoInstanceJsons>,
+    unzip_unlisted: bool,
 ) -> Vec<Result<SetChoice, Skip>> {
-    let mut claimed = HashMap::<String, String>::new();
     let mut chosen = Vec::new();
     for game in games {
-        let choice = choose_set(game, instance_jsons).and_then(|choice| {
+        chosen.push((game, choose_set(game, instance_jsons, unzip_unlisted)));
+    }
+    let mut claimed = HashMap::<String, String>::new();
+    for unlisted in [false, true] {
+        for (game, chosen) in &mut chosen {
+            let Ok(choice) = chosen else { continue };
+            if choice.is_unlisted() != unlisted {
+                continue;
+            }
             let claim = choice.folder_path.to_lowercase();
             if let Some(first) = claimed.get(&claim) {
-                return Err(Skip::SamePath(first.clone()));
+                *chosen = Err(Skip::SamePath(first.clone()));
+            } else {
+                claimed.insert(claim, game.log_name());
             }
-            claimed.insert(claim, game.log_name());
-            Ok(choice)
-        });
-        chosen.push(choice);
+        }
     }
-    chosen
+    chosen.into_iter().map(|(_, chosen)| chosen).collect()
 }
 
 /// The files of `game` the core loads and where they go, or why it's skipped.
 fn choose_set(
     game: &Game,
     instance_jsons: Result<&InstanceJsons, NoInstanceJsons>,
+    unzip_unlisted: bool,
 ) -> Result<SetChoice, Skip> {
     if game.is_physical {
         return Err(Skip::Physical);
@@ -78,12 +97,14 @@ fn choose_set(
         return Err(Skip::Missing);
     }
     let instance_jsons = instance_jsons?;
-    // A game that's one file, such as a MAME zip, isn't a folder of files.
-    let folder = game
-        .fs_name
-        .as_deref()
-        .filter(|_| game.has_multiple_files)
-        .ok_or(Skip::NotDarksoft)?;
+    let set = match game.has_multiple_files {
+        true => Set::Folder(game),
+        false => zipped_set(game, unzip_unlisted)?,
+    };
+    let folder = match &set {
+        Set::Folder(game) => game.fs_name.as_deref().ok_or(Skip::NotDarksoft)?,
+        Set::Zip(zip) => without_extension(&zip.file_name),
+    };
     // An instance JSON only holds names the card can hold, so a folder or file matching one's is
     // safe to write.
     let instance_json = instance_jsons
@@ -93,20 +114,19 @@ fn choose_set(
     let mut files = Vec::new();
     let mut lacking = Vec::new();
     for needed in &instance_json.files {
-        // A file in a folder inside the set's isn't one the core loads.
-        let file = game
-            .files
-            .iter()
-            .find(|file| file.is_top_level && file.is_game() && same_path(&file.file_name, needed));
-        match file {
-            Some(file) => files.push(Choice {
+        match set.file(needed) {
+            Some((name, file, unpack)) => files.push(Choice {
                 platform: NEO_GEO_PLATFORM,
-                path: format!("{folder_path}/{}", file.file_name),
+                path: format!("{folder_path}/{name}"),
                 file: RommFile::from(file),
-                unpack: Unpack::No,
+                unpack,
             }),
             None => lacking.push(needed.clone()),
         }
+    }
+    // A MAME zip can have the name of a folder the core loads.
+    if files.is_empty() && matches!(set, Set::Zip(_)) {
+        return Err(Skip::NotDarksoft);
     }
     if !lacking.is_empty() {
         return Err(Skip::SetLacksFiles(lacking));
@@ -114,11 +134,56 @@ fn choose_set(
     Ok(SetChoice { folder_path, files })
 }
 
+/// Where RomM has a game's files.
+enum Set<'a> {
+    /// In the game's folder.
+    Folder(&'a Game),
+    /// In this zip, named after the folder.
+    Zip(&'a GameFile),
+}
+
+impl<'a> Set<'a> {
+    /// Its file `needed`, as the card compares names: its name, RomM's file to download, and how
+    /// that becomes it. One in a zip RomM didn't list is taken to be there.
+    fn file(&self, needed: &'a str) -> Option<(&'a str, &'a GameFile, Unpack)> {
+        match self {
+            // A file in a folder inside the set's isn't one the core loads.
+            Set::Folder(game) => {
+                let mut files = game.files.iter();
+                let file = files.find(|file| {
+                    file.is_top_level && file.is_game() && same_path(&file.file_name, needed)
+                })?;
+                Some((&file.file_name, file, Unpack::No))
+            }
+            Set::Zip(zip) => {
+                let Some(members) = &zip.archive_members else {
+                    return Some((needed, zip, Unpack::UnlistedNamed(needed.into())));
+                };
+                let mut members = members.iter();
+                let member = members.find(|member| same_path(base_name(&member.name), needed))?;
+                Some((base_name(&member.name), zip, Unpack::Listed(member.clone())))
+            }
+        }
+    }
+}
+
+/// The zip that `game`, which is one file, is in, or why it's skipped.
+fn zipped_set(game: &Game, unzip_unlisted: bool) -> Result<Set<'_>, Skip> {
+    let mut files = game.files.iter();
+    let zip = files
+        .find(|file| file.is_game() && is_zip(&file.file_name))
+        .ok_or(Skip::NotDarksoft)?;
+    match zip.archive_members.is_some() || unzip_unlisted {
+        true => Ok(Set::Zip(zip)),
+        false => Err(Skip::ZipNotListed),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::card::{InstanceJson, test_instance_jsons};
-    use crate::romm::GameFile;
+    use crate::romm::ArchiveMember;
 
     const FILES: [&str; 5] = ["srom", "prom", "crom0", "m1rom", "vroma0"];
 
@@ -168,7 +233,7 @@ mod tests {
     }
 
     fn choose_one(game: &Game) -> Result<SetChoice, Skip> {
-        choose_sets([game], Ok(&instance_jsons())).remove(0)
+        choose_sets([game], Ok(&instance_jsons()), false).remove(0)
     }
 
     #[test]
@@ -228,7 +293,57 @@ mod tests {
     fn a_mame_zip_isnt_a_darksoft_set() {
         let mut zip = set("Metal Slug 2", "mslug2.zip", &["mslug2.zip"]);
         zip.has_multiple_files = false;
+        zip.files[0].archive_members = Some(vec![member("241-p1.p1"), member("241-c1.c1")]);
         assert_eq!(choose_one(&zip), Err(Skip::NotDarksoft));
+        // Nor is another kind of file.
+        let mut other = set("Metal Slug 2", "mslug2.neo", &["mslug2.neo"]);
+        other.has_multiple_files = false;
+        assert_eq!(choose_one(&other), Err(Skip::NotDarksoft));
+    }
+
+    fn member(name: &str) -> ArchiveMember {
+        ArchiveMember {
+            name: name.into(),
+            size: 4096,
+            md5_hash: Some("0123456789abcdef0123456789abcdef".into()),
+        }
+    }
+
+    #[test]
+    fn a_zipped_sets_files_go_to_the_folder_named_after_the_zip() {
+        let mut zip = set("Metal Slug 2", "mslug2.zip", &["mslug2.zip"]);
+        zip.has_multiple_files = false;
+        let members = FILES.map(|name| member(&format!("mslug2/{name}")));
+        zip.files[0].archive_members = Some(members.to_vec());
+        let chosen = choose_one(&zip).unwrap();
+        assert_eq!(chosen.folder_path, "Assets/ng/common/mslug2");
+        assert_eq!(chosen.files.len(), FILES.len());
+        assert_eq!(chosen.files[1].path, "Assets/ng/common/mslug2/prom");
+        assert_eq!(chosen.files[1].file.name, "mslug2.zip");
+        assert_eq!(chosen.files[1].unpack, Unpack::Listed(members[1].clone()));
+        // One lacking a file the core loads is skipped, naming it.
+        zip.files[0].archive_members = Some(members[1..].to_vec());
+        let lacks_srom = Err(Skip::SetLacksFiles(vec!["srom".into()]));
+        assert_eq!(choose_one(&zip), lacks_srom);
+    }
+
+    #[test]
+    fn a_zip_romm_didnt_list_is_chosen_only_when_theyre_looked_inside() {
+        let mut zip = set("Metal Slug 2", "mslug2.zip", &["mslug2.zip"]);
+        zip.has_multiple_files = false;
+        assert_eq!(choose_one(&zip), Err(Skip::ZipNotListed));
+        let chosen = choose_sets([&zip], Ok(&instance_jsons()), true).remove(0);
+        let chosen = chosen.unwrap();
+        assert_eq!(chosen.files[1].path, "Assets/ng/common/mslug2/prom");
+        assert_eq!(chosen.files[1].unpack, Unpack::UnlistedNamed("prom".into()));
+        // It may be a MAME zip, so it never takes the folder from a Darksoft set, even one after it.
+        let folder = set("Metal Slug 2", "mslug2", &FILES);
+        let chosen = choose_sets([&zip, &folder], Ok(&instance_jsons()), true);
+        assert_eq!(
+            chosen[0],
+            Err(Skip::SamePath("Metal Slug 2 (mslug2)".into()))
+        );
+        assert!(chosen[1].is_ok());
     }
 
     #[test]
@@ -241,14 +356,14 @@ mod tests {
     #[test]
     fn without_the_core_a_set_is_skipped() {
         let mslug2 = set("Metal Slug 2", "mslug2", &FILES);
-        let chosen = choose_sets([&mslug2], Err(NoInstanceJsons::NoCore));
+        let chosen = choose_sets([&mslug2], Err(NoInstanceJsons::NoCore), false);
         assert_eq!(chosen, [Err(Skip::NoNeoGeoCore)]);
     }
 
     #[test]
     fn a_core_that_cant_be_read_isnt_said_to_lack_a_sets_instance_json() {
         let mslug2 = set("Metal Slug 2", "mslug2", &FILES);
-        let chosen = choose_sets([&mslug2], Err(NoInstanceJsons::Unread));
+        let chosen = choose_sets([&mslug2], Err(NoInstanceJsons::Unread), false);
         assert_eq!(chosen, [Err(Skip::NeoGeoCoreUnread)]);
     }
 
@@ -259,7 +374,7 @@ mod tests {
         let mut missing = set("Metal Slug 2", "mslug2", &FILES);
         missing.missing_from_fs = true;
         assert_eq!(
-            choose_sets([&physical, &missing], Err(NoInstanceJsons::NoCore)),
+            choose_sets([&physical, &missing], Err(NoInstanceJsons::NoCore), false),
             [Err(Skip::Physical), Err(Skip::Missing)]
         );
     }
@@ -269,7 +384,7 @@ mod tests {
         let first = set("Metal Slug 2", "mslug2", &FILES);
         let second = set("Metal Slug 2 (again)", "MSLUG2", &FILES);
         let lacking = set("Metal Slug 2 (bad)", "mslug2", &[]);
-        let chosen = choose_sets([&lacking, &first, &second], Ok(&instance_jsons()));
+        let chosen = choose_sets([&lacking, &first, &second], Ok(&instance_jsons()), false);
         // A set that's skipped doesn't take the folder.
         assert!(matches!(chosen[0], Err(Skip::SetLacksFiles(_))));
         assert!(chosen[1].is_ok());

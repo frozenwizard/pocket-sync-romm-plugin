@@ -257,6 +257,7 @@ keys! {
     DownloadWrongSize => "log.download_wrong_size",
     DownloadWrongHash => "log.download_wrong_hash",
     GameZipUnreadable => "log.game_zip_unreadable",
+    ZipNotDarksoft => "log.zip_not_darksoft",
     NotInZip => "log.not_in_zip",
     WrongMember => "log.wrong_member",
     NoFileInZip => "log.no_file_in_zip",

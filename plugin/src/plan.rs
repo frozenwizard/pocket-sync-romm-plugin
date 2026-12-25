@@ -366,12 +366,24 @@ fn changed(romm: &RommFile, file: &FileRecord) -> bool {
     same_hash(romm, file).map_or(romm.size != file.romm_file_size, |same| !same)
 }
 
+/// Whether RomM's file for `choice`, one of a Neo Geo game's, isn't the one the plugin wrote as
+/// `own`: by its own size and hash, since the zip it may be in changes with any file inside. Without
+/// a hash for it, whether RomM's file changed.
+fn set_file_changed(choice: &Choice, own: &FileRecord) -> bool {
+    match choice.fingerprint() {
+        Some(romms) => romms.size != own.size || !same_md5(&romms.md5, &own.md5),
+        None => changed(&choice.file, own),
+    }
+}
+
 /// Whether `choice` puts its game somewhere other than `recorded`, its path now, as the card
 /// compares names. A zip RomM didn't list gets its extension from the file inside, so only its
 /// name without the extension is known.
 fn moves(choice: &Choice, recorded: &str) -> bool {
     match &choice.unpack {
-        Unpack::Unlisted { stem, .. } => !card::same_path(stem, without_extension(recorded)),
+        Unpack::UnlistedByExtension { stem, .. } => {
+            !card::same_path(stem, card::without_extension(recorded))
+        }
         _ => !card::same_path(&choice.path, recorded),
     }
 }
@@ -382,16 +394,10 @@ fn moves(choice: &Choice, recorded: &str) -> bool {
 /// the extension it has.
 fn renamed_to(choice: &Choice, recorded: &str) -> String {
     match (&choice.unpack, extension(recorded)) {
-        (Unpack::Unlisted { stem, .. }, Some(extension)) => format!("{stem}.{extension}"),
+        (Unpack::UnlistedByExtension { stem, .. }, Some(extension)) => {
+            format!("{stem}.{extension}")
+        }
         _ => choice.path.clone(),
-    }
-}
-
-/// `path` without its file's extension.
-fn without_extension(path: &str) -> &str {
-    match path.rsplit_once('.') {
-        Some((stem, extension)) if !extension.contains('/') => stem,
-        _ => path,
     }
 }
 
@@ -537,7 +543,7 @@ fn finish_move(
         let own = recorded.iter().find(|(at, _)| named(at));
         let copied = match own {
             Some((_, own)) if moved.iter().any(|moved| named(&moved.to)) => {
-                changed(&file.file, own)
+                set_file_changed(file, own)
             }
             Some((at, own)) if card.has(at.as_str()) => {
                 let mut files = SetFiles::default();
@@ -612,7 +618,7 @@ impl SetFiles {
                         return Ok(());
                     }
                     SetCopyKind::Repair
-                } else if changed(&file.file, own) {
+                } else if set_file_changed(&file, own) {
                     SetCopyKind::Update
                 } else {
                     return Ok(());
@@ -867,7 +873,7 @@ mod tests {
         // RomM hashed the zip as it is, since it can't look inside, and the file inside is a `.gb`.
         let mut renamed = test_choice("Tetris (World) (Rev 1).zip", 32768, Some(MD5.into()));
         renamed.path = "Assets/gb/common/Tetris (World) (Rev 1).gbc".into();
-        renamed.unpack = Unpack::Unlisted {
+        renamed.unpack = Unpack::UnlistedByExtension {
             extensions: vec!["gbc".into(), "gb".into()],
             stem: "Assets/gb/common/Tetris (World) (Rev 1)".into(),
             region_order: Vec::new(),
