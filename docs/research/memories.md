@@ -23,7 +23,8 @@ The question: can the plugin copy the Pocket's Memories to RomM, and back? When 
 | 68, 32 bytes | Core author | Pocket Sync, `getBinaryMetadata.ts` |
 | 100, 32 bytes | Core name | same |
 | 132, 32 bytes | Core version | `janisc/openfpga-NGPC`, `tools/savinfo.py` |
-| 164 | Game, with its extension: `Final Fantasy V Advance (USA).gba` | Pocket Sync, the real card |
+| 164, 256 bytes | Game, with its extension: `Final Fantasy V Advance (USA).gba` | Pocket Sync, the real card |
+| 420 | Platform: `gba` | Pocket Sync, the real card |
 | 592 | The core's own data | `savinfo.py` |
 | Last 52,756 bytes | Picture, [below](#the-picture) | Pocket Sync, `decodeSaveStateThumbnail.ts` |
 

@@ -520,6 +520,7 @@ name = "plugin"
 version = "0.3.0"
 dependencies = [
  "extism-pdk",
+ "icu_normalizer",
  "md-5",
  "serde",
  "serde_path_to_error",

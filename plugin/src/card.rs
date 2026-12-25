@@ -16,6 +16,7 @@ use crate::hash;
 use crate::romm::SignIn;
 
 mod cores;
+mod memories;
 mod neo_geo;
 
 pub use cores::{BiosFile, Core, Extensions, UnreadableCore};
@@ -834,10 +835,12 @@ pub fn without_extension(path: &str) -> &str {
 /// from small letters: they compare names upper-cased, a character at a time, so a word-final `ς`
 /// and `σ` match as well. Compared without allocating, since Sync now does it for every game.
 pub fn same_path(a: &str, b: &str) -> bool {
-    fn folded(text: &str) -> impl Iterator<Item = char> + '_ {
-        text.chars().flat_map(char::to_uppercase)
-    }
     folded(a).eq(folded(b))
+}
+
+/// `text` as the card compares names: upper-cased, a character at a time.
+pub fn folded(text: &str) -> impl Iterator<Item = char> + '_ {
+    text.chars().flat_map(char::to_uppercase)
 }
 
 /// Whether anything is at `path`, a link included, without following it.

@@ -5,6 +5,7 @@ mod clock;
 mod flow;
 mod hash;
 mod manifest;
+mod memories;
 mod plan;
 mod platforms;
 mod pocket_sync;
