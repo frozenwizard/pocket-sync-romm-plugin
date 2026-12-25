@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::card::{self, AssetPath, Card, FileError, Recovered, Unreadable};
+use crate::card::{self, AssetPath, Card, FileError, FileMove, Recovered, Unreadable};
 use crate::hash::Fingerprint;
 
 /// The manifest's file in the plugin's folder.
@@ -122,6 +122,20 @@ impl GameRecord {
         }
         self.save = kept;
         self.follow_save(save);
+    }
+
+    /// Records a Neo Geo game's files as moved on the Pocket by `moves`. A file that wasn't moved,
+    /// since it was gone from the card, is forgotten: whatever has its name in the new folder isn't
+    /// the plugin's.
+    pub fn record_moves(&mut self, moves: &[FileMove]) {
+        self.files.retain_mut(|file| {
+            let mut moves = moves.iter();
+            let moved = moves.find(|moved| card::same_path(moved.from.as_str(), &file.path));
+            if let Some(moved) = moved {
+                file.path = moved.to.as_str().into();
+            }
+            moved.is_some()
+        });
     }
 
     /// Points its save record at its file's save, after the game got a new name and its save moved

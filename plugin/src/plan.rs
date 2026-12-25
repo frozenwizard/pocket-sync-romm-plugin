@@ -6,9 +6,9 @@
 
 use std::collections::BTreeSet;
 
-use crate::card::{self, AssetPath, FileError};
+use crate::card::{self, AssetPath, FileError, FileMove};
 use crate::choose::neo_geo::SetChoice;
-use crate::choose::{Choice, Unpack};
+use crate::choose::{Choice, RommFile, Unpack};
 use crate::hash::{Fingerprint, same_md5};
 use crate::manifest::{FileRecord, GameRecord, Manifest};
 
@@ -65,7 +65,15 @@ pub enum SetPlan {
     Add,
     /// Copy these files again, each to its recorded path: they're gone from the card.
     ReAdd(Vec<Choice>),
-    /// Nothing: its files are on the Pocket.
+    /// Copy these files, each over the game's own at its path or where nothing is: they changed in
+    /// RomM, or the core loads them now and didn't before. Those gone from the card are among them.
+    Update(Vec<Choice>),
+    /// Move its files: RomM renamed its folder.
+    Rename(Vec<FileMove>),
+    /// Keep its folder: RomM renamed it, but something is already at this path, one of its files'
+    /// new ones.
+    RenameBlocked(String),
+    /// Nothing: its files are on the Pocket, and RomM's are the ones they came from.
     OnPocket,
     /// Skip it: something the plugin didn't put there is already at this path, one of its files'.
     InTheWay(String),
@@ -265,12 +273,8 @@ fn changes(
         return Plan::OnPocket;
     };
     let romm = &choice.file;
-    // `None` unless both RomM and the manifest have a hash for it.
-    let same_hash = match (romm.md5.as_deref(), file.romm_file_md5.as_deref()) {
-        (Some(now), Some(then)) => Some(same_md5(now, then)),
-        _ => None,
-    };
-    let changed = same_hash.map_or(romm.size != file.romm_file_size, |same| !same);
+    let same_hash = same_hash(romm, file);
+    let changed = changed(romm, file);
     let renamed = romm.name != file.romm_file_name;
     let moves = moves(choice, &file.path);
     enum Change {
@@ -321,6 +325,19 @@ fn changes(
     }
 }
 
+/// Whether RomM's file `romm` has the hash it had when `file` was copied from it; `None` unless both
+/// RomM and the manifest have one.
+fn same_hash(romm: &RommFile, file: &FileRecord) -> Option<bool> {
+    let (now, then) = (romm.md5.as_deref()?, file.romm_file_md5.as_deref()?);
+    Some(same_md5(now, then))
+}
+
+/// Whether RomM's file `romm` changed since `file` was copied from it: its hash, or its size when
+/// there's no hash to compare.
+fn changed(romm: &RommFile, file: &FileRecord) -> bool {
+    same_hash(romm, file).map_or(romm.size != file.romm_file_size, |same| !same)
+}
+
 /// Whether `choice` puts its game somewhere other than `recorded`, its path now, as the card
 /// compares names. A zip RomM didn't list gets its extension from the file inside, so only its
 /// name without the extension is known.
@@ -358,8 +375,10 @@ fn extension(path: &str) -> Option<&str> {
 }
 
 /// What to do with Neo Geo game `game_id`, chosen as `choice`, given what `plan` is given. A game on
-/// the Pocket stays in its recorded folder. A file of it that's gone from the card, and that the
-/// core no longer loads, isn't copied again.
+/// the Pocket is updated in its recorded folder, and moved only once its files are RomM's, so one
+/// whose files changed too is moved by the next sync. One with no file left there goes to RomM's
+/// folder, where a sync stopped after moving it left its files. A file of it the core no longer loads stays,
+/// and isn't copied again.
 pub fn plan_set(
     game_id: u64,
     choice: &SetChoice,
@@ -367,41 +386,70 @@ pub fn plan_set(
     removing: &BTreeSet<u64>,
     card: &impl OnCard,
 ) -> SetPlan {
-    let files = match manifest.game(game_id) {
-        Some(record) => {
-            let outside = |file: &&FileRecord| !card::in_assets(&file.path);
-            if let Some(file) = record.files.iter().find(outside) {
-                return SetPlan::NotInAssets(file.path.clone());
-            }
-            let gone = record.files.iter().filter(|file| !card.has(&file.path));
-            let again: Vec<Choice> = gone
-                .filter_map(|gone| {
-                    let name = card::file_name(&gone.path);
-                    let mut files = choice.files.iter();
-                    let file =
-                        files.find(|file| card::same_path(card::file_name(&file.path), name))?;
-                    let path = gone.path.clone();
-                    Some(Choice {
-                        path,
-                        ..file.clone()
-                    })
-                })
-                .collect();
-            if again.is_empty() {
-                return SetPlan::OnPocket;
-            }
-            Some(again)
-        }
-        None => None,
+    let taken = |path: &str| match taken(game_id, path, manifest, removing, card)? {
+        Plan::SamePath(other) => Some(SetPlan::SamePath(other)),
+        _ => Some(SetPlan::InTheWay(path.into())),
     };
-    for file in files.as_ref().unwrap_or(&choice.files) {
-        match taken(game_id, &file.path, manifest, removing, card) {
-            Some(Plan::SamePath(other)) => return SetPlan::SamePath(other),
-            Some(_) => return SetPlan::InTheWay(file.path.clone()),
-            None => {}
+    let skip_new = || choice.files.iter().find_map(|file| taken(&file.path));
+    let Some(record) = manifest.game(game_id) else {
+        return skip_new().unwrap_or(SetPlan::Add);
+    };
+    let mut recorded = Vec::new();
+    for file in &record.files {
+        match AssetPath::new(&file.path) {
+            Some(at) => recorded.push((at, file)),
+            None => return SetPlan::NotInAssets(file.path.clone()),
         }
     }
-    files.map_or(SetPlan::Add, SetPlan::ReAdd)
+    let folder = recorded
+        .first()
+        .map_or(choice.folder_path.as_str(), |(at, _)| at.folder());
+    let renamed = !card::same_path(folder, &choice.folder_path);
+    if renamed && !recorded.iter().any(|(at, _)| card.has(at.as_str())) {
+        return skip_new().unwrap_or_else(|| SetPlan::ReAdd(choice.files.clone()));
+    }
+    let mut to_copy = Vec::new();
+    let mut updates = false;
+    for file in &choice.files {
+        let name = card::file_name(&file.path);
+        let mut files = recorded.iter();
+        let own = files.find(|(at, _)| card::same_path(card::file_name(at.as_str()), name));
+        let path = own.map_or(format!("{folder}/{name}"), |(at, _)| at.as_str().into());
+        let on_card = own.is_some() && card.has(&path);
+        let differs = own.is_none_or(|(_, own)| changed(&file.file, own));
+        if on_card && !differs {
+            continue;
+        }
+        if !on_card && let Some(skip) = taken(&path) {
+            return skip;
+        }
+        updates |= on_card || own.is_none();
+        to_copy.push(Choice {
+            path,
+            ..file.clone()
+        });
+    }
+    if !to_copy.is_empty() {
+        return match updates {
+            true => SetPlan::Update(to_copy),
+            false => SetPlan::ReAdd(to_copy),
+        };
+    }
+    if !renamed {
+        return SetPlan::OnPocket;
+    }
+    let mut moves = Vec::new();
+    for (from, _) in recorded {
+        if !card.has(from.as_str()) {
+            continue;
+        }
+        let to = format!("{}/{}", choice.folder_path, card::file_name(from.as_str()));
+        match (AssetPath::new(&to), taken(&to)) {
+            (Some(to), None) => moves.push(FileMove { from, to }),
+            _ => return SetPlan::RenameBlocked(to),
+        }
+    }
+    SetPlan::Rename(moves)
 }
 
 /// Why nothing of game `game_id` can go at `path`: a game that stays on the Pocket holds it, or

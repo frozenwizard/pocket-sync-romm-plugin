@@ -7,7 +7,8 @@ use std::io::ErrorKind;
 use serde::Deserialize;
 
 use super::{
-    ASSETS, CORES, Card, FileError, IoProblem, in_assets, plain_name, read_json, same_path,
+    ASSETS, AssetPath, CORES, Card, FileError, IoProblem, in_assets, plain_name, read_json,
+    same_path,
 };
 
 /// The one Neo Geo core the plugin supports, by its folder in `Cores/`.
@@ -193,10 +194,42 @@ pub fn test_instance_jsons(usable: Vec<InstanceJson>) -> InstanceJsons {
     }
 }
 
+/// Where a managed file is, and where it's moved to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileMove {
+    pub from: AssetPath,
+    pub to: AssetPath,
+}
+
 /// The folder holding the Neo Geo games' own folders, from the card's root.
 pub const SETS_FOLDER: &str = "Assets/ng/common/";
 
 impl Card {
+    /// Moves the managed files of a Neo Geo game, whose folder RomM renamed, as `moves` says,
+    /// never replacing anything there: that's `IoProblem::Exists`.
+    /// When one can't be moved, those moved before it are moved back, and the error says at which
+    /// new path, and why. The folder left goes when that empties it.
+    pub fn rename_set(&self, moves: &[FileMove]) -> Result<(), (String, FileError)> {
+        for (index, FileMove { from, to }) in moves.iter().enumerate() {
+            let moved = fs::create_dir_all(self.root.join(to.folder()))
+                .map_err(FileError::from)
+                .and_then(|()| self.rename_managed(from, to));
+            if let Err(error) = moved {
+                for FileMove { from, to } in &moves[..index] {
+                    // One that can't be moved back is gone from its recorded path, so the next sync
+                    // copies it again.
+                    let _ = self.rename_managed(to, from);
+                }
+                self.delete_empty_set_folder(to.as_str());
+                return Err((to.as_str().into(), error));
+            }
+        }
+        for FileMove { from, .. } in moves {
+            self.delete_empty_set_folder(from.as_str());
+        }
+        Ok(())
+    }
+
     /// Deletes the folder of the Neo Geo game one of whose managed files was at `path`, when that
     /// file's going left it empty (Architecture §9.6, step 5). A folder holding anything else
     /// stays, as does any that isn't a game's own in `Assets/ng/common/`. One that can't be deleted
@@ -400,5 +433,30 @@ mod tests {
         let root = test_card();
         fs::write(root.path().join(CORES).join(NEO_GEO_CORE), "a file").unwrap();
         assert_eq!(Card::new(root.path()).instance_jsons(), Ok(None));
+    }
+
+    #[test]
+    fn a_set_that_cant_all_be_moved_goes_back_to_its_folder() {
+        let root = crate::card::test_card();
+        let card = Card::new(root.path());
+        let path = |folder: &str, name: &str| {
+            AssetPath::new(&format!("{SETS_FOLDER}{folder}/{name}")).unwrap()
+        };
+        for file in [
+            path("old", "prom"),
+            path("old", "crom0"),
+            path("new", "crom0"),
+        ] {
+            card.write_game(file.as_str(), &b"x"[..], 1).unwrap();
+        }
+        let moves = ["prom", "crom0"].map(|name| FileMove {
+            from: path("old", name),
+            to: path("new", name),
+        });
+        let exists = FileError::Io(IoProblem::Exists);
+        let blocked = path("new", "crom0").as_str().to_string();
+        assert_eq!(card.rename_set(&moves), Err((blocked, exists)));
+        assert!(card.has(path("old", "prom").as_str()));
+        assert!(!card.has(path("new", "prom").as_str()));
     }
 }

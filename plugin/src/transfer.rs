@@ -177,12 +177,29 @@ pub fn copy_game(
     ))
 }
 
-/// Copies `files` of Neo Geo game `game` onto the Pocket, each where nothing is, and returns the
-/// game's record for the manifest: `recorded`'s files too, when it's on the Pocket already and
-/// `files` are those gone from the card. `added_at` is when it was first put on the Pocket. Every
-/// file is downloaded into `host/tmp/<game ID>/` and checked before any is written to the card. When
-/// one can't be written, those written before it are deleted, so the card never keeps part of a
-/// game that wasn't recorded (Architecture §9.6, step 6).
+/// Why a Neo Geo game's files weren't all copied.
+#[derive(Debug, PartialEq)]
+pub struct SetError {
+    pub error: CopyError,
+    /// The game's record with the files it did replace, to keep in the manifest, so the next sync
+    /// copies only the rest. `None` when the card is as it was.
+    pub replaced: Option<Box<GameRecord>>,
+}
+
+impl From<CopyError> for SetError {
+    fn from(error: CopyError) -> Self {
+        let replaced = None;
+        SetError { error, replaced }
+    }
+}
+
+/// Copies `files` of Neo Geo game `game` onto the Pocket, each over the game's own file at its path,
+/// as `recorded` has it, or where nothing is, and returns the game's record for the manifest:
+/// `recorded`'s other files too. `recorded` is `None` for a game that isn't on the Pocket yet.
+/// `added_at` is when it was first put there. Every file is downloaded into `host/tmp/<game ID>/`
+/// and checked before any is written to the card. When one can't be written, those written where
+/// nothing was are deleted, so the card never keeps files the manifest doesn't record, and those
+/// replaced are in the error (Architecture §9.6, step 6).
 pub fn copy_set(
     pocket_sync: &mut impl PocketSync,
     copier: &Copier,
@@ -190,7 +207,7 @@ pub fn copy_set(
     files: &[Choice],
     recorded: Option<&GameRecord>,
     added_at: &str,
-) -> Result<GameRecord, CopyError> {
+) -> Result<GameRecord, SetError> {
     let staged = stage(copier, &game.id.to_string())?;
     let mut checked = Vec::new();
     for (index, choice) in files.iter().enumerate() {
@@ -201,33 +218,65 @@ pub fn copy_set(
         let fingerprint = download_checked(pocket_sync, copier, &download, file.size, md5, &to)?;
         checked.push((choice, to, fingerprint));
     }
-    let mut records = recorded.map_or(Vec::new(), |record| record.files.clone());
-    let mut written: Vec<String> = Vec::new();
+    let set_record = |files| {
+        let platform = card::NEO_GEO_PLATFORM.into();
+        GameRecord::new(game.log_name(), platform, files, added_at.into())
+    };
+    // The game's files on the card as each is written: `kept` without those written where nothing
+    // was, which don't stay when a later one can't be written.
+    let mut kept = recorded.map_or(Vec::new(), |record| files_beside(record, files));
+    let mut records = kept.clone();
+    let mut replaced = false;
+    let mut new = Vec::new();
     for (choice, from, fingerprint) in checked {
-        let placed = place(copier.card, &from, fingerprint.size, None, &choice.path);
-        let path = placed.inspect_err(|_| {
-            for path in &written {
-                // One that can't be deleted is in the way at the next sync, and Repair's to adopt.
-                let _ = copier.card.delete_managed(path);
+        let path = choice.path.as_str();
+        let own = kept
+            .iter()
+            .position(|file| card::same_path(&file.path, path));
+        let over = own
+            .filter(|_| copier.card.has(path))
+            .and_then(|_| AssetPath::new(path));
+        if let Err(error) = place(copier.card, &from, fingerprint.size, over.as_ref(), path) {
+            take_back(copier.card, &new, path);
+            let replaced = replaced.then(|| Box::new(set_record(kept)));
+            return Err(SetError { error, replaced });
+        }
+        let record = file_record(&choice.file, path.into(), fingerprint, Source::File);
+        match own {
+            Some(own) if over.is_some() => {
+                kept[own] = record.clone();
+                replaced = true;
             }
-            copier.card.delete_empty_set_folder(&choice.path);
-        })?;
-        written.push(path.clone());
-        let record = file_record(&choice.file, path, fingerprint, Source::File);
-        match records
-            .iter_mut()
-            .find(|old| card::same_path(&old.path, &record.path))
-        {
-            Some(old) => *old = record,
+            _ => new.push(path),
+        }
+        match own {
+            Some(own) => records[own] = record,
             None => records.push(record),
         }
     }
-    Ok(GameRecord::new(
-        game.log_name(),
-        card::NEO_GEO_PLATFORM.into(),
-        records,
-        added_at.into(),
-    ))
+    Ok(set_record(records))
+}
+
+/// The files of `recorded` in the folder `files` go to. Those recorded in another are gone from the
+/// card: RomM renamed the game's folder, and it's copied to the new one.
+fn files_beside(recorded: &GameRecord, files: &[Choice]) -> Vec<FileRecord> {
+    let folder = |path: &str| {
+        path.rsplit_once('/')
+            .map(|(folder, _)| folder.to_uppercase())
+    };
+    let to = files.first().and_then(|choice| folder(&choice.path));
+    let beside = |file: &&FileRecord| folder(&file.path) == to;
+    recorded.files.iter().filter(beside).cloned().collect()
+}
+
+/// Deletes the files at `new`, of a Neo Geo game whose file at `failed` couldn't be written, and the
+/// game's folder when that leaves it empty. One that can't be deleted is in the way at the next
+/// sync, and Repair's to adopt.
+fn take_back(card: &Card, new: &[&str], failed: &str) {
+    for path in new {
+        let _ = card.delete_managed(path);
+    }
+    card.delete_empty_set_folder(failed);
 }
 
 /// The record of RomM's `file`, written to the card at `path` as `written` describes, from
