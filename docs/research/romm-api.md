@@ -271,6 +271,8 @@ That's RomP's request (`client.rs:208-224`, `pairing.rs:4-18`). The plugin asks 
 | Filters | none | `platform_ids`, `collection_id`, `smart_collection_id`, `virtual_collection_id`, `search_term`, `last_played`, `statuses`, `favorite`, `group_by_meta_id`, `genres`, `regions`, … |
 | `missing`, `physical` | none | `true` keeps only, `false` leaves out, games whose file is missing or physical games; unset includes both (`rom_filters.py:167-174`) |
 
+**`search_term`** finds games that have every word of it in their name, file or folder name, or other names. Files inside a zip or folder aren't searched. On MariaDB and MySQL a word of a few letters or more is found only where one starts, and `_` and `'` inside a word don't end it. `|` separates searches (`_build_name_conditions`, 5.5.2).
+
 RomP's library page (`client.rs:273-292`):
 
 ```
@@ -545,11 +547,13 @@ Answers (`endpoints/snapshots.py:638-660, 778-797`; `handler/snapshots/write.py:
 
 - **`GET /api/states?rom_id=5`** → array of `StateSchema`: `id`, `rom_id`, `file_name`, `emulator`, `core`, `updated_at`, and `screenshot` (`{id, …}` or `null`).
 - **`POST /api/states`** works like a save upload:
-  - Query string: `rom_id`, `emulator`, `core`, `device_id`.
+  - Query string: `rom_id`, `emulator`, `core`, `core_version`, `device_id`.
   - Multipart: `stateFile`, plus an optional `screenshotFile`.
   - Returns `StateSchema`.
 - **`GET /api/states/{id}/content`** → bytes.
 - **`POST /api/states/delete`**, JSON `{"states": [3, 4]}` → the deleted IDs.
+- **`PUT /api/states/{id}/labels`**, JSON `{"labels": ["…"]}`, replaces a state's labels: up to 20, of up to 255 characters.
+- **A lost file stays marked.** When RomM notes that a state's file is gone (`missing_from_fs`, which only its RetroArch sync does), uploading the state again stores the file but doesn't clear the mark (`store_state_file`, 5.5.2). `GET /api/states/{id}/content` tells whether the file is there: `404` when it isn't.
 - **`POST /api/screenshots?rom_id=7`**, multipart `screenshotFile` (RomP sends `image/png`) → `ScreenshotSchema`.
 - **`GET /api/screenshots/{id}/content`** → bytes.
 

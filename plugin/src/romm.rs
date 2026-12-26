@@ -2,6 +2,7 @@
 
 pub mod pairing;
 pub mod snapshots;
+pub mod states;
 
 use std::fmt;
 
@@ -319,6 +320,10 @@ fn non_empty<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String
     Ok(string.filter(|string| !string.is_empty()))
 }
 
+/// The `emulator` RomM records for the Pocket's saves and Memories: the `platform` the Pocket pairs
+/// with (Architecture §8.1).
+const EMULATOR: &str = "analogue-pocket";
+
 /// How many games to ask for at once. Fewer than RomM allows, so a page with every game's files
 /// stays well under the 50 MB Extism allows a response.
 const GAMES_PER_PAGE: usize = 200;
@@ -548,12 +553,40 @@ pub fn collection_games(
     collection_id: u64,
 ) -> Result<Vec<Game>, ListError> {
     let collection_id = collection_id.to_string();
+    let collection = [("collection_id", collection_id.as_str())];
+    games(pocket_sync, base, sign_in, &collection)
+}
+
+/// The games on RomM's systems `system_ids` that `term` finds, with their files. RomM looks for each
+/// of its words in a game's name, its file's name and its other names (RomM 5.5.2,
+/// `_build_name_conditions`).
+pub fn search_games(
+    pocket_sync: &mut impl PocketSync,
+    base: &BaseUrl,
+    sign_in: &SignIn,
+    system_ids: &[u64],
+    term: &str,
+) -> Result<Vec<Game>, ListError> {
+    let system_ids: Vec<String> = system_ids.iter().map(u64::to_string).collect();
+    let on_systems = system_ids.iter().map(|id| ("platform_ids", id.as_str()));
+    let filters: Vec<_> = on_systems.chain([("search_term", term)]).collect();
+    games(pocket_sync, base, sign_in, &filters)
+}
+
+/// Every game `filters`, parameters of `GET /api/roms`, let through, with its files, a page at a
+/// time.
+fn games(
+    pocket_sync: &mut impl PocketSync,
+    base: &BaseUrl,
+    sign_in: &SignIn,
+    filters: &[(&str, &str)],
+) -> Result<Vec<Game>, ListError> {
     let limit = GAMES_PER_PAGE.to_string();
     let mut games = Vec::new();
     loop {
         let offset = games.len().to_string();
-        let query = [
-            ("collection_id", collection_id.as_str()),
+        let mut query = filters.to_vec();
+        query.extend([
             ("with_files", "true"),
             // RomM adds these unless told not to, and the ID index scans every game on each page.
             ("with_provider_metadata", "false"),
@@ -565,7 +598,7 @@ pub fn collection_games(
             ("order_dir", "asc"),
             ("limit", limit.as_str()),
             ("offset", offset.as_str()),
-        ];
+        ]);
         let request =
             Request::get(base.api_with_query(&["roms"], &query)).with_bearer(sign_in.api_key());
         let page: GamesPage = get_list(pocket_sync, &request)?;

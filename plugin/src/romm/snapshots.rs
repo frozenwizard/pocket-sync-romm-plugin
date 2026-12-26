@@ -4,13 +4,11 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{BaseUrl, ListError, RequestError, SignIn, get_list, non_empty, parse, refused, send};
+use super::{
+    BaseUrl, EMULATOR, ListError, RequestError, SignIn, get_list, non_empty, parse, refused, send,
+};
 use crate::card::PocketId;
 use crate::pocket_sync::{FormPart, PocketSync, Request};
-
-/// The `emulator` RomM records for the Pocket's saves: the `platform` the Pocket pairs with
-/// (Architecture §8.1).
-const EMULATOR: &str = "analogue-pocket";
 
 /// The `shape` and `format` of the Pocket's saves in RomM: one file, as the core wrote it.
 const SHAPE: &str = "SINGLE";

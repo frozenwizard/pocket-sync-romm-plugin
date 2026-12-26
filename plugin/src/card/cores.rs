@@ -215,10 +215,6 @@ impl Card {
     }
 
     /// The platforms core `folder` plays, or `None` when it isn't installed.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "backing up Memories (MEM step 2) uses it")
-    )]
     pub fn core_platforms(&self, folder: &str) -> Result<Option<Vec<String>>, FileError> {
         let path = self.root.join(CORES).join(folder).join("core.json");
         let core: Option<CoreFile> = read_json(&path)?;

@@ -1,6 +1,8 @@
 //! The state machine: what each answer leads to, and which question comes next.
 //! See Architecture.md, section 12.
 
+mod memories;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 use std::time::Duration;
@@ -60,6 +62,9 @@ const SAVES_PERMISSIONS: &[Permission] = &[
     Permission::DevicesRead,
     Permission::DevicesWrite,
 ];
+
+/// The permissions backing up Memories needs (Architecture §8).
+const MEMORIES_PERMISSIONS: &[Permission] = &[Permission::AssetsRead, Permission::AssetsWrite];
 
 /// What the plugin can't do without some permissions: the log line saying it's off, and the
 /// permissions it needs (Architecture §8).

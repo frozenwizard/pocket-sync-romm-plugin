@@ -105,6 +105,14 @@ impl Request {
         }
     }
 
+    /// A PUT request sending `body` to `url` as JSON.
+    pub fn put_json(url: String, body: &impl Serialize) -> Self {
+        Request {
+            method: "PUT",
+            ..Self::post_json(url, body)
+        }
+    }
+
     /// A POST request sending `body` to `url` as JSON.
     pub fn post_json(url: String, body: &impl Serialize) -> Self {
         Request {
@@ -264,6 +272,18 @@ impl FakePocketSync {
             body: body.as_ref().to_vec(),
         };
         self.queue(method, url, Some(response));
+    }
+
+    /// Answers `method` requests to `url` with `status` and `body`, in place of the answers queued.
+    pub fn respond_instead(
+        &mut self,
+        method: &'static str,
+        url: &str,
+        status: u16,
+        body: impl AsRef<[u8]>,
+    ) {
+        self.responses.remove(&(method, url.into()));
+        self.respond(method, url, status, body);
     }
 
     /// Fails `method` requests to `url` without a response.

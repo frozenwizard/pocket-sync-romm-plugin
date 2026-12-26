@@ -114,6 +114,30 @@ pub fn is_neo_geo(system: &str) -> bool {
     NEO_GEO_SYSTEMS.contains(&system)
 }
 
+/// Pocket platforms whose cores also play the games of a RomM system `SYSTEMS` puts on another: a
+/// Game Boy Color core takes `.gb` files (docs/research/pocket-cores.md).
+const ALSO_PLAYED: &[(&str, &str)] = &[("gbc", "gb")];
+
+/// The Pocket platforms that play the games of RomM system `system`, or `None` when the plugin
+/// doesn't sync it.
+fn platforms_of(system: &str) -> Option<&'static [&'static str]> {
+    let synced = SYSTEMS.iter().find(|(synced, _)| *synced == system);
+    synced.map(|(_, platforms)| *platforms)
+}
+
+/// Whether a core that plays `platforms` may have played a game of RomM system `system`, or, when
+/// they aren't known, whether the plugin syncs `system`.
+pub fn may_play(platforms: Option<&[String]>, system: &str) -> bool {
+    let Some(on) = platforms_of(system) else {
+        return false;
+    };
+    platforms.is_none_or(|platforms| {
+        platforms.iter().any(|platform| {
+            on.contains(&platform.as_str()) || ALSO_PLAYED.contains(&(platform.as_str(), system))
+        })
+    })
+}
+
 /// Where a game goes on the Pocket.
 #[derive(Debug, PartialEq)]
 pub struct Target {
@@ -175,11 +199,7 @@ impl Platforms {
     /// Where a game of RomM system `system` goes: the first of its Pocket platforms a core plays,
     /// or, when games without a core are copied too, its first.
     pub fn target(&self, system: &str) -> Result<Target, NoTarget> {
-        let platforms = SYSTEMS
-            .iter()
-            .find(|(synced, _)| *synced == system)
-            .map(|(_, platforms)| *platforms)
-            .ok_or(NoTarget::NotSynced)?;
+        let platforms = platforms_of(system).ok_or(NoTarget::NotSynced)?;
         let played = platforms
             .iter()
             .find(|platform| self.played.get(platform).is_some());
@@ -265,6 +285,18 @@ mod tests {
             platform,
             extensions: extensions.collect(),
         }
+    }
+
+    #[test]
+    fn a_core_may_have_played_games_of_its_platforms_systems() {
+        let may = |platforms: &[&str], system| {
+            let platforms: Vec<String> = platforms.iter().map(|&name| name.into()).collect();
+            may_play(Some(&platforms), system)
+        };
+        assert!(may(&["nes"], "nes") && may(&["nes"], "fds"));
+        assert!(may(&["gbc"], "gbc") && may(&["gbc"], "gb"));
+        assert!(!may(&["gb"], "gbc") && !may(&["2600"], "genesis"));
+        assert!(may_play(None, "gba") && !may_play(None, "arcade"));
     }
 
     #[test]
