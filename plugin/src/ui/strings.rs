@@ -350,6 +350,7 @@ keys! {
     MemoriesPartlyBackedUp => "log.memories_partly_backed_up",
     MemoriesNotLabelled => "log.memories_not_labelled",
     MemoriesLeftOut => "log.memories_left_out",
+    MemoriesLeftOutGame => "log.memories_left_out_game",
     MemoriesInRomm => "log.memories_in_romm",
     ReadingSaves => "log.reading_saves",
     SavesUnread => "log.saves_unread",

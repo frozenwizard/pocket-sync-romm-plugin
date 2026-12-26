@@ -716,7 +716,7 @@ The Pocket's Memories are save states: `.sta` files in `Memories/Save States/`, 
    - with Memories to upload: "Backing up Final Fantasy V Advance's Memories to RomM (74)… ✅", or, when some fail, "⚠️ 72 of Final Fantasy V Advance's 74 Memories were backed up.", after a line for each that failed and why
    - not found in RomM: a line saying so, with the game's name and how many Memories it has
 
-   Other lines say that RomM's states are being read, that RomM is being searched for the other Memories' games, and how many Memories RomM already has, so a sync with nothing new to back up still says what it checked. With **Back up synced games**, one more line counts the Memories left out because the plugin didn't copy their games, and names the setting.
+   Other lines say that RomM's states are being read, that RomM is being searched for the other Memories' games, and how many Memories RomM already has, so a sync with nothing new to back up still says what it checked. With **Back up synced games**, the log also lists the games whose Memories were left out because the plugin didn't copy them, with how many each has, and says how to include them.
 
 Each upload sets the game's "last played" in RomM to the time of the upload, which the plugin can't prevent. So the first backup makes every game with Memories look just played, and later ones only those with a new Memory. The README says so.
 

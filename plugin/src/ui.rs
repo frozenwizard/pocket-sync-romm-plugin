@@ -1095,16 +1095,11 @@ fn memories_state(setting: MemoriesSetting) -> Key {
     }
 }
 
-/// `setting_line`, for whose Memories are backed up, filling the rest of `key`'s line with `values`.
-pub fn memories_line(
-    strings: &Strings,
-    key: Key,
-    setting: MemoriesSetting,
-    values: &[(&str, &str)],
-) -> String {
+/// `setting_line`, for whose Memories are backed up.
+pub fn memories_line(strings: &Strings, key: Key, setting: MemoriesSetting) -> String {
     let name = ("setting", strings.get(Key::MemoriesName));
     let state = ("state", strings.get(memories_state(setting)));
-    strings.fill(key, &[&[name, state], values].concat())
+    strings.fill(key, &[name, state])
 }
 
 /// Asks whose Memories to back up, now `setting`, in the way `setting` asks for a setting's value.

@@ -789,7 +789,7 @@ fn change_memories_setting(
         Ok(_) => {}
         Err(error) => return server_file_unreadable(strings, error, pocket_sync),
     }
-    let line = ui::memories_line(strings, Key::SettingSaved, setting, &[]);
+    let line = ui::memories_line(strings, Key::SettingSaved, setting);
     let saved = run.card.save_memories_setting(setting);
     log_setting_saved(strings, saved, &line, pocket_sync);
     list
