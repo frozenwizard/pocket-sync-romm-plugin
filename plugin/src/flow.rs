@@ -10,8 +10,8 @@ use std::time::Duration;
 use crate::bios::{self, NotFound};
 use crate::card::{
     self, AssetPath, BiosFile, Card, FileError, FileMove, InstanceJsonProblem, InstanceJsons,
-    IoProblem, NEO_GEO_CORE, NEO_GEO_PLATFORM, PocketCollection, PocketId, PocketIdError,
-    Recovered, RejectedInstanceJson, SaveMove, Setting, Unreadable, UnreadableCore,
+    IoProblem, MemoriesSetting, NEO_GEO_CORE, NEO_GEO_PLATFORM, PocketCollection, PocketId,
+    PocketIdError, Recovered, RejectedInstanceJson, SaveMove, Setting, Unreadable, UnreadableCore,
 };
 use crate::choose::neo_geo::{NoInstanceJsons, SetChoice, choose_sets};
 use crate::choose::{self, Choice, ROMM_REGION_ORDER, Skip, Unpack};
@@ -39,9 +39,9 @@ use crate::store::Backups;
 use crate::transfer::{self, Copier, CopyError, Destination, GameError, SetError, Stop};
 use crate::ui::{
     self, BadServerChoice, CollectionChoice, ConfirmSyncChoice, ConnectChoice, HostMessage, Key,
-    ListChoice, MenuChoice, NewDeviceChoice, OptionsChoice, PluginMessage, RepairChoice,
-    SaveConflictChoice, ServerSettingsChoice, SettingChoice, SettingsChoice, SettingsList, Strings,
-    SyncSummary, UnpairChoice,
+    ListChoice, MemoriesChoice, MenuChoice, NewDeviceChoice, OptionsChoice, PluginMessage,
+    RepairChoice, SaveConflictChoice, ServerSettingsChoice, SettingChoice, SettingsChoice,
+    SettingsList, Strings, SyncSummary, UnpairChoice,
 };
 
 /// The permissions syncing games needs (Architecture §8).
@@ -418,6 +418,10 @@ fn answer(
                     Ok(on) => ui::setting(strings, setting, on),
                     Err(error) => server_file_unreadable(strings, error, pocket_sync),
                 },
+                ListChoice::Memories => match run.card.memories_setting() {
+                    Ok(setting) => ui::memories(strings, setting),
+                    Err(error) => server_file_unreadable(strings, error, pocket_sync),
+                },
                 ListChoice::Back => match list {
                     SettingsList::SyncSettings => ui::settings(strings),
                     SettingsList::Games => ui::settings_list(strings, SettingsList::SyncSettings),
@@ -501,6 +505,10 @@ fn answer(
                 SettingChoice::Back => ui::settings_list(strings, ui::listed_in(setting)),
             }
         }
+        ui::MEMORIES => match ui::chosen(strings, value)? {
+            MemoriesChoice::Set(setting) => change_memories_setting(run, setting, pocket_sync),
+            MemoriesChoice::Back => ui::settings_list(strings, SettingsList::SyncSettings),
+        },
         _ => return None,
     };
     Some(question)
@@ -741,13 +749,48 @@ fn change_setting(
         Ok(_) => {}
         Err(error) => return server_file_unreadable(strings, error, pocket_sync),
     }
-    match run.card.save_setting(setting, on) {
-        Ok(()) => pocket_sync.log(&ui::setting_line(strings, Key::SettingSaved, setting, on)),
+    let line = ui::setting_line(strings, Key::SettingSaved, setting, on);
+    log_setting_saved(
+        strings,
+        run.card.save_setting(setting, on),
+        &line,
+        pocket_sync,
+    );
+    ui::settings_list(strings, ui::listed_in(setting))
+}
+
+/// Logs `line`, which says a setting's new value, when `saved` says it's saved, or why it isn't.
+fn log_setting_saved(
+    strings: &Strings,
+    saved: Result<(), FileError>,
+    line: &str,
+    pocket_sync: &mut impl PocketSync,
+) {
+    match saved {
+        Ok(()) => pocket_sync.log(line),
         Err(error) => {
             log_file_error(strings, Key::SettingNotSaved, &[], &error, pocket_sync);
         }
     }
-    ui::settings_list(strings, ui::listed_in(setting))
+}
+
+/// Saves whose Memories to back up, as `change_setting` saves a setting.
+fn change_memories_setting(
+    run: &Run,
+    setting: MemoriesSetting,
+    pocket_sync: &mut impl PocketSync,
+) -> PluginMessage {
+    let strings = &run.strings;
+    let list = ui::settings_list(strings, SettingsList::SyncSettings);
+    match run.card.memories_setting() {
+        Ok(now) if now == setting => return list,
+        Ok(_) => {}
+        Err(error) => return server_file_unreadable(strings, error, pocket_sync),
+    }
+    let line = ui::memories_line(strings, Key::SettingSaved, setting, &[]);
+    let saved = run.card.save_memories_setting(setting);
+    log_setting_saved(strings, saved, &line, pocket_sync);
+    list
 }
 
 /// Offers to connect to the saved server, or asks for its address when there isn't one yet.
@@ -1305,6 +1348,10 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
         Ok(saves_on) => saves_on,
         Err(end) => return end,
     };
+    let memories_setting = match run.card.memories_setting() {
+        Ok(memories_setting) => memories_setting,
+        Err(error) => return server_file_unreadable(strings, error, pocket_sync),
+    };
     let saved_collection = match run.card.pocket_collection() {
         Ok(saved_collection) => saved_collection,
         Err(error) => return server_file_unreadable(strings, error, pocket_sync),
@@ -1615,6 +1662,7 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
     };
     let mut planned = PlannedSync {
         mode,
+        memories_setting,
         collection: pocket_collection.name,
         host,
         base,
@@ -1887,13 +1935,17 @@ fn ask_or_go_on(
     question
 }
 
-/// Goes on with a sync once its save conflicts are answered: asks before removing games, or
-/// transfers, or, after the transfer, shows the menu.
+/// Goes on with a sync once its save conflicts are answered: backs up Memories, then asks before
+/// removing games, or transfers, or, after the transfer, shows the menu.
 fn go_on(run: &mut Run, then: AfterConflicts, pocket_sync: &mut impl PocketSync) -> PluginMessage {
     let mut planned = match then {
         AfterConflicts::Transfer(planned) => *planned,
         AfterConflicts::Finish(_) => return ui::menu(&run.strings),
     };
+    // While the games still have the names their Memories were made under (§10.8).
+    if let Err(end) = back_up_memories(run, &planned, pocket_sync) {
+        return end;
+    }
     hold_games(&run.strings, &mut planned, pocket_sync);
     if planned.removing.is_empty() {
         return transfer(run, planned, pocket_sync);
@@ -1902,6 +1954,27 @@ fn go_on(run: &mut Run, then: AfterConflicts, pocket_sync: &mut impl PocketSync)
     let question = ui::confirm_sync(&run.strings, &summary);
     run.planned = Some(planned);
     question
+}
+
+/// Backs up the Memories `planned` says to. The error is the question the sync ends with.
+fn back_up_memories(
+    run: &Run,
+    planned: &PlannedSync,
+    pocket_sync: &mut impl PocketSync,
+) -> Result<(), PluginMessage> {
+    let copying = Copying {
+        host: &planned.host,
+        base: &planned.base,
+        sign_in: &planned.sign_in,
+    };
+    memories::back_up(
+        &run.strings,
+        &run.card,
+        &copying,
+        &planned.manifest,
+        planned.memories_setting,
+        pocket_sync,
+    )
 }
 
 /// Why a game being removed stays on the Pocket for now (Architecture §9.3, Hold).
@@ -2241,6 +2314,8 @@ struct PlannedSync {
     /// Whether saves stopped syncing before the transfer, as when RomM refuses them or the manifest
     /// can't be written, or are skipped in Settings, so they aren't synced after it either.
     saves_stopped: bool,
+    /// Whose Memories to back up, once the save conflicts are answered (Architecture §10.8).
+    memories_setting: MemoriesSetting,
     /// The games being removed whose saves weren't synced one last time, and why. Those still
     /// unsynced when the sync goes on, their save conflicts unsettled, stay on the Pocket, and are
     /// removed by the sync that syncs them (Architecture §9.3, Hold).
@@ -2619,6 +2694,7 @@ fn transfer(
     let PlannedSync {
         mode,
         collection: _,
+        memories_setting: _,
         host,
         base,
         sign_in,
@@ -6342,6 +6418,94 @@ mod tests {
         assert_logged(&pocket_sync.lines, &skipped);
     }
 
+    /// Puts a Memory of Tetris on the card at `root`, made when its file was `game_file`, and backed
+    /// up as `setting` says.
+    fn put_tetris_memory(root: &TempDir, game_file: &str, setting: MemoriesSetting) {
+        let header = crate::memories::test_header("Fixture.gb", "1.0.0", game_file.as_bytes());
+        let name = "20261225_120000_USR_00000000_Tetris (World).sta";
+        let folder = root.path().join("Memories/Save States/Fixture.gb");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join(name), header).unwrap();
+        Card::new(root.path())
+            .save_memories_setting(setting)
+            .unwrap();
+    }
+
+    const STATES: &str = "https://romm.example.com/api/states";
+    const TETRIS_MEMORY: &str = "https://romm.example.com/api/states?rom_id=12\
+        &emulator=analogue-pocket&core=Fixture.gb&core_version=1.0.0&device_id=c1a2";
+
+    #[test]
+    fn a_leaving_games_memories_are_backed_up_even_with_saves_skipped() {
+        let root = card_with_tetris_save("more progress");
+        skip_saves(&root);
+        put_tetris_memory(&root, "Tetris (World).gb", MemoriesSetting::SyncedGames);
+        let mut pocket_sync = romm_without_tetris(snapshot_json(991, None), "[]", 200);
+        take_tetris_memory(&mut pocket_sync);
+        play(&root, &mut pocket_sync, &["Connect", "Sync now", "Sync"]);
+        assert_backed_up_before(&pocket_sync.lines, "Removing Tetris");
+    }
+
+    /// Has RomM take a Memory of Tetris, having no states yet.
+    fn take_tetris_memory(pocket_sync: &mut FakePocketSync) {
+        pocket_sync.respond("GET", STATES, 200, "[]");
+        let taken = crate::romm::states::test_state_json(7, "Tetris.sta", "").to_string();
+        pocket_sync.respond("POST", TETRIS_MEMORY, 200, taken);
+        pocket_sync.respond("PUT", &format!("{STATES}/7/labels"), 200, "{}");
+    }
+
+    /// Checks that `lines` say Tetris's Memories were backed up before the line starting `then`.
+    fn assert_backed_up_before(lines: &[String], then: &str) {
+        let line = |start: &str| lines.iter().position(|line| line.starts_with(start));
+        let backed_up = line("Backing up Tetris").expect("a backup");
+        assert!(lines[backed_up].ends_with("✅"), "{lines:#?}");
+        assert!(Some(backed_up) < line(then), "{lines:#?}");
+    }
+
+    #[test]
+    fn a_games_memories_are_backed_up_before_its_file_is_renamed() {
+        let root = card_with_tetris_under_its_old_name();
+        put_tetris_memory(&root, "Tetris.gb", MemoriesSetting::SyncedGames);
+        let mut pocket_sync = romm_with_collection();
+        take_tetris_memory(&mut pocket_sync);
+        play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
+        assert_backed_up_before(&pocket_sync.lines, "Renaming Tetris");
+    }
+
+    #[test]
+    fn save_conflicts_are_asked_about_before_memories_are_backed_up() {
+        let (root, mut pocket_sync) = tetris_save_conflict();
+        put_tetris_memory(&root, "Tetris (World).gb", MemoriesSetting::SyncedGames);
+        take_tetris_memory(&mut pocket_sync);
+        let question = synced_with(&root, &mut pocket_sync);
+        assert_eq!(question.name(), Some("save-conflict:12"));
+        let sent = &pocket_sync.sent;
+        assert!(!sent.iter().any(|sent| sent.url.contains("api/states")));
+
+        play(
+            &root,
+            &mut pocket_sync,
+            &["Connect", "Sync now", "Skip for now"],
+        );
+        let backed_up = |line: &String| line.starts_with("Backing up Tetris");
+        assert!(
+            pocket_sync.lines.iter().any(backed_up),
+            "{:#?}",
+            pocket_sync.lines
+        );
+    }
+
+    #[test]
+    fn memories_arent_read_unless_settings_say_so() {
+        let root = card_with_tetris_save("progress");
+        skip_saves(&root);
+        put_tetris_memory(&root, "Tetris (World).gb", MemoriesSetting::Off);
+        let mut pocket_sync = romm_with_collection();
+        synced_with(&root, &mut pocket_sync);
+        let sent = &pocket_sync.sent;
+        assert!(!sent.iter().any(|sent| sent.url.contains("api/states")));
+    }
+
     /// Checks that Sync now asked RomM for no saves.
     fn assert_no_saves_read(pocket_sync: &FakePocketSync) {
         let sent = &pocket_sync.sent;
@@ -7781,6 +7945,29 @@ mod tests {
         let (question, _) = in_sync_settings(&root, &["BIOS files", "Copy them"]);
         assert_eq!(question, sync_settings());
         assert_eq!(card.setting(Setting::BiosFiles), Ok(true));
+    }
+
+    #[test]
+    fn whose_memories_to_back_up_is_asked_with_its_value_then_saved() {
+        let root = signed_in_card();
+        let card = Card::new(root.path());
+        let (asked, _) = in_sync_settings(&root, &["Memories"]);
+        assert_eq!(asked, ui::memories(&english(), MemoriesSetting::Off));
+
+        let server = test_json::file(&root, "server.json");
+        let before = test_json::read(&server);
+        let answers = [&["Memories", "Don't back up"], &["Memories", "Back"]];
+        for answers in answers {
+            assert_eq!(in_sync_settings(&root, answers).0, sync_settings());
+            assert_eq!(test_json::read(&server), before);
+        }
+
+        let (question, pocket_sync) = in_sync_settings(&root, &["Memories", "Back up everything"]);
+        assert_eq!(question, sync_settings());
+        let saved = "✅ Memories: now everything backed up.";
+        assert_eq!(pocket_sync.lines.last().unwrap(), saved);
+        assert_eq!(card.memories_setting(), Ok(MemoriesSetting::Everything));
+        assert_eq!(card.sign_in(), Ok(Some(card_sign_in())));
     }
 
     #[test]

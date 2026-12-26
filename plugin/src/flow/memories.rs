@@ -4,7 +4,9 @@
 use std::collections::{BTreeMap, HashMap};
 
 use super::{Copying, MEMORIES_PERMISSIONS, end_line, list_failed, names, request_error};
-use crate::card::{Card, CoreMemories, MemoryFile, UnlistedMemories, without_extension};
+use crate::card::{
+    Card, CoreMemories, MemoriesSetting, MemoryFile, UnlistedMemories, without_extension,
+};
 use crate::hash::{self, same_md5};
 use crate::manifest::Manifest;
 use crate::memories::{Fit, Header, ManifestGames, Stored, fit_in_romm, picture, search_term};
@@ -53,28 +55,26 @@ enum Stop {
 }
 
 /// Backs up the Memories on `card` that RomM at `copying` doesn't have (Architecture §10.8): those
-/// of the games in `manifest`, and with `everything` those of other games RomM has. Returns how many
-/// were left out because their game isn't in the manifest, without `everything`. Nothing on the
-/// card changes, and what can't be backed up is logged and left for the next sync. The error is the
+/// `setting` says, of the games in `manifest` or of every game RomM has. Nothing on the card
+/// changes, and what can't be backed up is logged and left for the next sync. The error is the
 /// question the sync ends with, when RomM rejects the sign-in.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the Memories setting (MEM step 3) turns it on")
-)]
 pub fn back_up(
     strings: &Strings,
     card: &Card,
     copying: &Copying,
     manifest: &Manifest,
-    everything: bool,
+    setting: MemoriesSetting,
     pocket_sync: &mut impl PocketSync,
-) -> Result<usize, PluginMessage> {
+) -> Result<(), PluginMessage> {
+    if setting == MemoriesSetting::Off {
+        return Ok(());
+    }
     let CoreMemories { files, unlisted } = card.memories();
     for memories in &unlisted {
         log_unlisted(strings, memories, pocket_sync);
     }
     if files.is_empty() {
-        return Ok(0);
+        return Ok(());
     }
     let host = copying.host;
     let count = files.len().to_string();
@@ -85,7 +85,7 @@ pub fn back_up(
         Err(ListError::Request(error)) => {
             let reason = request_error(strings, host, error);
             pocket_sync.log(&ui::with_reason(strings, Key::StatesUnread, &[], &reason));
-            return Ok(0);
+            return Ok(());
         }
         Err(ListError::Rejected) => return stopped(strings, host, Stop::Rejected, pocket_sync),
         Err(ListError::NotAllowed) => {
@@ -100,37 +100,47 @@ pub fn back_up(
         names_device: true,
         in_romm: 0,
     };
-    match backup.run(files, manifest, everything, pocket_sync) {
-        Ok(left_out) => {
-            if backup.in_romm > 0 {
-                let count = backup.in_romm.to_string();
-                pocket_sync.log(&strings.fill(Key::MemoriesInRomm, &[("count", &count)]));
-            }
-            Ok(left_out)
-        }
-        Err(stop) => stopped(strings, host, stop, pocket_sync),
+    let everything = setting == MemoriesSetting::Everything;
+    let left_out = match backup.run(files, manifest, everything, pocket_sync) {
+        Ok(left_out) => left_out,
+        Err(stop) => return stopped(strings, host, stop, pocket_sync),
+    };
+    if left_out > 0 {
+        let count = left_out.to_string();
+        let count = [("count", count.as_str())];
+        pocket_sync.log(&ui::memories_line(
+            strings,
+            Key::MemoriesLeftOut,
+            setting,
+            &count,
+        ));
     }
+    if backup.in_romm > 0 {
+        let count = backup.in_romm.to_string();
+        pocket_sync.log(&strings.fill(Key::MemoriesInRomm, &[("count", &count)]));
+    }
+    Ok(())
 }
 
 /// Says why no more Memories are backed up. The error is the question the sync ends with; without
-/// one it goes on, with no Memories left out.
+/// one it goes on.
 fn stopped(
     strings: &Strings,
     host: &str,
     stop: Stop,
     pocket_sync: &mut impl PocketSync,
-) -> Result<usize, PluginMessage> {
+) -> Result<(), PluginMessage> {
     match stop {
         Stop::Rejected => Err(list_failed(strings, host, ListError::Rejected, pocket_sync)),
         Stop::NotAllowed => {
             let needs = names(MEMORIES_PERMISSIONS);
             pocket_sync.log(&strings.fill(Key::MemoriesNotAllowed, &[("permissions", &needs)]));
-            Ok(0)
+            Ok(())
         }
     }
 }
 
-/// A backup under way.
+/// A sync's backup of Memories, under way.
 struct Backup<'a> {
     strings: &'a Strings,
     card: &'a Card,
@@ -144,8 +154,8 @@ struct Backup<'a> {
 }
 
 impl Backup<'_> {
-    /// Backs up those of `files` RomM doesn't have, and returns how many were left out, as `back_up`
-    /// does.
+    /// Backs up those of `files` RomM doesn't have. Without `everything`, returns how many were left
+    /// out because their game isn't in the manifest.
     fn run(
         &mut self,
         files: Vec<MemoryFile>,
@@ -316,7 +326,12 @@ impl Backup<'_> {
             return Ok(Found::None);
         }
         let term = search_term(game_file);
-        let games = romm::search_games(pocket_sync, base, sign_in, &ids, &term)?;
+        let mut games = romm::search_games(pocket_sync, base, sign_in, &ids, &term)?;
+        // `_` may stand for a character the card can't hold, which the name in RomM still has.
+        if term.contains('_') && fit_in_romm(game_file, &games) == Fit::None {
+            let term = term.replace('_', " ");
+            games = romm::search_games(pocket_sync, base, sign_in, &ids, &term)?;
+        }
         Ok(match fit_in_romm(game_file, &games) {
             Fit::None => Found::None,
             Fit::Several => Found::Several,
@@ -570,6 +585,9 @@ mod tests {
         url(&format!("states?rom_id={game_id}&{query}{device}"))
     }
 
+    const SYNCED: MemoriesSetting = MemoriesSetting::SyncedGames;
+    const ALL: MemoriesSetting = MemoriesSetting::Everything;
+
     const FROM_DEVICE: &str = "&device_id=c1a2";
 
     /// RomM holding `states`, and taking and labelling Memories of game 101 as state 7.
@@ -585,9 +603,9 @@ mod tests {
     /// Backs up the Memories on `root` to `pocket_sync`'s RomM.
     fn backed_up(
         root: &TempDir,
-        everything: bool,
+        setting: MemoriesSetting,
         pocket_sync: &mut FakePocketSync,
-    ) -> Result<usize, PluginMessage> {
+    ) -> Result<(), PluginMessage> {
         let base = romm::base_url(HOST).unwrap();
         let copying = Copying {
             host: HOST,
@@ -600,7 +618,7 @@ mod tests {
             &card,
             &copying,
             &manifest(),
-            everything,
+            setting,
             pocket_sync,
         )
     }
@@ -626,6 +644,19 @@ mod tests {
         );
     }
 
+    /// Checks that the log says `count` Memories were left out, and which setting did it.
+    fn assert_left_out(pocket_sync: &FakePocketSync, count: &str) {
+        let line = format!(
+            "⏭️ Memories of games RomM Sync didn't copy aren't backed up ({count}), as set in \
+             Settings (Memories: synced games backed up)."
+        );
+        assert!(
+            pocket_sync.lines.contains(&line),
+            "{:#?}",
+            pocket_sync.lines
+        );
+    }
+
     const FUSION: (&str, &str) = ("game", "Metroid Fusion");
 
     #[test]
@@ -633,7 +664,7 @@ mod tests {
         let root = card_with(GAME, &[FIRST]);
         let mut romm = romm(&[]);
 
-        assert_eq!(backed_up(&root, false, &mut romm), Ok(0));
+        assert_eq!(backed_up(&root, SYNCED, &mut romm), Ok(()));
 
         let expected = [
             "GET /api/states",
@@ -657,7 +688,7 @@ mod tests {
         ];
         let mut romm = romm(&states);
 
-        assert_eq!(backed_up(&root, false, &mut romm), Ok(0));
+        assert_eq!(backed_up(&root, SYNCED, &mut romm), Ok(()));
 
         assert_eq!(sent(&romm), ["GET /api/states"]);
         assert_logged(&romm, Key::MemoriesInRomm, &[("count", "2")]);
@@ -671,12 +702,12 @@ mod tests {
 
         let mut gone = romm(&[state.clone()]);
         gone.respond("GET", &url("states/3/content"), 404, "");
-        assert_eq!(backed_up(&root, false, &mut gone), Ok(0));
+        assert_eq!(backed_up(&root, SYNCED, &mut gone), Ok(()));
         assert!(sent(&gone).contains(&"POST /api/states".into()));
 
         let mut back = romm(&[state]);
         back.respond("GET", &url("states/3/content"), 200, "memory");
-        assert_eq!(backed_up(&root, false, &mut back), Ok(0));
+        assert_eq!(backed_up(&root, SYNCED, &mut back), Ok(()));
         assert!(!sent(&back).contains(&"POST /api/states".into()));
     }
 
@@ -693,7 +724,7 @@ mod tests {
             taken.to_string(),
         );
 
-        assert_eq!(backed_up(&root, false, &mut romm), Ok(0));
+        assert_eq!(backed_up(&root, SYNCED, &mut romm), Ok(()));
 
         assert_eq!(sent(&romm), ["GET /api/states", "POST /api/states"]);
     }
@@ -730,11 +761,12 @@ mod tests {
     fn a_game_the_plugin_didnt_copy_is_left_out_or_found_in_romm() {
         let root = card_with("Kirby (USA).gba", &[FIRST, SECOND]);
         let mut romm = romm_finding(&json!([kirby(202)]));
-        assert_eq!(backed_up(&root, false, &mut romm), Ok(2));
+        assert_eq!(backed_up(&root, SYNCED, &mut romm), Ok(()));
+        assert_left_out(&romm, "2");
         assert_eq!(sent(&romm), ["GET /api/states"]);
 
         let mut romm = romm_finding(&json!([kirby(202)]));
-        assert_eq!(backed_up(&root, true, &mut romm), Ok(0));
+        assert_eq!(backed_up(&root, ALL, &mut romm), Ok(()));
         let game = ("game", "Kirby");
         assert_logged(&romm, Key::BackingUpMemories, &[game, ("count", "2")]);
         let searches = sent(&romm)
@@ -749,12 +781,30 @@ mod tests {
         let root = card_with("Kirby (USA).gba", &[FIRST, SECOND]);
         let values = [("game", "Kirby (USA)"), ("count", "2")];
         let mut romm = romm_finding(&json!([]));
-        assert_eq!(backed_up(&root, true, &mut romm), Ok(0));
+        assert_eq!(backed_up(&root, ALL, &mut romm), Ok(()));
         assert_logged(&romm, Key::MemoriesGameNotFound, &values);
 
         let mut romm = romm_finding(&json!([kirby(202), kirby(203)]));
-        assert_eq!(backed_up(&root, true, &mut romm), Ok(0));
+        assert_eq!(backed_up(&root, ALL, &mut romm), Ok(()));
         assert_logged(&romm, Key::MemoriesFitSeveral, &values);
+    }
+
+    #[test]
+    fn a_game_whose_name_the_card_cant_hold_is_found_in_romm() {
+        let root = card_with("Q_bert (USA).gba", &[FIRST]);
+        let mut romm = romm_finding(&json!([]));
+        let mut game = kirby(202);
+        game["name"] = json!("Q*bert");
+        game["files"][0]["file_name"] = json!("Q*bert (USA).gba");
+        romm.respond("GET", &search_url("Q_bert"), 200, r#"{"items": []}"#);
+        let found = json!({ "items": [game] }).to_string();
+        romm.respond("GET", &search_url("Q+bert"), 200, found);
+        assert_eq!(backed_up(&root, ALL, &mut romm), Ok(()));
+        assert_logged(
+            &romm,
+            Key::BackingUpMemories,
+            &[("game", "Q*bert"), ("count", "1")],
+        );
     }
 
     #[test]
@@ -762,7 +812,7 @@ mod tests {
         let root = card_with("Kirby (USA).gba", &[FIRST]);
         let mut romm = romm_finding(&json!([]));
         romm.respond_instead("GET", &search_url("Kirby"), 500, "");
-        assert_eq!(backed_up(&root, true, &mut romm), Ok(0));
+        assert_eq!(backed_up(&root, ALL, &mut romm), Ok(()));
         let reason = request_error(&english(), HOST, RequestError::Unexpected(500));
         let values = [("game", "Kirby (USA)"), ("count", "1"), ("reason", &reason)];
         assert_logged(&romm, Key::MemoriesNotSearched, &values);
@@ -774,7 +824,7 @@ mod tests {
         let mut romm = romm(&[]);
         romm.respond_instead("POST", &upload_url(101, FROM_DEVICE), 404, "");
 
-        assert_eq!(backed_up(&root, false, &mut romm), Ok(0));
+        assert_eq!(backed_up(&root, SYNCED, &mut romm), Ok(()));
 
         assert_eq!(sent(&romm), ["GET /api/states", "POST /api/states"]);
         let line = english().fill(Key::MemoriesGameNotFound, &[FUSION, ("count", "2")]);
@@ -794,7 +844,7 @@ mod tests {
             test_state_json(7, SECOND, "").to_string(),
         );
 
-        assert_eq!(backed_up(&root, false, &mut romm), Ok(0));
+        assert_eq!(backed_up(&root, SYNCED, &mut romm), Ok(()));
 
         let reason = request_error(&english(), HOST, RequestError::Unexpected(500));
         let path = format!("Memories/Save States/{CORE}/{FIRST}");
@@ -810,7 +860,7 @@ mod tests {
         let mut romm = romm(&[]);
         romm.respond_instead("PUT", &url("states/7/labels"), 500, "");
 
-        assert_eq!(backed_up(&root, false, &mut romm), Ok(0));
+        assert_eq!(backed_up(&root, SYNCED, &mut romm), Ok(()));
 
         let line = english().fill(Key::BackingUpMemories, &[FUSION, ("count", "1")]);
         assert!(romm.lines.contains(&format!("{line} ✅")));
@@ -838,7 +888,7 @@ mod tests {
         let taken = test_state_json(7, FIRST, "").to_string();
         romm.respond("POST", &upload_url(101, ""), 200, taken);
 
-        assert_eq!(backed_up(&root, false, &mut romm), Ok(0));
+        assert_eq!(backed_up(&root, SYNCED, &mut romm), Ok(()));
 
         let uploads = sent(&romm)
             .iter()
@@ -855,14 +905,14 @@ mod tests {
         let needs = ("permissions", "assets.read, assets.write");
         let mut unread = romm(&[]);
         unread.respond_instead("GET", &url("states"), 403, "");
-        assert_eq!(backed_up(&root, false, &mut unread), Ok(0));
+        assert_eq!(backed_up(&root, SYNCED, &mut unread), Ok(()));
         assert_logged(&unread, Key::MemoriesNotAllowed, &[needs]);
 
         let mut refused = romm(&[]);
         for device in [FROM_DEVICE, ""] {
             refused.respond_instead("POST", &upload_url(101, device), 403, "");
         }
-        assert_eq!(backed_up(&root, false, &mut refused), Ok(0));
+        assert_eq!(backed_up(&root, SYNCED, &mut refused), Ok(()));
         assert_eq!(sent(&refused).len(), 3);
         assert_logged(&refused, Key::MemoriesNotAllowed, &[needs]);
     }
@@ -872,7 +922,8 @@ mod tests {
         let root = card_with("Kirby (USA).gba", &[FIRST, SECOND]);
         let md5 = hash::md5(&contents("Kirby (USA).gba", SECOND));
         let mut romm = romm(&[test_state_json(2, "renamed.sta", &md5)]);
-        assert_eq!(backed_up(&root, false, &mut romm), Ok(1));
+        assert_eq!(backed_up(&root, SYNCED, &mut romm), Ok(()));
+        assert_left_out(&romm, "1");
     }
 
     #[test]
@@ -883,7 +934,7 @@ mod tests {
         romm.respond_instead("POST", &post, 500, "");
         romm.respond("POST", &post, 401, "");
 
-        assert!(backed_up(&root, false, &mut romm).is_err());
+        assert!(backed_up(&root, SYNCED, &mut romm).is_err());
 
         let reason = request_error(&english(), HOST, RequestError::Unexpected(500));
         let path = format!("Memories/Save States/{CORE}/{FIRST}");
@@ -900,7 +951,7 @@ mod tests {
         ] {
             let mut romm = romm(&[]);
             romm.respond_instead(method, &url, 401, "");
-            assert!(backed_up(&root, false, &mut romm).is_err());
+            assert!(backed_up(&root, SYNCED, &mut romm).is_err());
         }
     }
 
@@ -909,7 +960,7 @@ mod tests {
         let root = card_with(GAME, &[FIRST]);
         let mut romm = romm(&[]);
         romm.respond_instead("GET", &url("states"), 500, "");
-        assert_eq!(backed_up(&root, false, &mut romm), Ok(0));
+        assert_eq!(backed_up(&root, SYNCED, &mut romm), Ok(()));
         assert_eq!(sent(&romm), ["GET /api/states"]);
         let reason = request_error(&english(), HOST, RequestError::Unexpected(500));
         assert_logged(&romm, Key::StatesUnread, &[("reason", &reason)]);
@@ -919,16 +970,24 @@ mod tests {
     fn a_memory_that_names_no_game_is_skipped() {
         let root = card_with("", &[FIRST]);
         let mut romm = romm(&[]);
-        assert_eq!(backed_up(&root, true, &mut romm), Ok(0));
+        assert_eq!(backed_up(&root, ALL, &mut romm), Ok(()));
         assert_eq!(sent(&romm), ["GET /api/states"]);
         let path = format!("Memories/Save States/{CORE}/{FIRST}");
         assert_logged(&romm, Key::MemoryNamesNoGame, &[("path", &path)]);
     }
 
     #[test]
+    fn memories_not_backed_up_arent_read() {
+        let mut romm = romm(&[]);
+        let root = card_with(GAME, &[FIRST]);
+        assert_eq!(backed_up(&root, MemoriesSetting::Off, &mut romm), Ok(()));
+        assert!(romm.sent.is_empty() && romm.lines.is_empty());
+    }
+
+    #[test]
     fn a_card_without_memories_asks_romm_for_nothing() {
         let mut romm = romm(&[]);
-        assert_eq!(backed_up(&card_with(GAME, &[]), true, &mut romm), Ok(0));
+        assert_eq!(backed_up(&card_with(GAME, &[]), ALL, &mut romm), Ok(()));
         assert!(romm.sent.is_empty() && romm.lines.is_empty());
     }
 }

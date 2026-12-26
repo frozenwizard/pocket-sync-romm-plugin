@@ -102,6 +102,19 @@
       "off": "Skip them",
       "now_on": "synced",
       "now_off": "skipped"
+    },
+    "memories": {
+      "name": "Memories",
+      "values": "{setting}: {off}/{synced}/{everything}",
+      "current_value": "[{value}]",
+      "purpose": "Copies the save states you make on the Pocket to their games in RomM. (Memories of cartridges aren't included).",
+      "details": "Synced games are the ones RomM Sync copied to this Pocket.\nEverything adds the other games RomM has.",
+      "off": "Don't back up",
+      "synced": "Back up synced games",
+      "everything": "Back up everything",
+      "now_off": "not backed up",
+      "now_synced": "synced games backed up",
+      "now_everything": "everything backed up"
     }
   },
   "log": {
@@ -208,7 +221,7 @@
     "details_updating": "Games this sync updates: {game_names}",
     "details_renaming": "Games this sync renames: {game_names}",
     "details_bios": "BIOS files this sync copies: {paths}",
-    "sync_cancelled": "Nothing was synced, and nothing has changed on the Pocket.",
+    "sync_cancelled": "Nothing more was synced, and nothing more has changed on the Pocket.",
     "removing_game": "Removing {game} from the Pocket…",
     "game_not_removed": "⚠️ Couldn't remove {path} from the Pocket: {reason}. {game} stays, and the next sync tries again.",
     "games_removed_of": "Games removed: {removed} of {total}",
@@ -303,6 +316,7 @@
     "memory_not_uploaded": "❌ Couldn't back up {path}. {reason}",
     "memories_partly_backed_up": "⚠️ {done} of {game}'s {count} Memories were backed up.",
     "memories_not_labelled": "⚠️ {game}: {count} of the Memories backed up don't have the {label} label in RomM. {reason}",
+    "memories_left_out": "⏭️ Memories of games RomM Sync didn't copy aren't backed up ({count}), as set in Settings ({setting}: {state}).",
     "memories_in_romm": "Memories already in RomM: {count}",
     "reading_saves": "Reading the saves RomM has for this Pocket's games on {host} (games: {count})…",
     "saves_unread": "❌ Couldn't read the saves RomM has for this Pocket's games. {reason} No saves were synced.",

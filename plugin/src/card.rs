@@ -111,6 +111,36 @@ impl Setting {
     }
 }
 
+/// `back_up_memories` in `romm-sync/server.json`: whose Memories a sync backs up to RomM (Architecture
+/// §10.8).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MemoriesSetting {
+    /// None: the usual value.
+    Off,
+    /// Those of the games the plugin copied to the Pocket.
+    SyncedGames,
+    /// Those of every game RomM has.
+    Everything,
+}
+
+impl MemoriesSetting {
+    /// Every value, in the order Settings shows them.
+    pub const ALL: [MemoriesSetting; 3] = [
+        MemoriesSetting::Off,
+        MemoriesSetting::SyncedGames,
+        MemoriesSetting::Everything,
+    ];
+
+    /// The field's value in `romm-sync/server.json`.
+    fn text(self) -> &'static str {
+        match self {
+            MemoriesSetting::Off => "off",
+            MemoriesSetting::SyncedGames => "synced",
+            MemoriesSetting::Everything => "all",
+        }
+    }
+}
+
 /// The Pocket collection saved in `romm-sync/server.json`: the RomM collection whose games belong
 /// on the Pocket (Architecture §7.1).
 #[derive(Clone, Debug, PartialEq)]
@@ -424,6 +454,17 @@ impl Card {
             .unwrap_or(setting.usual()))
     }
 
+    /// Whose Memories a sync backs up, from `back_up_memories` in `romm-sync/server.json`: none when
+    /// it's missing or anything else. The error says why the file can't be read.
+    pub fn memories_setting(&self) -> Result<MemoriesSetting, FileError> {
+        let file = self.read::<Map<String, Value>>(SERVER_FILE)?;
+        let text = text_field(file.as_ref(), "back_up_memories");
+        let saved = MemoriesSetting::ALL
+            .into_iter()
+            .find(|setting| text.as_deref() == Some(setting.text()));
+        Ok(saved.unwrap_or(MemoriesSetting::Off))
+    }
+
     /// The Pocket collection, from `collection` in `romm-sync/server.json`. `None` when there's
     /// none, or it isn't an object with a whole-number `id`, so the user is asked for one. Its
     /// name is empty when `name` is missing or isn't text.
@@ -475,6 +516,14 @@ impl Card {
     pub fn save_setting(&self, setting: Setting, on: bool) -> Result<(), FileError> {
         self.change_server_file(|file| {
             file.insert(setting.field().into(), on.into());
+        })
+    }
+
+    /// Sets `back_up_memories` in `romm-sync/server.json` to `setting`, as `save_setting` sets a
+    /// setting.
+    pub fn save_memories_setting(&self, setting: MemoriesSetting) -> Result<(), FileError> {
+        self.change_server_file(|file| {
+            file.insert("back_up_memories".into(), setting.text().into());
         })
     }
 
@@ -1801,6 +1850,27 @@ mod tests {
         ] {
             let error: io::Error = error;
             assert_eq!(FileError::from(error), FileError::Io(problem));
+        }
+    }
+
+    #[test]
+    fn memories_are_backed_up_only_when_server_json_says_whose() {
+        let root = test_card();
+        let card = Card::new(root.path());
+        assert_eq!(card.memories_setting(), Ok(MemoriesSetting::Off));
+        for (value, backup) in [
+            (json!("synced"), MemoriesSetting::SyncedGames),
+            (json!("all"), MemoriesSetting::Everything),
+            (json!("off"), MemoriesSetting::Off),
+            (json!("some"), MemoriesSetting::Off),
+            (json!(true), MemoriesSetting::Off),
+        ] {
+            test_json::write(&server_file(&root), &json!({"back_up_memories": value}));
+            assert_eq!(card.memories_setting(), Ok(backup), "{value}");
+        }
+        for backup in MemoriesSetting::ALL {
+            card.save_memories_setting(backup).unwrap();
+            assert_eq!(card.memories_setting(), Ok(backup));
         }
     }
 

@@ -114,9 +114,15 @@ pub fn is_neo_geo(system: &str) -> bool {
     NEO_GEO_SYSTEMS.contains(&system)
 }
 
-/// Pocket platforms whose cores also play the games of a RomM system `SYSTEMS` puts on another: a
-/// Game Boy Color core takes `.gb` files (docs/research/pocket-cores.md).
-const ALSO_PLAYED: &[(&str, &str)] = &[("gbc", "gb")];
+/// Pocket platforms with cores that also take the files of a RomM system `SYSTEMS` puts on another:
+/// a Game Boy Color core plays `.gb` files (docs/research/pocket-cores.md).
+const ALSO_PLAYED: &[(&str, &str)] = &[
+    ("gb", "gbc"),
+    ("gbc", "gb"),
+    ("sms", "sg1000"),
+    ("32x", "genesis"),
+    ("7800", "atari2600"),
+];
 
 /// The Pocket platforms that play the games of RomM system `system`, or `None` when the plugin
 /// doesn't sync it.
@@ -295,7 +301,8 @@ mod tests {
         };
         assert!(may(&["nes"], "nes") && may(&["nes"], "fds"));
         assert!(may(&["gbc"], "gbc") && may(&["gbc"], "gb"));
-        assert!(!may(&["gb"], "gbc") && !may(&["2600"], "genesis"));
+        assert!(may(&["sms"], "sg1000") && !may(&["sg1000"], "sms"));
+        assert!(!may(&["2600"], "genesis") && !may(&["2600"], "atari7800"));
         assert!(may_play(None, "gba") && !may_play(None, "arcade"));
     }
 
