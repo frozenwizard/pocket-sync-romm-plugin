@@ -889,6 +889,23 @@ fn end_run(
     PluginMessage::Exit
 }
 
+/// A log line that stands alone between headings. Pocket Sync shows an empty line with no height, so
+/// this one holds a space that isn't dropped.
+const BLANK_LINE: &str = "\u{a0}";
+
+/// Logs the heading `title` that a sync, Repair or Unpair starts under, below a blank line, so it's
+/// easy to find in a log that holds earlier ones: the plugin can't clear it.
+fn log_start(strings: &Strings, title: Key, pocket_sync: &mut impl PocketSync) {
+    pocket_sync.log(BLANK_LINE);
+    log_heading(strings, title, pocket_sync);
+}
+
+/// Logs `title` as a heading.
+fn log_heading(strings: &Strings, title: Key, pocket_sync: &mut impl PocketSync) {
+    let title = [("title", strings.get(title))];
+    pocket_sync.log(&strings.fill(Key::HeadingLine, &title));
+}
+
 /// Ends the open log line saying something is under way: with ✅ when it was `done`, or ❌
 /// (Architecture §12).
 fn end_line(strings: &Strings, done: bool, pocket_sync: &mut impl PocketSync) {
@@ -1253,6 +1270,7 @@ fn unpair_with(
     pocket_sync: &mut impl PocketSync,
 ) -> PluginMessage {
     let strings = &run.strings;
+    log_start(strings, Key::StartingUnpair, pocket_sync);
     let Some(base) = check_server(strings, host, pocket_sync) else {
         return back_to.question_to_fix(strings, host);
     };
@@ -1278,6 +1296,7 @@ fn unpair_with(
         return end_run(strings, Key::ServerFileNotDeleted, &error, pocket_sync);
     }
     pocket_sync.log(strings.get(Key::Unpaired));
+    log_heading(strings, Key::UnpairComplete, pocket_sync);
     ui::server(strings, None)
 }
 
@@ -1287,6 +1306,24 @@ fn unpair_with(
 enum Mode {
     SyncNow,
     Repair,
+}
+
+impl Mode {
+    /// The heading a sync starts under.
+    fn start(self) -> Key {
+        match self {
+            Mode::SyncNow => Key::StartingSync,
+            Mode::Repair => Key::StartingRepair,
+        }
+    }
+
+    /// The heading that says a sync ran to its end.
+    fn complete(self) -> Key {
+        match self {
+            Mode::SyncNow => Key::SyncComplete,
+            Mode::Repair => Key::RepairComplete,
+        }
+    }
 }
 
 /// The card as a sync plans it: Repair reads files back, Sync now never does.
@@ -1317,6 +1354,7 @@ impl OnCard for CardFiles<'_> {
 /// back to Connect when the Pocket isn't paired, the server can't be used or RomM rejects the
 /// sign-in, here or while saves sync.
 fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> PluginMessage {
+    log_start(&run.strings, mode.start(), pocket_sync);
     let (host, sign_in) = match saved_server(run, pocket_sync) {
         Ok(Some(saved)) => saved,
         Ok(None) => {
@@ -1909,6 +1947,7 @@ impl AfterConflicts {
 
 /// A sync whose transfer is done, waiting on the new games' save conflicts before it finishes.
 struct Finishing {
+    mode: Mode,
     host: String,
     base: BaseUrl,
     sign_in: SignIn,
@@ -1940,7 +1979,7 @@ fn ask_or_go_on(
 fn go_on(run: &mut Run, then: AfterConflicts, pocket_sync: &mut impl PocketSync) -> PluginMessage {
     let mut planned = match then {
         AfterConflicts::Transfer(planned) => *planned,
-        AfterConflicts::Finish(_) => return ui::menu(&run.strings),
+        AfterConflicts::Finish(finishing) => return finish(run, finishing.mode, pocket_sync),
     };
     // While the games still have the names their Memories were made under (§10.8).
     if let Err(end) = back_up_memories(run, &planned, pocket_sync) {
@@ -1954,6 +1993,13 @@ fn go_on(run: &mut Run, then: AfterConflicts, pocket_sync: &mut impl PocketSync)
     let question = ui::confirm_sync(&run.strings, &summary);
     run.planned = Some(planned);
     question
+}
+
+/// Ends a sync that ran to its end, even if the log says why some of it couldn't be done: says it's
+/// complete, and shows the menu. One that stopped before says why instead.
+fn finish(run: &Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> PluginMessage {
+    log_heading(&run.strings, mode.complete(), pocket_sync);
+    ui::menu(&run.strings)
 }
 
 /// Backs up the Memories `planned` says to. The error is the question the sync ends with.
@@ -2753,8 +2799,11 @@ fn transfer(
     };
     // Only once the card records the games: a save record written for a game it doesn't record
     // would be lost.
-    if !recorded || saves_stopped {
+    if !recorded {
         return ui::menu(&run.strings);
+    }
+    if saves_stopped {
+        return finish(run, mode, pocket_sync);
     }
     // The saves of the games just put on the Pocket (Architecture §5.2, step 7): a save a removed
     // game left, one RomM has from before, or the save of a game now on another or a changed RomM
@@ -2785,6 +2834,7 @@ fn transfer(
         Err(end) => return end,
     };
     let finishing = Finishing {
+        mode,
         host,
         base,
         sign_in,
@@ -4636,6 +4686,25 @@ mod tests {
         assert!(logged, "{line:?} isn't logged in {lines:#?}");
     }
 
+    /// The log line of the heading `title`.
+    fn heading(title: &str) -> String {
+        format!("──────── {title} ────────")
+    }
+
+    /// Checks that the log `lines` have the heading `start` below a blank line, and end with the
+    /// heading `end`.
+    fn assert_headed(lines: &[String], start: &str, end: &str) {
+        let start = [BLANK_LINE.to_string(), heading(start)];
+        let started = lines.windows(2).filter(|lines| **lines == start).count();
+        assert_eq!(started, 1, "{lines:#?}");
+        assert_eq!(lines.last(), Some(&heading(end)), "{lines:#?}");
+    }
+
+    /// Checks that the log `lines` don't say a sync is complete.
+    fn assert_not_complete(lines: &[String]) {
+        assert!(!lines.contains(&heading("Sync Complete")), "{lines:#?}");
+    }
+
     /// Checks `line`, a line with its `{reason}` still to fill, is in the log `lines` with a reason,
     /// for a reason the system gives.
     fn assert_logged_with_reason(lines: &[String], line: &str) {
@@ -5080,7 +5149,12 @@ mod tests {
             [("Authorization", "Bearer rmm_paired".to_string())]
         );
         let unpaired = english().get(Key::Unpaired).to_string();
-        assert_eq!(pocket_sync.lines.last(), Some(&unpaired));
+        let end = [unpaired, heading("Unpair Complete")];
+        assert!(
+            pocket_sync.lines.ends_with(&end),
+            "{:#?}",
+            pocket_sync.lines
+        );
         assert_no_secrets(&pocket_sync.lines);
     }
 
@@ -5377,9 +5451,14 @@ mod tests {
             deleted.headers,
             [("Authorization", "Bearer rmm_saved".to_string())]
         );
+        assert_headed(&pocket_sync.lines, "Unpairing", "Unpair Complete");
         assert_eq!(
-            pocket_sync.lines[2..],
-            [english().get(Key::Unpairing), english().get(Key::Unpaired)]
+            pocket_sync.lines[4..],
+            [
+                english().get(Key::Unpairing),
+                english().get(Key::Unpaired),
+                &heading("Unpair Complete"),
+            ]
         );
         assert_no_secrets(&pocket_sync.lines);
     }
@@ -5483,13 +5562,14 @@ mod tests {
         assert!(!test_json::file(&root, "server.json").exists());
         let [games, bios_files] = removed("1", "1");
         assert_eq!(
-            pocket_sync.lines[2..],
+            pocket_sync.lines[4..],
             [
                 english().get(Key::Unpairing).to_string(),
                 english().get(Key::RemovingFiles).to_string(),
                 games,
                 bios_files,
                 english().get(Key::Unpaired).to_string(),
+                heading("Unpair Complete"),
             ]
         );
     }
@@ -5524,7 +5604,7 @@ mod tests {
         let left = english().get(Key::FilesLeftOnPocket).to_string();
         assert_eq!(pocket_sync.lines[..1], [unreadable]);
         assert_eq!(
-            pocket_sync.lines[3..5],
+            pocket_sync.lines[5..7],
             [english().get(Key::Unpairing), &left]
         );
         assert!(root.path().join(TETRIS_PATH).is_file());
@@ -6027,6 +6107,7 @@ mod tests {
             conflict(40, "Pong", PONG_PATH, 140),
         ]);
         let then = AfterConflicts::Finish(Box::new(Finishing {
+            mode: Mode::SyncNow,
             host: HOST.into(),
             base: romm::base_url(HOST).unwrap(),
             sign_in: card_sign_in(),
@@ -6150,6 +6231,7 @@ mod tests {
         synced_with(&root, &mut pocket_sync);
         let lines = &pocket_sync.lines;
         assert_logged_with_reason(lines, english().get(Key::SaveNotRecorded));
+        assert_not_complete(&pocket_sync.lines);
         let not_saved = ui::repair_line(&english(), Key::ManifestNotSavedAtEnd, &[]);
         assert_logged_with_reason(lines, &not_saved);
         // The card still records the snapshot the Pocket held before.
@@ -6409,6 +6491,7 @@ mod tests {
         let question = synced_with(&root, &mut pocket_sync);
         assert_eq!(question, ui::menu(&english()), "{:#?}", pocket_sync.lines);
         assert_no_saves_read(&pocket_sync);
+        assert_headed(&pocket_sync.lines, "Starting Sync", "Sync Complete");
         assert_eq!(
             tetris_record(&root)["save"],
             tetris_save_record(TETRIS_SAVE_PATH, 31)
@@ -7110,6 +7193,7 @@ mod tests {
         let lines = &pocket_sync.lines;
         let stopped = english().fill(Key::CopyingStopped, &[("count", "1"), ("size", "1 KB")]);
         assert_logged_with_reason(lines, &stopped);
+        assert_not_complete(&pocket_sync.lines);
         let not_recorded = ui::repair_line(&english(), Key::SyncNotRecorded, &[]);
         assert_eq!(lines.last(), Some(&not_recorded));
         assert!(!root.path().join(TETRIS_PATH).exists());
@@ -7250,6 +7334,7 @@ mod tests {
         assert_eq!(question, ui::connect(&english(), HOST));
         let lines = &pocket_sync.lines;
         assert_logged(lines, english().get(Key::SignInRejected));
+        assert_not_complete(&pocket_sync.lines);
         let not_recorded = ui::repair_line(&english(), Key::SyncNotRecorded, &[]);
         assert_eq!(lines.last(), Some(&not_recorded));
         // A stopped sync writes nothing, not even a first manifest.
@@ -9299,6 +9384,15 @@ mod tests {
     }
 
     #[test]
+    fn a_sync_and_repair_start_and_end_with_their_headings() {
+        let root = card_with_tetris_recorded(|_| {});
+        let pocket_sync = synced(&root);
+        assert_headed(&pocket_sync.lines, "Starting Sync", "Sync Complete");
+        let pocket_sync = repaired(&root);
+        assert_headed(&pocket_sync.lines, "Starting Repair", "Repair Complete");
+    }
+
+    #[test]
     fn a_sync_that_removes_games_asks_first_and_cancel_changes_nothing() {
         let root = card_with_pong();
         let mut pocket_sync = romm_with_collection();
@@ -9322,6 +9416,7 @@ mod tests {
         let question = play(&root, &mut pocket_sync, &answers);
         assert_eq!(question, ui::menu(&english()));
         assert_logged(&pocket_sync.lines, english().get(Key::SyncCancelled));
+        assert_not_complete(&pocket_sync.lines);
         assert!(root.path().join(PONG_PATH).exists());
         assert!(!root.path().join(TETRIS_PATH).exists());
         assert!(test_json::read(&manifest_file(&root, ""))["games"]["40"].is_object());

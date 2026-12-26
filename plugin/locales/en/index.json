@@ -117,6 +117,15 @@
       "now_everything": "everything backed up"
     }
   },
+  "headings": {
+    "line": "──────── {title} ────────",
+    "starting_sync": "Starting Sync",
+    "sync_complete": "Sync Complete",
+    "starting_repair": "Starting Repair",
+    "repair_complete": "Repair Complete",
+    "unpairing": "Unpairing",
+    "unpair_complete": "Unpair Complete"
+  },
   "log": {
     "setting_saved": "✅ {setting}: now {state}.",
     "setting_not_saved": "❌ Couldn't save the setting to romm-sync/server.json on the card: {reason}",
