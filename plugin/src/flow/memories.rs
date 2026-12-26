@@ -3,7 +3,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use super::{Copying, MEMORIES_PERMISSIONS, end_line, list_failed, names, request_error};
+use super::summary::MemoriesCount;
+use super::{
+    Copying, MEMORIES_PERMISSIONS, end_line, list_failed, log_section, names, request_error,
+};
 use crate::card::{
     Card, CoreMemories, MemoriesSetting, MemoryFile, UnlistedMemories, without_extension,
 };
@@ -56,7 +59,8 @@ enum Stop {
 
 /// Backs up the Memories on `card` that RomM at `copying` doesn't have (Architecture §10.8): those
 /// `setting` says, of the games in `manifest` or of every game RomM has. Nothing on the card
-/// changes, and what can't be backed up is logged and left for the next sync. The error is the
+/// changes, and what can't be backed up is logged and left for the next sync. Returns how many of
+/// them RomM has now, or `None` when they aren't backed up. The error is the
 /// question the sync ends with, when RomM rejects the sign-in.
 pub fn back_up(
     strings: &Strings,
@@ -65,19 +69,30 @@ pub fn back_up(
     manifest: &Manifest,
     setting: MemoriesSetting,
     pocket_sync: &mut impl PocketSync,
-) -> Result<(), PluginMessage> {
+) -> Result<Option<MemoriesCount>, PluginMessage> {
     if setting == MemoriesSetting::Off {
-        return Ok(());
+        return Ok(None);
     }
     let CoreMemories { files, unlisted } = card.memories();
+    if !files.is_empty() || !unlisted.is_empty() {
+        log_section(strings, Key::SectionBackingUpMemories, pocket_sync);
+    }
     for memories in &unlisted {
         log_unlisted(strings, memories, pocket_sync);
     }
     if files.is_empty() {
-        return Ok(());
+        return Ok(Some(MemoriesCount::default()));
     }
+    let total = files.len();
+    let counted = |uploaded: usize, in_romm: usize| {
+        Some(MemoriesCount {
+            uploaded,
+            in_romm,
+            not_backed_up: total - uploaded - in_romm,
+        })
+    };
     let host = copying.host;
-    let count = files.len().to_string();
+    let count = total.to_string();
     let values = [("count", count.as_str()), ("host", host)];
     pocket_sync.log(&strings.fill(Key::ReadingStates, &values));
     let states = match states::states(pocket_sync, copying.base, copying.sign_in) {
@@ -85,11 +100,15 @@ pub fn back_up(
         Err(ListError::Request(error)) => {
             let reason = request_error(strings, host, error);
             pocket_sync.log(&ui::with_reason(strings, Key::StatesUnread, &[], &reason));
-            return Ok(());
+            return Ok(counted(0, 0));
         }
-        Err(ListError::Rejected) => return stopped(strings, host, Stop::Rejected, pocket_sync),
+        Err(ListError::Rejected) => {
+            stopped(strings, host, Stop::Rejected, pocket_sync)?;
+            return Ok(counted(0, 0));
+        }
         Err(ListError::NotAllowed) => {
-            return stopped(strings, host, Stop::NotAllowed, pocket_sync);
+            stopped(strings, host, Stop::NotAllowed, pocket_sync)?;
+            return Ok(counted(0, 0));
         }
     };
     let mut backup = Backup {
@@ -99,11 +118,15 @@ pub fn back_up(
         states,
         names_device: true,
         in_romm: 0,
+        uploaded: 0,
     };
     let everything = setting == MemoriesSetting::Everything;
     let left_out = match backup.run(files, manifest, everything, pocket_sync) {
         Ok(left_out) => left_out,
-        Err(stop) => return stopped(strings, host, stop, pocket_sync),
+        Err(stop) => {
+            stopped(strings, host, stop, pocket_sync)?;
+            return Ok(counted(backup.uploaded, backup.in_romm));
+        }
     };
     if left_out > 0 {
         let count = left_out.to_string();
@@ -119,7 +142,7 @@ pub fn back_up(
         let count = backup.in_romm.to_string();
         pocket_sync.log(&strings.fill(Key::MemoriesInRomm, &[("count", &count)]));
     }
-    Ok(())
+    Ok(counted(backup.uploaded, backup.in_romm))
 }
 
 /// Says why no more Memories are backed up. The error is the question the sync ends with; without
@@ -151,6 +174,8 @@ struct Backup<'a> {
     names_device: bool,
     /// How many Memories RomM had already.
     in_romm: usize,
+    /// How many it uploaded.
+    uploaded: usize,
 }
 
 impl Backup<'_> {
@@ -378,6 +403,7 @@ impl Backup<'_> {
                 }
             }
         }
+        self.uploaded += done;
         end_line(strings, done == memories.len(), pocket_sync);
         for line in &failed {
             pocket_sync.log(line);
@@ -621,6 +647,7 @@ mod tests {
             setting,
             pocket_sync,
         )
+        .map(drop)
     }
 
     /// What was sent to RomM, as each request's method and path, without its query.

@@ -2,11 +2,13 @@
 //! See Architecture.md, section 12.
 
 mod memories;
+mod summary;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 use std::time::Duration;
 
+use self::summary::{BiosCount, GamesCount, MemoriesCount, SavesCount, Summary};
 use crate::bios::{self, NotFound};
 use crate::card::{
     self, AssetPath, BiosFile, Card, FileError, FileMove, InstanceJsonProblem, InstanceJsons,
@@ -893,11 +895,19 @@ fn end_run(
 /// this one holds a space that isn't dropped.
 const BLANK_LINE: &str = "\u{a0}";
 
-/// Logs the heading `title` that a sync, Repair or Unpair starts under, below a blank line, so it's
-/// easy to find in a log that holds earlier ones: the plugin can't clear it.
+/// Logs the heading `title` that a sync, Repair or Unpair starts under, between two rules below a
+/// blank line, so it's easy to find in a log that holds earlier ones: the plugin can't clear it. The rules are part of each
+/// heading's text, fitted to its width in Pocket Sync's proportional font.
 fn log_start(strings: &Strings, title: Key, pocket_sync: &mut impl PocketSync) {
     pocket_sync.log(BLANK_LINE);
-    log_heading(strings, title, pocket_sync);
+    pocket_sync.log(strings.get(title));
+}
+
+/// Logs the heading `title` of a part of a sync, below a blank line.
+fn log_section(strings: &Strings, title: Key, pocket_sync: &mut impl PocketSync) {
+    pocket_sync.log(BLANK_LINE);
+    let title = [("title", strings.get(title))];
+    pocket_sync.log(&strings.fill(Key::SectionLine, &title));
 }
 
 /// Logs `title` as a heading.
@@ -1296,7 +1306,7 @@ fn unpair_with(
         return end_run(strings, Key::ServerFileNotDeleted, &error, pocket_sync);
     }
     pocket_sync.log(strings.get(Key::Unpaired));
-    log_heading(strings, Key::UnpairComplete, pocket_sync);
+    pocket_sync.log(strings.get(Key::UnpairComplete));
     ui::server(strings, None)
 }
 
@@ -1409,6 +1419,7 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
     };
     let saved_name = ("collection", saved_collection.name.as_str());
     // Logged first: when the server can't be reached, Extism ends the call before anything else is.
+    log_section(strings, Key::SectionCheckingGames, pocket_sync);
     pocket_sync.log(&strings.fill(Key::ReadingCollection, &[saved_name, ("host", &host)]));
     let read = romm::collection(pocket_sync, &base, &sign_in, saved_collection.id);
     let pocket_collection = match read {
@@ -1679,9 +1690,11 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
         base: &base,
         sign_in: &sign_in,
     };
+    let mut summary = Summary::default();
     let bios = match copy_bios {
         true => {
             let needed = bios::needed(&bios_files, &games_platforms);
+            summary.bios = Some(BiosCount::before(&run.card, &needed));
             let matched = match_bios_files(
                 run,
                 &copying,
@@ -1700,6 +1713,7 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
     };
     let mut planned = PlannedSync {
         mode,
+        counted: summary,
         memories_setting,
         collection: pocket_collection.name,
         host,
@@ -1754,6 +1768,7 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
         Ok(pass) => pass,
         Err(end) => return end,
     };
+    planned.counted.saves = saves_on.then_some(pass.counted);
     planned.saves_stopped = !pass.go_on || !saves_on;
     // Held until their saves are synced one last time (§9.3, Hold), unless saves are skipped. A Neo
     // Geo game recorded without its instance JSON, as a build from before saves synced did, or
@@ -1943,11 +1958,20 @@ impl AfterConflicts {
         };
         (copying, manifest, on_card)
     }
+
+    /// What the sync has done so far.
+    fn summary(&mut self) -> &mut Summary {
+        match self {
+            AfterConflicts::Transfer(planned) => &mut planned.counted,
+            AfterConflicts::Finish(finishing) => &mut finishing.summary,
+        }
+    }
 }
 
 /// A sync whose transfer is done, waiting on the new games' save conflicts before it finishes.
 struct Finishing {
     mode: Mode,
+    summary: Summary,
     host: String,
     base: BaseUrl,
     sign_in: SignIn,
@@ -1979,12 +2003,15 @@ fn ask_or_go_on(
 fn go_on(run: &mut Run, then: AfterConflicts, pocket_sync: &mut impl PocketSync) -> PluginMessage {
     let mut planned = match then {
         AfterConflicts::Transfer(planned) => *planned,
-        AfterConflicts::Finish(finishing) => return finish(run, finishing.mode, pocket_sync),
+        AfterConflicts::Finish(finishing) => {
+            return finish(run, finishing.mode, &finishing.summary, pocket_sync);
+        }
     };
     // While the games still have the names their Memories were made under (§10.8).
-    if let Err(end) = back_up_memories(run, &planned, pocket_sync) {
-        return end;
-    }
+    planned.counted.memories = match back_up_memories(run, &planned, pocket_sync) {
+        Ok(counted) => counted,
+        Err(end) => return end,
+    };
     hold_games(&run.strings, &mut planned, pocket_sync);
     if planned.removing.is_empty() {
         return transfer(run, planned, pocket_sync);
@@ -1996,18 +2023,24 @@ fn go_on(run: &mut Run, then: AfterConflicts, pocket_sync: &mut impl PocketSync)
 }
 
 /// Ends a sync that ran to its end, even if the log says why some of it couldn't be done: says it's
-/// complete, and shows the menu. One that stopped before says why instead.
-fn finish(run: &Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> PluginMessage {
-    log_heading(&run.strings, mode.complete(), pocket_sync);
+/// complete, below its `summary`, and shows the menu. One that stopped before says why instead.
+fn finish(
+    run: &Run,
+    mode: Mode,
+    summary: &Summary,
+    pocket_sync: &mut impl PocketSync,
+) -> PluginMessage {
+    summary.log(&run.strings, &run.card, pocket_sync);
+    pocket_sync.log(run.strings.get(mode.complete()));
     ui::menu(&run.strings)
 }
 
-/// Backs up the Memories `planned` says to. The error is the question the sync ends with.
+/// Backs up the Memories `planned` says to, and returns how that went, for the summary. The error is the question the sync ends with.
 fn back_up_memories(
     run: &Run,
     planned: &PlannedSync,
     pocket_sync: &mut impl PocketSync,
-) -> Result<(), PluginMessage> {
+) -> Result<Option<MemoriesCount>, PluginMessage> {
     let copying = Copying {
         host: &planned.host,
         base: &planned.base,
@@ -2260,6 +2293,9 @@ fn resolve_conflict(
         outcome.record,
         pocket_sync,
     );
+    if let Some(saves) = &mut then.summary().saves {
+        saves.answer(&outcome.synced);
+    }
     Ok(Resolved { go_on, settled })
 }
 
@@ -2321,6 +2357,9 @@ fn keep_record(
 fn clean_up(run: &Run, dropped: Vec<Dropped>, pocket_sync: &mut impl PocketSync) {
     let strings = &run.strings;
     let leftovers = run.card.remove_leftover_game_parts();
+    if leftovers > 0 || !dropped.is_empty() {
+        log_section(strings, Key::SectionCleaningUp, pocket_sync);
+    }
     if leftovers > 0 {
         let count = leftovers.to_string();
         pocket_sync.log(&strings.fill(Key::LeftoverPartsRemoved, &[("count", &count)]));
@@ -2360,6 +2399,8 @@ struct PlannedSync {
     /// Whether saves stopped syncing before the transfer, as when RomM refuses them or the manifest
     /// can't be written, or are skipped in Settings, so they aren't synced after it either.
     saves_stopped: bool,
+    /// What it has done so far.
+    counted: Summary,
     /// Whose Memories to back up, once the save conflicts are answered (Architecture §10.8).
     memories_setting: MemoriesSetting,
     /// The games being removed whose saves weren't synced one last time, and why. Those still
@@ -2741,6 +2782,7 @@ fn transfer(
         mode,
         collection: _,
         memories_setting: _,
+        counted: mut summary,
         host,
         base,
         sign_in,
@@ -2781,9 +2823,21 @@ fn transfer(
     };
     // Before any game, so a core has its BIOS file however far the games get (Architecture §9.5).
     let bios_copied = copy_bios_files(run, &host, &copier, &mut manifest, &bios_files, pocket_sync);
+    let mut copied = BTreeSet::new();
     let stopped = match bios_copied {
         Some(end) => Some(end),
-        None => copy_games(run, &host, &copier, &mut manifest, &games, pocket_sync),
+        None => {
+            let copied = &mut copied;
+            copy_games(
+                run,
+                &host,
+                &copier,
+                &mut manifest,
+                &games,
+                copied,
+                pocket_sync,
+            )
+        }
     };
     // Each file's download is deleted once it's copied; this catches any that couldn't be.
     run.staging.empty();
@@ -2802,8 +2856,9 @@ fn transfer(
     if !recorded {
         return ui::menu(&run.strings);
     }
+    summary.games = GamesCount::by_platform(on_card.as_ref(), &manifest, &copied);
     if saves_stopped {
-        return finish(run, mode, pocket_sync);
+        return finish(run, mode, &summary, pocket_sync);
     }
     // The saves of the games just put on the Pocket (Architecture §5.2, step 7): a save a removed
     // game left, one RomM has from before, or the save of a game now on another or a changed RomM
@@ -2833,8 +2888,12 @@ fn transfer(
         Ok(pass) => pass,
         Err(end) => return end,
     };
+    if let Some(saves) = &mut summary.saves {
+        saves.merge(pass.counted);
+    }
     let finishing = Finishing {
         mode,
+        summary,
         host,
         base,
         sign_in,
@@ -2933,6 +2992,8 @@ struct SavesToSync<'a> {
 
 /// What a pass of save sync left: the save conflicts to ask about, and whether saves go on syncing.
 struct SavesPass {
+    /// What it did, for the sync's summary.
+    counted: SavesCount,
     conflicts: VecDeque<SaveConflict>,
     /// The games with a save conflict, asked about or not, as when saves stopped first.
     conflicted: BTreeSet<u64>,
@@ -2947,49 +3008,11 @@ impl SavesPass {
     /// the games `settled` needing nothing more.
     fn without_conflicts(go_on: bool, settled: BTreeSet<u64>) -> Self {
         SavesPass {
+            counted: SavesCount::default(),
             conflicts: VecDeque::new(),
             conflicted: BTreeSet::new(),
             settled,
             go_on,
-        }
-    }
-}
-
-/// How many saves a sync changed, how many save conflicts it found to ask about, and how many
-/// couldn't be synced, for the log. A save with nothing to sync isn't counted.
-#[derive(Default)]
-struct SavesCount {
-    uploaded: usize,
-    downloaded: usize,
-    deleted: usize,
-    conflicts: usize,
-    /// Saves that couldn't be synced, each with a log line saying why, and errors.
-    not_synced: usize,
-}
-
-impl SavesCount {
-    fn add(&mut self, synced: &Synced) {
-        match synced {
-            Synced::Uploaded => self.uploaded += 1,
-            Synced::Downloaded(_) => self.downloaded += 1,
-            Synced::Deleted(_) => self.deleted += 1,
-            Synced::Conflict(_) => self.conflicts += 1,
-            // Answers to save conflicts, which come after the count.
-            Synced::KeptPockets { .. }
-            | Synced::KeptDeletion
-            | Synced::UsedRomms { .. }
-            | Synced::UsedRommsDeletion { .. }
-            | Synced::ChangedAgain
-            | Synced::PocketsBecameCurrent
-            | Synced::PocketChanged => {}
-            Synced::NotAFile
-            | Synced::NotPocketSave
-            | Synced::LooksLikeZip
-            | Synced::WrongDownload
-            | Synced::GoneFromRomm => self.not_synced += 1,
-            // Recorded, with nothing copied either way.
-            Synced::Nothing | Synced::AlreadyInRomm | Synced::RecordDropped | Synced::Identical => {
-            }
         }
     }
 }
@@ -3017,6 +3040,9 @@ fn sync_saves(
         sharing,
         removing,
     } = to_sync;
+    if !games.is_empty() {
+        log_section(strings, Key::SectionSyncingSaves, pocket_sync);
+    }
     let (shared, games): (Vec<SaveGame>, Vec<SaveGame>) = games
         .into_iter()
         .partition(|game| sharing.contains_key(&game.game_id));
@@ -3122,19 +3148,8 @@ fn sync_saves(
         log_conflicts_left(strings, &conflicts, pocket_sync);
         conflicts.clear();
     }
-    let values = [
-        ("uploaded", counted.uploaded.to_string()),
-        ("downloaded", counted.downloaded.to_string()),
-        ("deleted", counted.deleted.to_string()),
-        ("conflicts", counted.conflicts.to_string()),
-        ("not_synced", counted.not_synced.to_string()),
-        ("count", count),
-    ];
-    let values = values
-        .each_ref()
-        .map(|(name, value)| (*name, value.as_str()));
-    pocket_sync.log(&strings.fill(Key::SavesSynced, &values));
     Ok(SavesPass {
+        counted,
         conflicts,
         conflicted,
         settled,
@@ -3336,6 +3351,9 @@ fn record_adopted(
     pocket_sync: &mut impl PocketSync,
 ) {
     let strings = &run.strings;
+    if !adopts.is_empty() || !bios_adopts.is_empty() {
+        log_section(strings, Key::SectionRecordingFiles, pocket_sync);
+    }
     for ToAdopt {
         game_id,
         record,
@@ -3380,6 +3398,7 @@ fn remove_games(
     pocket_sync: &mut impl PocketSync,
 ) {
     let strings = &run.strings;
+    log_section(strings, Key::SectionRemovingGames, pocket_sync);
     let mut removed = 0;
     for &id in removing {
         let Some(name) = manifest.game(id).map(|record| record.name.clone()) else {
@@ -3415,6 +3434,7 @@ fn rename_games(
     pocket_sync: &mut impl PocketSync,
 ) {
     let strings = &run.strings;
+    log_section(strings, Key::SectionRenamingGames, pocket_sync);
     let mut renamed = 0;
     for to_rename in renames {
         let (game, rename) = (("game", to_rename.name.as_str()), &to_rename.rename);
@@ -3616,6 +3636,9 @@ fn match_bios_files(
     pocket_sync: &mut impl PocketSync,
 ) -> Result<BiosPlanned, PluginMessage> {
     let strings = &run.strings;
+    if !needed.is_empty() {
+        log_section(strings, Key::SectionCheckingBios, pocket_sync);
+    }
     let mut on_pocket = 0;
     let mut missing = 0;
     let mut to_match = Vec::new();
@@ -3843,6 +3866,7 @@ fn copy_bios_files(
         return None;
     }
     let strings = &run.strings;
+    log_section(strings, Key::SectionCopyingBios, pocket_sync);
     let mut copied = 0;
     // The `neogeo.zip` they come out of, once it's downloaded for the first of them, or why it
     // couldn't be: it's asked for once.
@@ -3991,7 +4015,7 @@ fn log_bios_off(strings: &Strings, pocket_sync: &mut impl PocketSync) {
 }
 
 /// Copies each game of `to_copy` from RomM at `host` onto the Pocket with `copier`, and records it
-/// in `manifest`. `None` once each has been tried, some perhaps failing; otherwise the question the
+/// in `manifest`, and in `copied`, by ID. `None` once each has been tried, some perhaps failing; otherwise the question the
 /// sync ends with, stopped: the menu when the card or the computer can't keep a file, or Connect
 /// when RomM rejected the sign-in.
 fn copy_games(
@@ -4000,9 +4024,11 @@ fn copy_games(
     copier: &Copier,
     manifest: &mut Manifest,
     to_copy: &[ToCopy],
+    copied: &mut BTreeSet<u64>,
     pocket_sync: &mut impl PocketSync,
 ) -> Option<PluginMessage> {
     let strings = &run.strings;
+    log_section(strings, Key::SectionCopyingGames, pocket_sync);
     if to_copy.is_empty() {
         pocket_sync.log(strings.get(Key::NothingToCopy));
         return None;
@@ -4010,7 +4036,6 @@ fn copy_games(
     let count = to_copy.len().to_string();
     let size = size_text(strings, total_size(to_copy));
     pocket_sync.log(&strings.fill(Key::GamesToCopy, &[("count", &count), ("size", &size)]));
-    let mut copied = 0;
     for (index, game_to_copy) in to_copy.iter().enumerate() {
         let ToCopy { game, copy } = game_to_copy;
         let name = game.log_name();
@@ -4058,7 +4083,7 @@ fn copy_games(
                     }
                 }
                 record_with_saves(run, manifest, game.id, record, pocket_sync);
-                copied += 1;
+                copied.insert(game.id);
             }
             Err(CopyError::Game(error)) => {
                 log_copy_error(strings, host, &name, game_to_copy, error, pocket_sync);
@@ -4085,7 +4110,7 @@ fn copy_games(
     log_copied(
         strings,
         Key::GamesCopied,
-        copied,
+        copied.len(),
         to_copy.len(),
         pocket_sync,
     );
@@ -4682,8 +4707,21 @@ mod tests {
 
     /// Checks `line` is in the log `lines`.
     fn assert_logged(lines: &[String], line: &str) {
-        let logged = lines.iter().any(|logged| logged == line);
+        let count = line.split('\n').count();
+        let logged = lines.windows(count).any(|logged| logged.join("\n") == line);
         assert!(logged, "{line:?} isn't logged in {lines:#?}");
+    }
+
+    /// The summary's lines about saves, `uploaded` and `downloaded`, with `conflicts` left.
+    fn saves_summary(uploaded: usize, downloaded: usize, conflicts: usize) -> String {
+        format!(
+            "Save Upload Results:\n    \
+             Uploaded to RomM: {uploaded}\n    \
+             Copied from RomM: {downloaded}\n    \
+             Deleted from the Pocket: 0\n    \
+             Conflicts left: {conflicts}\n    \
+             Couldn't be synced: 0"
+        )
     }
 
     /// The log line of the heading `title`.
@@ -4691,18 +4729,40 @@ mod tests {
         format!("──────── {title} ────────")
     }
 
+    /// The log lines a run starts under or ends with: the heading `title` between two rules.
+    fn framed(title: &str) -> [String; 3] {
+        let keys = [
+            Key::StartingSync,
+            Key::SyncComplete,
+            Key::StartingRepair,
+            Key::RepairComplete,
+            Key::StartingUnpair,
+            Key::UnpairComplete,
+        ];
+        let headings = keys.map(|key| english().get(key).to_string());
+        let heading = headings.iter().find(|heading| heading.contains(title));
+        let lines: Vec<String> = heading
+            .expect("a heading")
+            .lines()
+            .map(Into::into)
+            .collect();
+        lines.try_into().expect("a heading between two rules")
+    }
+
     /// Checks that the log `lines` have the heading `start` below a blank line, and end with the
-    /// heading `end`.
+    /// heading `end`, each between two rules.
     fn assert_headed(lines: &[String], start: &str, end: &str) {
-        let start = [BLANK_LINE.to_string(), heading(start)];
-        let started = lines.windows(2).filter(|lines| **lines == start).count();
+        let [above, start, below] = framed(start);
+        let start = [BLANK_LINE.to_string(), above, start, below];
+        let started = lines.windows(4).filter(|lines| **lines == start).count();
         assert_eq!(started, 1, "{lines:#?}");
-        assert_eq!(lines.last(), Some(&heading(end)), "{lines:#?}");
+        assert!(lines.ends_with(&framed(end)), "{lines:#?}");
     }
 
     /// Checks that the log `lines` don't say a sync is complete.
     fn assert_not_complete(lines: &[String]) {
-        assert!(!lines.contains(&heading("Sync Complete")), "{lines:#?}");
+        let complete = lines.iter().any(|line| line.contains("Sync Complete"));
+        assert!(!complete, "{lines:#?}");
     }
 
     /// Checks `line`, a line with its `{reason}` still to fill, is in the log `lines` with a reason,
@@ -5149,12 +5209,8 @@ mod tests {
             [("Authorization", "Bearer rmm_paired".to_string())]
         );
         let unpaired = english().get(Key::Unpaired).to_string();
-        let end = [unpaired, heading("Unpair Complete")];
-        assert!(
-            pocket_sync.lines.ends_with(&end),
-            "{:#?}",
-            pocket_sync.lines
-        );
+        assert_logged(&pocket_sync.lines, &unpaired);
+        assert_headed(&pocket_sync.lines, "Unpairing", "Unpair Complete");
         assert_no_secrets(&pocket_sync.lines);
     }
 
@@ -5453,12 +5509,8 @@ mod tests {
         );
         assert_headed(&pocket_sync.lines, "Unpairing", "Unpair Complete");
         assert_eq!(
-            pocket_sync.lines[4..],
-            [
-                english().get(Key::Unpairing),
-                english().get(Key::Unpaired),
-                &heading("Unpair Complete"),
-            ]
+            pocket_sync.lines[6..8],
+            [english().get(Key::Unpairing), english().get(Key::Unpaired),]
         );
         assert_no_secrets(&pocket_sync.lines);
     }
@@ -5562,14 +5614,13 @@ mod tests {
         assert!(!test_json::file(&root, "server.json").exists());
         let [games, bios_files] = removed("1", "1");
         assert_eq!(
-            pocket_sync.lines[4..],
+            pocket_sync.lines[6..11],
             [
                 english().get(Key::Unpairing).to_string(),
                 english().get(Key::RemovingFiles).to_string(),
                 games,
                 bios_files,
                 english().get(Key::Unpaired).to_string(),
-                heading("Unpair Complete"),
             ]
         );
     }
@@ -5604,7 +5655,7 @@ mod tests {
         let left = english().get(Key::FilesLeftOnPocket).to_string();
         assert_eq!(pocket_sync.lines[..1], [unreadable]);
         assert_eq!(
-            pocket_sync.lines[5..7],
+            pocket_sync.lines[7..9],
             [english().get(Key::Unpairing), &left]
         );
         assert!(root.path().join(TETRIS_PATH).is_file());
@@ -5856,15 +5907,7 @@ mod tests {
             lines,
             &english().fill(Key::SaveUploaded, &[("game", "Tetris")]),
         );
-        let counts = [
-            ("uploaded", "1"),
-            ("downloaded", "0"),
-            ("deleted", "0"),
-            ("conflicts", "0"),
-            ("not_synced", "0"),
-            ("count", "1"),
-        ];
-        assert_logged(lines, &english().fill(Key::SavesSynced, &counts));
+        assert_logged(lines, &saves_summary(1, 0, 0));
     }
 
     #[test]
@@ -5927,18 +5970,6 @@ mod tests {
         let save = fs::read_to_string(root.path().join(TETRIS_SAVE_PATH)).unwrap();
         assert_eq!(save, "more progress");
         assert!(pocket_sync.sent.iter().all(|sent| sent.method == "GET"));
-        let counts = [
-            ("uploaded", "0"),
-            ("downloaded", "0"),
-            ("deleted", "0"),
-            ("conflicts", "1"),
-            ("not_synced", "0"),
-            ("count", "1"),
-        ];
-        assert_logged(
-            &pocket_sync.lines,
-            &english().fill(Key::SavesSynced, &counts),
-        );
     }
 
     #[test]
@@ -6029,6 +6060,7 @@ mod tests {
             &pocket_sync.lines,
             &english().fill(Key::SaveUsedRomms, &used),
         );
+        assert_logged(&pocket_sync.lines, &saves_summary(0, 1, 0));
     }
 
     #[test]
@@ -6046,6 +6078,7 @@ mod tests {
         );
         let skipped = english().fill(Key::SaveConflictSkipped, &[("game", "Tetris")]);
         assert_logged(&pocket_sync.lines, &skipped);
+        assert_logged(&pocket_sync.lines, &saves_summary(0, 0, 1));
     }
 
     #[test]
@@ -6108,6 +6141,7 @@ mod tests {
         ]);
         let then = AfterConflicts::Finish(Box::new(Finishing {
             mode: Mode::SyncNow,
+            summary: Summary::default(),
             host: HOST.into(),
             base: romm::base_url(HOST).unwrap(),
             sign_in: card_sign_in(),
@@ -6527,6 +6561,10 @@ mod tests {
         take_tetris_memory(&mut pocket_sync);
         play(&root, &mut pocket_sync, &["Connect", "Sync now", "Sync"]);
         assert_backed_up_before(&pocket_sync.lines, "Removing Tetris");
+        assert_logged(
+            &pocket_sync.lines,
+            "Memories:\n    Backed up to RomM: 1\n    Already in RomM: 0\n    Not backed up: 0",
+        );
     }
 
     /// Has RomM take a Memory of Tetris, having no states yet.
@@ -7443,6 +7481,8 @@ mod tests {
         assert_eq!(recorded["romm_firmware_id"], 6);
         assert_eq!(recorded["romm_file_name"], "gb_bios.bin");
         let lines = &pocket_sync.lines;
+        let bios = "BIOS files:\n    Copied: 1\n    Already on the Pocket: 0\n    Not copied: 0";
+        assert_logged(lines, bios);
         let missing = english().fill(Key::BiosMissing, &[("count", "1")]);
         assert_logged(lines, &missing);
         let to_copy = english().fill(Key::BiosToCopy, &[("count", "1"), ("size", "1 KB")]);
@@ -9390,6 +9430,92 @@ mod tests {
         assert_headed(&pocket_sync.lines, "Starting Sync", "Sync Complete");
         let pocket_sync = repaired(&root);
         assert_headed(&pocket_sync.lines, "Starting Repair", "Repair Complete");
+    }
+
+    /// The summary's lines about games: its heading, then `rows`, each with how many were added,
+    /// updated, unchanged and removed.
+    fn games_summary(rows: &[([usize; 4], &str)]) -> String {
+        let mut lines = vec!["Games:\nAdded\tUpdated\tUnchanged\tRemoved  \tPlatform".to_string()];
+        lines.extend(
+            rows.iter()
+                .map(|([added, updated, unchanged, removed], platform)| {
+                    format!("{added}\t\t{updated}\t\t{unchanged}\t\t\t{removed}\t\t\t{platform}")
+                }),
+        );
+        lines.join("\n")
+    }
+
+    #[test]
+    fn a_sync_ends_with_a_summary_of_what_it_did() {
+        let root = card_with_pong();
+        let mut pocket_sync = romm_with_collection();
+        play(&root, &mut pocket_sync, &["Connect", "Sync now", "Sync"]);
+        let added_and_removed = [([1, 0, 0, 1], "gb"), ([1, 0, 0, 1], "Total")];
+        assert_logged(&pocket_sync.lines, &heading("Summary"));
+        assert_logged(&pocket_sync.lines, &games_summary(&added_and_removed));
+        assert_logged(&pocket_sync.lines, &saves_summary(0, 0, 0));
+        let bios = "BIOS files:\n    Copied: 0\n    Already on the Pocket: 0\n    Not copied: 0";
+        assert_logged(&pocket_sync.lines, bios);
+        // Off in Settings, as it is until it's turned on.
+        assert!(!pocket_sync.lines.contains(&"Memories:".to_string()));
+
+        let unchanged = [([0, 0, 1, 0], "gb"), ([0, 0, 1, 0], "Total")];
+        assert_logged(&synced(&root).lines, &games_summary(&unchanged));
+
+        // Deleted by hand, so it's copied again.
+        fs::remove_file(root.path().join(TETRIS_PATH)).unwrap();
+        let updated = [([0, 1, 0, 0], "gb"), ([0, 1, 0, 0], "Total")];
+        assert_logged(&synced(&root).lines, &games_summary(&updated));
+    }
+
+    /// The headings of the parts of a sync in the log `lines`, each below a blank line.
+    fn sections(lines: &[String]) -> Vec<&str> {
+        let titles = lines.windows(2).filter_map(|lines| {
+            let title = lines[1].strip_prefix("──── ")?.strip_suffix(" ────")?;
+            assert_eq!(lines[0], BLANK_LINE, "{title}");
+            Some(title)
+        });
+        titles.collect()
+    }
+
+    #[test]
+    fn each_part_of_a_sync_that_has_something_to_do_has_a_heading() {
+        let root = card_with_pong();
+        put_tetris_memory(&root, "Not copied.gb", MemoriesSetting::SyncedGames);
+        let mut pocket_sync = romm_with_collection();
+        pocket_sync.respond("GET", STATES, 200, "[]");
+        play(&root, &mut pocket_sync, &["Connect", "Sync now", "Sync"]);
+        let parts = [
+            "Checking games",
+            "Syncing saves",
+            "Backing up Memories",
+            "Removing games",
+            "Copying games",
+            "Syncing saves",
+        ];
+        assert_eq!(sections(&pocket_sync.lines), parts);
+        let parts = [
+            "Checking games",
+            "Syncing saves",
+            "Backing up Memories",
+            "Copying games",
+        ];
+        let mut pocket_sync = romm_with_collection();
+        pocket_sync.respond("GET", STATES, 200, "[]");
+        play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
+        assert_eq!(sections(&pocket_sync.lines), parts);
+    }
+
+    #[test]
+    fn a_renamed_game_counts_as_updated_and_a_cancelled_sync_has_no_summary() {
+        let root = card_with_tetris_under_its_old_name();
+        let updated = [([0, 1, 0, 0], "gb"), ([0, 1, 0, 0], "Total")];
+        assert_logged(&synced(&root).lines, &games_summary(&updated));
+
+        let root = card_with_pong();
+        let mut pocket_sync = romm_with_collection();
+        play(&root, &mut pocket_sync, &["Connect", "Sync now", "Cancel"]);
+        assert!(!pocket_sync.lines.contains(&heading("Summary")));
     }
 
     #[test]
