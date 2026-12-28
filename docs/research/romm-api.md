@@ -1,6 +1,6 @@
 # RomM API
 
-**Status:** research notes, 2026-11-19; physical, missing and renamed games and empty hashes added 2026-11-28; firmware added 2026-12-06; [save channels and snapshots](#save-channels-and-snapshots) added 2026-12-15, read from RomM 5.5.2 (tag `5.5.2`), with save fields, pruned parents and how a channel follows its file read from the same tag on 2026-12-20. Read from RomM's source (`rommapp/romm` at `c9d06c8`, 2026-11-19) and RomP's client (`RompEmu/RomP` at `1f16682`, 2026-11-15). Nothing here was called against a live server. Covers every endpoint RomP calls and every endpoint [Architecture.md §8](../Architecture.md#8-romm-api-used) plans for the plugin. RomM has 292 routes in all; the rest are in the OpenAPI spec.
+**Status:** research notes, 2026-11-19; physical, missing and renamed games and empty hashes added 2026-11-28; firmware added 2026-12-06; [save channels and snapshots](#save-channels-and-snapshots) added 2026-12-15, read from RomM 5.5.2 (tag `5.5.2`), with save fields, pruned parents and how a channel follows its file read from the same tag on 2026-12-20; checked against the same tag and corrected on 2026-12-28 (paging, permissions, file categories, zips in folders, renames, `is_verified`). Read from RomM's source (`rommapp/romm` at `c9d06c8`, 2026-11-19) and RomP's client (`RompEmu/RomP` at `1f16682`, 2026-11-15). Nothing here was called against a live server. Covers every endpoint RomP calls and every endpoint [Architecture.md §8](../Architecture.md#8-romm-api-used) plans for the plugin. RomM 5.5.2 has 293 routes in all, so something this note leaves out may still exist: the rest are in the OpenAPI spec.
 
 ## Summary
 
@@ -40,7 +40,7 @@ RomM is a FastAPI app (`backend/main.py:118-124`) that keeps FastAPI's default s
   - **422:** bad parameters; `detail` is then a list of `{loc, msg, type}`.
   - **429:** rate limited.
 - **Times:** ISO 8601 with an offset. RomM writes them in UTC (`2026-09-25T09:38:20+00:00`, `responses/base.py:8-11`). Times sent as query parameters need a timezone too.
-- **Paging:** `limit` (default 50, up to 10,000) and `offset` (`responses/base.py:27-31`). Of the endpoints here, only `/api/roms` wraps its page in an object; the other lists are plain JSON arrays.
+- **Paging:** `limit` (default 50, up to 1,000 since 5.5.0 and 10,000 before; more gets `422`) and `offset` (`PageParams`, `responses/base.py`). Of the endpoints here, only `/api/roms` wraps its page in an object; the other lists are plain JSON arrays.
 - **Query values:** booleans are `true`/`false`. A list repeats the key (`statuses=finished&statuses=retired`), except `file_ids`, which is comma-separated.
 
 ## Endpoints
@@ -237,7 +237,7 @@ That's RomP's request (`client.rs:208-224`, `pairing.rs:4-18`). The plugin asks 
 
 - **Device ID:** `device_id` is RomM's ID for the device, the one save and install calls take. RomP fetches the same value from `GET /api/users/me` as `current_device_id`, which needs `me.read`.
 - **Granted permissions:** `scopes` lists what was actually granted, which can be fewer than requested. RomP saves it and turns features off when a permission is missing (`app/save_sync.rs:63-95`).
-  - The approver can grant only what was requested and what their own role holds (`device/auth.py`, `approve`); a Viewer's role holds only the `.read` permissions (`handler/auth/constants.py`).
+  - The approver can grant only what was requested and what they hold themselves (`device/auth.py`, `approve`), which for anyone but an admin comes from their permission group. RomM's own groups, Viewer and Editor, hold everything the plugin asks for: a Viewer reads the library, and changes their own collections, saves and devices (`LEGACY_VIEWER_GRANTS`, `handler/auth/permissions_map.py`). A group an admin made can hold less.
   - On every request, a token's permissions are narrowed again to its user's current role (`effective_scopes`, `handler/auth/hybrid_auth.py`), so the list from pairing can go stale.
 - **Expiry:** the approver can give the token an expiry (`expires_in` on approve), returned as `expires_at`. An expired token is treated as unknown.
 - **The token is handed out once.** The next poll gets `expired_token`.
@@ -259,11 +259,12 @@ That's RomP's request (`client.rs:208-224`, `pairing.rs:4-18`). The plugin asks 
 
 | Parameter | Default | Notes |
 |---|---|---|
-| `limit`, `offset` | 50, 0 | `limit` up to 10,000; RomP uses 500 |
+| `limit`, `offset` | 50, 0 | `limit` up to 1,000; RomP uses 500 |
+| `rom_ids` | none | Since 5.5.0: exactly these games, in this order, instead of a page. Repeat it, up to 500 times. Games the user can't see are left out, filters don't apply, and `total` is `null` |
 | `order_by`, `order_dir` | `""`, `asc` | Use `order_by=id` for stable paging |
 | `updated_after` | none | Strictly after: `Rom.updated_at > updated_after` (`roms_handler.py:1672`) |
 | `with_char_index` | **true** | A letter → position index for the web gallery |
-| `with_filter_values` | **true** | Every genre, company, region… for the filter menus |
+| `with_filter_values` | | Gone since 5.5.0, which ignores it: the filter menus' values are at `GET /api/roms/filter-values`. RomP and the plugin still send it |
 | `with_rom_id_index` | **true** | Every matching ROM ID in order; scans the whole result set |
 | `with_total` | true | The count; free when `with_rom_id_index` is on |
 | `with_provider_metadata` | **true** | When false, the per-provider metadata blobs (`igdb_metadata`, `ss_metadata`, …) come back `null` |
@@ -294,8 +295,7 @@ Response:
   "limit": 500,
   "offset": 500,
   "char_index": {},
-  "rom_id_index": [],
-  "filter_values": {}
+  "rom_id_index": []
 }
 ```
 
@@ -313,18 +313,21 @@ Response:
 - **Versions of the same game:** `sibling_roms` (`id`, `name`, `fs_name_no_tags`, `fs_name_no_ext`, `is_main_sibling`): the games on the same platform matched to the same metadata ID (IGDB, ScreenScraper, …). They don't say whether a sibling has a file.
 - **Metadata:** `metadatum` (genres, companies, release date, rating), and provider IDs (`igdb_id`, `ss_id`, `ra_id`, …).
 
-**`RomFileSchema`:** `id`, `rom_id`, `file_name`, `file_path`, `file_size_bytes`, `full_path`, `is_top_level`, `crc_hash`, `md5_hash`, `sha1_hash`, `ra_hash`, `archive_members` (`[{name, size, crc_hash, md5_hash, sha1_hash}]` for archives, else `null`), and `category` (`game`, `dlc`, `hack`, `manual`, `patch`, `update`, `translation`, …). `category` comes from the top folder the file is in within the game's folder: a file at the top, or a game that's a single file, is `game`, and one in a folder that isn't a category (`Extras/`) is `null` (`rom.py:327-334`). From 5.5 a patch format (`.ips`, `.bps`…) is always `patch`. A file has no missing flag of its own; only the game does.
+**`RomFileSchema`:** `id`, `rom_id`, `file_name`, `file_path`, `file_size_bytes`, `full_path`, `is_top_level`, `crc_hash`, `md5_hash`, `sha1_hash`, `ra_hash`, `archive_members` (`[{name, size, crc_hash, md5_hash, sha1_hash}]` for a game that is one archive, else `null`; [Game files](#game-files)), and `category` (`game`, `dlc`, `hack`, `manual`, `patch`, `update`, `translation`, …). `category` comes from the top folder the file is in within the game's folder: a file at the top, or a game that's a single file, is `game`, and since 5.5.0 so is one in a folder that isn't a category (`Extras/`), which was `null` before (`default_category_to_game`, `responses/rom.py`). From 5.5 a patch format (`.ips`, `.bps`…) is always `patch`. A file has a `missing_from_fs` flag since 5.5.0, but nothing sets it for a game's file: a scan flags the game, or drops the file from a game that's still there (`sync_rom_files`, `handler/database/roms_handler.py`).
 
 ### Physical, missing and renamed games
 
 - **Physical games** (RomM 5) are added by hand with `POST /api/roms/physical`, to catalogue a copy someone owns. They have `is_physical: true`, no files, and an `fs_path` ending in `.physical` that never exists on disk (`handler/scan_handler.py:91-110`). Nothing turns `is_physical` off: scanning the game's file makes a separate game with its own ID, a sibling when both are matched to the same metadata.
 - **Missing games:** before reading new files, a platform scan flags every game whose file it can't find with `missing_from_fs: true`, and it clears the flag when a later scan finds the file (`endpoints/sockets/scan.py:1040-1045`, `mark_missing_roms` in `handler/database/roms_handler.py:2567`). An unmounted share flags a whole platform. Physical games are never flagged. A missing game keeps its file rows and hashes, but its files can't be downloaded.
-- **Renames:** a new file whose CRC, MD5 and SHA-1 all match a missing game is moved onto that game, which keeps its ID, collections and notes (`endpoints/sockets/scan.py:690-712`, `get_matching_missing_rom` in `handler/database/roms_handler.py:3984`). Without all three hashes, as with hashing turned off, a renamed file becomes a new game, and so does a different dump.
+- **Renames:** a new file that matches a missing game of its system is moved onto that game, which keeps its ID, collections and notes. It matches by CRC, MD5 and SHA-1 together, or else by title ID, or else, since 5.5.0, by file name, when no stored hash or title ID says it's another file (`handler/scan/reassociation.py`, `get_matching_missing_rom` in `handler/database/roms_handler.py`).
+  - Of the systems the plugin syncs, RomM reads title IDs only for N64 (`adapters/services/sigil.py`). Where there's none, a different dump becomes a new game, and so does a renamed file when RomM doesn't hash.
+  - On N64, a different dump takes over the missing game's entry. So can another game with the same title ID ([#6102](https://github.com/rommapp/romm/issues/6102)).
 
 ### One game
 
 - **`GET /api/roms/{id}`** → `DetailedRomSchema`. It has every `SimpleRomSchema` field, with `files` always filled, plus `user_saves`, `user_states`, `user_screenshots`, `user_collections`, `all_user_*` and `download_formats`.
 - **`GET /api/roms/identifiers`** → `[4596, 4597, …]`: every ROM ID the user can see. RomP compares it with its local copy to find games deleted on the server.
+- **`GET /api/roms/by-hash`** with `crc_hash`, `md5_hash`, `sha1_hash` or `ra_hash` → `DetailedRomSchema` of the first game with any of those hashes, or with a file that has one; `404` when there's none. Neither RomP nor the plugin uses it.
 - **`GET /api/roms/{id}/similar?limit=12`** (`limit` 1–50) → `[{rom: SimpleRomSchema, score, reasons: [{facet, value}]}]`.
 - **`GET /api/recommendations?limit=24`** → the same items, each with `seed_rom_id` and `seed_rom_name` (the game the pick came from).
 - **`PUT /api/roms/{id}/props`**, JSON `RomUserData` with every field optional: `now_playing`, `backlogged`, `status` (`incomplete`, `finished`, `completed_100`, `retired`, `never_playing`), `is_main_sibling`, `hidden`, `rating`, `difficulty`, `completion`, `pinned_media`. The query string can add `update_last_played=true` or `remove_last_played=true`. Returns `RomUserSchema`.
@@ -336,7 +339,7 @@ Response:
 `GET /api/roms/{id}/content/{file_name}`. Query:
 - `file_ids`: comma-separated file IDs.
 - `purpose`: `download` (the default) or `play`; it only changes how RomM's audit log records the fetch.
-- `formats`: not used by RomP.
+- `format`: the formats the client can read, such as `zso,iso`, for RomM to convert a single file to (5.4+). It's off unless the server sets `ROM_CONVERTO_ENABLED`. Not used by RomP.
 
 `{file_name}` is the name the download is served under. RomP pushes it as a single escaped path segment, so `#`, `?` and `/` in names survive (`client.rs:615-631`):
 
@@ -354,6 +357,7 @@ What comes back depends on how many files are selected (`roms/__init__.py:1829-1
 RomP downloads one file at a time with its own `file_ids`, resuming with `Range`. It checks the result against the file's `sha1_hash`, or against `file_size_bytes` when there's no hash or the file is an archive (`download.rs:90-185`).
 
 - **A zip's hashes aren't the zip's.** For an archive RomM can read, `crc_hash`, `md5_hash` and `sha1_hash` are computed over the files inside, in path order, so a hash database can match them (`handler/filesystem/roms_handler.py:1030-1102`). A downloaded zip never matches them: check its size, and each unpacked file against its entry in `archive_members`. An archive RomM can't read is hashed as its raw bytes, and lists no `archive_members`.
+- **A zip in a game's folder never lists `archive_members`,** even when RomM hashes it. Its hashes are those of the biggest file inside (`get_rom_files` and `_calculate_rom_hashes`, `handler/filesystem/roms_handler.py`; the same on `master` on 2026-12-28).
 
 ### Firmware
 
@@ -362,7 +366,7 @@ RomP downloads one file at a time with its own `file_ids`, resuming with `Range`
 - **Without `platform_id`** it returns every firmware file the user can see, on every system, unpaged. It gives the system only as `platform_id`, so its slug comes from `GET /api/platforms`.
 - **Names are the uploader's.** Firmware lives in `bios/<system>/` in the library (`filesystem.structure.firmware`), under the name it was uploaded or scanned with. A file can sit under the wrong system: one server seen had the ColecoVision BIOS as `BIOS.col` under `gamegear`.
 - **Hashes are always there.** A scan computes MD5, SHA-1 and CRC for every firmware file, whatever `filesystem.skip_hash_calculation` says (`handler/filesystem/firmware_handler.py`, `calculate_file_hashes`).
-- **`is_verified`** is true when the file matches `backend/models/fixtures/known_bios_files.json`, keyed `<system>:<file name>`: by that key with size and a hash, or else by size and MD5 or SHA-1 under any name (`models/firmware.py`, `verify_file_hashes`). Only uploads set it, not scans. The list has no Neo Geo Pocket entry.
+- **`is_verified`** is true when the file matches `backend/models/fixtures/known_bios_files.json`, keyed `<system>:<file name>`: by that key with size and a hash, or else by size and MD5 or SHA-1 under any name (`models/firmware.py`, `verify_file_hashes`). Uploads set it, and so does a scan, for each file it hashes (`_identify_firmware`, `endpoints/sockets/scan.py`). The list has no Neo Geo Pocket entry.
 
 `GET /api/firmware/{id}/content/{file_name}` → the file's bytes. The `{file_name}` segment isn't checked against the file; the download is named after RomM's. A file missing on disk is a `404`. It needs `firmware.read`, or nothing when the server sets `DISABLE_DOWNLOAD_ENDPOINT_AUTH`. There's no endpoint that downloads several firmware files at once.
 
@@ -581,7 +585,7 @@ A session's `status` is `created`, `duplicate` or `error`. A session may also ca
 
 - **`DELETE /api/devices/{device_id}`** → 204, no body. It deletes the device, its tokens, its save-sync records and its waiting install requests (`device/__init__.py`, `delete_device`). The permission check comes first (403 without `devices.write`), then a token bound to another device gets a 404.
 - **`PUT /api/devices/{device_id}`**, JSON `DeviceUpdatePayload` with every field optional. RomP sends only `{"capabilities": {"remote_install": true}}` to offer the device in RomM's "Install on device", and `false` to withdraw it. Returns `DeviceSchema`. RomP only does this when the heartbeat's `DEVICE_INSTALL.ENABLED` is true.
-- **`POST /api/devices/{device_id}/installs/claim`** (no body) → array of `InstallRequestSchema`. It takes every request waiting for the device and returns everything the device holds, oldest first. Only the device's own token can claim.
+- **`POST /api/devices/{device_id}/installs/claim`** (no body) → array of `InstallRequestSchema`. It takes every request waiting for the device and returns everything the device holds, oldest first. Only the device's own token can claim. RomM shows the device as online for 90 seconds after (`mark_claimed`, `endpoints/sockets/devices.py`), as it does while the device holds a [socket](#device-socket).
 
   ```json
   [{"id": "r1", "user_id": 1, "device_id": "c1a2…", "rom_id": 7, "file_ids": [3, 4], "status": "taken", "reason": null, "created_at": "…", "updated_at": "…"}]
@@ -619,7 +623,7 @@ These exist from RomM 5.4 on; older servers answer `404`, which RomP treats as "
 
 ## Gotchas
 
-1. **`/api/roms` is heavy by default.** `with_char_index`, `with_filter_values` and `with_rom_id_index` default to true, and the ID index scans the whole result set on every page. Turn all three off, and `with_provider_metadata` too, unless the client needs them. This matters for the plugin: Extism caps a response at 50 MB.
+1. **`/api/roms` is heavy by default.** `with_char_index` and `with_rom_id_index` default to true, and the ID index scans the whole result set on every page. Turn both off, and `with_provider_metadata` too, unless the client needs them. This matters for the plugin: Extism caps a response at 50 MB.
 2. **`updated_after` is strictly after,** and the client's clock may disagree with the server's. RomP stores the server's `Date` header minus 60 seconds as the next cursor (`sync.rs:8-12, 160-195`).
 3. **Escape `+` in times.** In a query string an unescaped `+` reads as a space, so `+00:00` has to be sent as `%2B00%3A00`. `reqwest`'s `.query()` does this; a URL built by hand must too, or can send `Z` instead.
 4. **Collections take multipart forms,** with flags in the query string. `PUT /api/collections/{id}` replaces the game list and requires `rom_ids` as JSON text. Use `POST`/`DELETE …/roms` to add or remove games.
@@ -641,7 +645,7 @@ These exist from RomM 5.4 on; older servers answer `404`, which RomP treats as "
 
 ## Compared with Architecture.md §8
 
-- **The game list call** (`GET /api/roms?collection_id=…&with_files=true…`) should add `with_char_index=false&with_filter_values=false&with_rom_id_index=false&with_provider_metadata=false&order_by=id&order_dir=asc` (gotcha 1).
+- **The game list call** (`GET /api/roms?collection_id=…&with_files=true…`) should add `with_char_index=false&with_rom_id_index=false&with_provider_metadata=false&order_by=id&order_dir=asc` (gotcha 1).
 - **§9.3's "games with `updated_after` the last sync"** should take "the last sync" from the server's clock, and send the time escaped or with `Z` (gotchas 2 and 3).
 - **The save rows** moved from 5.4's slots to channels and snapshots on 2026-12-15, when the plugin began requiring RomM 5.5. They match RomM 5.5.2's source ([Save channels and snapshots](#save-channels-and-snapshots)).
 - **Everything else in the §8 table matches RomM's source,** including `device_id` in the token response.
@@ -653,6 +657,6 @@ These exist from RomM 5.4 on; older servers answer `404`, which RomP treats as "
   - schemas in `backend/endpoints/responses/` and `frontend/src/__generated__/models/`;
   - app setup in `backend/main.py`, `docker/nginx/templates/default.conf.template`.
 - **RomP**, `RompEmu/RomP` at `1f16682`, in `crates/romp-app/src/`: `romm/client.rs` (every call, with wiremock tests), `romm/types.rs`, `romm/pairing.rs`, `romm/device_socket.rs`, `romm/socketio.rs`, `sync.rs`, `download.rs`, `saves.rs`. GPL-3.0-or-later: read for behaviour, not copied.
-- **RomM 5.5.2** (tag `5.5.2`), for channels and snapshots: `backend/endpoints/{channels,snapshots,saves}.py`, `backend/endpoints/responses/snapshots.py`, `backend/handler/snapshots/` (`write.py`, `manifest.py`, `file_key.py`, `legacy.py`, `bridge.py`, `retention.py`), `backend/handler/database/snapshots_handler.py`, `backend/models/{channel,snapshot,device_channel_sync}.py`, and the 5.5.0 release notes.
+- **RomM 5.5.2** (tag `5.5.2`), for channels and snapshots: `backend/endpoints/{channels,snapshots,saves}.py`, `backend/endpoints/responses/snapshots.py`, `backend/handler/snapshots/` (`write.py`, `manifest.py`, `file_key.py`, `legacy.py`, `bridge.py`, `retention.py`), `backend/handler/database/snapshots_handler.py`, `backend/models/{channel,snapshot,device_channel_sync}.py`, and the 5.5.0 release notes. For the corrections of 2026-12-28: `backend/endpoints/responses/{base,rom}.py`, `backend/endpoints/roms/__init__.py`, `backend/endpoints/sockets/{devices,scan}.py`, `backend/handler/auth/permissions_map.py`, `backend/handler/filesystem/roms_handler.py` and `backend/handler/scan/reassociation.py`.
 - **RomP**, `crates/romp-app/src/romm/snapshots.rs` and `channels.rs` (read 2026-12-13 and 2026-12-15).
 - RomM's route list was pulled from source with Python's `ast` module, without running RomM.
