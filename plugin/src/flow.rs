@@ -4594,7 +4594,7 @@ mod tests {
     use crate::card::{FormatProblem, test_json};
     use crate::pocket_sync::FakePocketSync;
     use crate::romm::pairing::{
-        BACKOFF, POLL_INTERVAL, test_init_response, test_token_response, viewer_permissions,
+        BACKOFF, POLL_INTERVAL, read_permissions, test_init_response, test_token_response,
     };
     use crate::romm::snapshots::{TestSave, test_channel_json, test_snapshot_json};
     use crate::romm::{test_error_response, test_sign_in};
@@ -5349,7 +5349,7 @@ mod tests {
     #[test]
     fn missing_permissions_are_logged_with_the_features_they_turn_off() {
         let mut pocket_sync = romm_to_pair();
-        approve(&mut pocket_sync, &viewer_permissions());
+        approve(&mut pocket_sync, &read_permissions());
         let question = play(&card_with_server(), &mut pocket_sync, &["Connect"]);
         assert_eq!(question, ui::menu(&english()));
         assert_eq!(

@@ -27,8 +27,8 @@ const DEVICE_NAME: &str = "Analogue Pocket";
 const CLIENT: &str = "romm-sync";
 const PLATFORM: &str = "analogue-pocket";
 
-/// A RomM permission the plugin asks for when pairing (Architecture §8). A RomM user with the
-/// Viewer role can only grant the `.read` ones.
+/// A RomM permission the plugin asks for when pairing (Architecture §8). The approver can leave some
+/// out, and can only grant ones they have themselves.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Permission {
     PlatformsRead,
@@ -290,9 +290,9 @@ pub fn test_token_response(permissions: &[Permission]) -> String {
     .to_string()
 }
 
-/// What a RomM user with the Viewer role can grant of what the plugin asks for.
+/// What the plugin gets when the approver leaves out everything but the `.read` permissions.
 #[cfg(test)]
-pub fn viewer_permissions() -> Vec<Permission> {
+pub fn read_permissions() -> Vec<Permission> {
     (Permission::ALL.into_iter())
         .filter(|permission| permission.name().ends_with(".read"))
         .collect()
@@ -467,7 +467,7 @@ mod tests {
     fn every_permission_asked_for_is_granted_or_missing() {
         assert_eq!(missing(&Permission::ALL), []);
         assert_eq!(
-            missing(&viewer_permissions()),
+            missing(&read_permissions()),
             [
                 Permission::CollectionsWrite,
                 Permission::DevicesWrite,
