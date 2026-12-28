@@ -178,7 +178,8 @@ pub enum Skip {
     NoCore(&'static str),
     /// None of its files has an extension the platform's games take, which this holds.
     NoFile(Vec<String>),
-    /// Its file is a zip RomM didn't list the contents of, as it doesn't when it doesn't hash.
+    /// Its file is a zip RomM didn't list the contents of, as it doesn't for a zip in the game's own
+    /// folder, or when it doesn't hash.
     ZipNotListed,
     /// Several of its files could be the game, and RomM's region order doesn't pick one. Holds
     /// their names.
