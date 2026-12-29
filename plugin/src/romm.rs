@@ -245,7 +245,8 @@ pub struct GameFile {
     /// `None` when RomM has no hash for the file.
     #[serde(default, deserialize_with = "non_empty")]
     pub md5_hash: Option<String>,
-    /// `game`, `dlc`, `hack`, `manual`… RomM 5.5 gives every file one.
+    /// `game`, `dlc`, `hack`, `manual`… RomM 5.5 gives every file one. `None` counts as the game
+    /// (Architecture §9.2).
     pub category: Option<String>,
     /// Whether it's directly in its game's folder, not in one inside it.
     #[serde(default)]
@@ -260,8 +261,7 @@ impl GameFile {
     /// filter of Architecture §9.2, before the extensions the core accepts. RomM categorises a file
     /// by the top folder it's in within a game's folder. A game that's a single file, a file at the
     /// top of a game's folder and one in a folder that isn't a category, such as `Extras/`, are all
-    /// `game`. A patch (`.ips`, `.bps`…) is `patch` wherever it is. RomM 5.5 leaves no file without
-    /// a category, and one without would count as the game.
+    /// `game`. A patch (`.ips`, `.bps`…) is `patch` wherever it is.
     pub fn is_game(&self) -> bool {
         matches!(self.category.as_deref(), None | Some("game"))
     }
