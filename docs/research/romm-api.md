@@ -1,6 +1,6 @@
 # RomM API
 
-**Status:** research notes, 2026-11-19; physical, missing and renamed games and empty hashes added 2026-11-28; firmware added 2026-12-06; [save channels and snapshots](#save-channels-and-snapshots) added 2026-12-15, read from RomM 5.5.2 (tag `5.5.2`), with save fields, pruned parents and how a channel follows its file read from the same tag on 2026-12-20; checked against the same tag and corrected on 2026-12-28 (paging, permissions, file categories, zips in folders, renames, `is_verified`). Read from RomM's source (`rommapp/romm` at `c9d06c8`, 2026-11-19) and RomP's client (`RompEmu/RomP` at `1f16682`, 2026-11-15). Nothing here was called against a live server. Covers every endpoint RomP calls and every endpoint [Architecture.md §8](../Architecture.md#8-romm-api-used) plans for the plugin. RomM 5.5.2 has 293 routes in all, so something this note leaves out may still exist: the rest are in the OpenAPI spec.
+**Status:** research notes, 2026-11-19; physical, missing and renamed games and empty hashes added 2026-11-28; firmware added 2026-12-06; [save channels and snapshots](#save-channels-and-snapshots) added 2026-12-15, read from RomM 5.5.2 (tag `5.5.2`), with save fields, pruned parents and how a channel follows its file read from the same tag on 2026-12-20; checked against the same tag and corrected on 2026-12-28 (paging, permissions, file categories, zips in folders, renames, `is_verified`). Read from RomM's source (`rommapp/romm` at `c9d06c8`, 2026-11-19) and RomP's client (`RompEmu/RomP` at `1f16682`, 2026-11-15). Nothing here was called against a live server. Covers every endpoint RomP calls and every endpoint [Architecture.md §8](../Architecture.md#8-romm-api-used) plans for the plugin. RomM 5.5.2 has 302 routes, so something this note leaves out may still exist: 293 are in its OpenAPI spec. The other nine aren't: they're the WebDAV routes RetroArch syncs with, under `/api/sync/retroarch` (`endpoints/sync/retroarch.py`).
 
 ## Summary
 
@@ -66,6 +66,7 @@ RomM is a FastAPI app (`backend/main.py:118-124`) that keeps FastAPI's default s
 | `GET /api/platforms` | `platforms.read` | ✓ | ✓ |
 | `GET /api/roms` | `roms.read` | ✓ | ✓ |
 | `GET /api/roms/identifiers` | `roms.read` | ✓ | |
+| `GET /api/roms/by-hash` | `roms.read` | | |
 | `GET /api/roms/{id}` | `roms.read` | ✓ | ✓ |
 | `GET /api/roms/{id}/content/{file_name}` | `roms.read` | ✓ | ✓ |
 | `GET /api/roms/{id}/similar` | `roms.read` | ✓ | |
@@ -237,8 +238,8 @@ That's RomP's request (`client.rs:208-224`, `pairing.rs:4-18`). The plugin asks 
 
 - **Device ID:** `device_id` is RomM's ID for the device, the one save and install calls take. RomP fetches the same value from `GET /api/users/me` as `current_device_id`, which needs `me.read`.
 - **Granted permissions:** `scopes` lists what was actually granted, which can be fewer than requested. RomP saves it and turns features off when a permission is missing (`app/save_sync.rs:63-95`).
-  - The approver can grant only what was requested and what they hold themselves (`device/auth.py`, `approve`), which for anyone but an admin comes from their permission group. RomM's own groups, Viewer and Editor, hold everything the plugin asks for: a Viewer reads the library, and changes their own collections, saves and devices (`LEGACY_VIEWER_GRANTS`, `handler/auth/permissions_map.py`). A group an admin made can hold less.
-  - On every request, a token's permissions are narrowed again to its user's current role (`effective_scopes`, `handler/auth/hybrid_auth.py`), so the list from pairing can go stale.
+  - The approver can grant only what was requested and what they hold themselves (`device/auth.py`, `approve`). An admin holds everything. Anyone else holds what their permission group does, with whatever an admin gave or took from that user alone (`_resolve_grant_map`, `handler/auth/permissions.py`). RomM's own groups, Viewer and Editor, start with everything the plugin asks for: a Viewer reads the library, and changes their own collections, saves and devices (`LEGACY_VIEWER_GRANTS`, `handler/auth/permissions_map.py`). An admin can change those groups, or make ones that hold less.
+  - On every request, a token's permissions are narrowed again to what its user holds by then (`effective_scopes`, `handler/auth/hybrid_auth.py`), so the list from pairing can go stale.
 - **Expiry:** the approver can give the token an expiry (`expires_in` on approve), returned as `expires_at`. An expired token is treated as unknown.
 - **The token is handed out once.** The next poll gets `expired_token`.
 - **`slow_down` only while waiting:** RomM records each poll's time and answers `slow_down` to one inside `interval` of the last, but only while the pairing is pending (`device/auth.py`, `token`). The first poll after approval gets the token however soon it comes.
@@ -320,8 +321,8 @@ Response:
 - **Physical games** (RomM 5) are added by hand with `POST /api/roms/physical`, to catalogue a copy someone owns. They have `is_physical: true`, no files, and an `fs_path` ending in `.physical` that never exists on disk (`handler/scan_handler.py:91-110`). Nothing turns `is_physical` off: scanning the game's file makes a separate game with its own ID, a sibling when both are matched to the same metadata.
 - **Missing games:** before reading new files, a platform scan flags every game whose file it can't find with `missing_from_fs: true`, and it clears the flag when a later scan finds the file (`endpoints/sockets/scan.py:1040-1045`, `mark_missing_roms` in `handler/database/roms_handler.py:2567`). An unmounted share flags a whole platform. Physical games are never flagged. A missing game keeps its file rows and hashes, but its files can't be downloaded.
 - **Renames:** a new file that matches a missing game of its system is moved onto that game, which keeps its ID, collections and notes. It matches by CRC, MD5 and SHA-1 together, or else by title ID, or else, since 5.5.0, by file name, when no stored hash or title ID says it's another file (`handler/scan/reassociation.py`, `get_matching_missing_rom` in `handler/database/roms_handler.py`).
-  - Of the systems the plugin syncs, RomM reads title IDs only for N64 (`adapters/services/sigil.py`). Where there's none, a different dump becomes a new game, and so does a renamed file when RomM doesn't hash.
-  - On N64, a different dump takes over the missing game's entry. So can another game with the same title ID ([#6102](https://github.com/rommapp/romm/issues/6102)).
+  - Of the systems the plugin syncs, RomM reads title IDs for N64 (`adapters/services/sigil.py`), and for DS when the server sets `ROM_CONVERTO_ENABLED`, which is off by default (`adapters/services/rom_converto.py`). Where there's none, a different dump becomes a new game, and so does a renamed file when RomM doesn't hash.
+  - A different dump takes over the missing game's entry only when both have the same title ID. On N64 that's the cartridge's game code, which includes the region: a later revision takes over, and another region's version becomes a new game. Two games can share a code too, as Ocarina of Time and Master Quest do in Europe ([#6102](https://github.com/rommapp/romm/issues/6102)).
 
 ### One game
 
@@ -339,7 +340,7 @@ Response:
 `GET /api/roms/{id}/content/{file_name}`. Query:
 - `file_ids`: comma-separated file IDs.
 - `purpose`: `download` (the default) or `play`; it only changes how RomM's audit log records the fetch.
-- `format`: the formats the client can read, such as `zso,iso`, for RomM to convert a single file to (5.4+). It's off unless the server sets `ROM_CONVERTO_ENABLED`. Not used by RomP.
+- `format`: the formats the client can read, such as `zso,iso`. When the stored file isn't in one of them, RomM sends a converted copy instead (5.4+, single files only). It needs both `ROM_CONVERTO_ENABLED` on the server and `converto.download_conversion_enabled` in `config.yml` (**Download-time conversion** in RomM's settings), and both are off by default. It converts disc, 3DS and Switch games, none of them for a system the plugin syncs (`OPERATIONS`, `adapters/services/rom_converto.py`). Not used by RomP.
 
 `{file_name}` is the name the download is served under. RomP pushes it as a single escaped path segment, so `#`, `?` and `/` in names survive (`client.rs:615-631`):
 
@@ -357,7 +358,7 @@ What comes back depends on how many files are selected (`roms/__init__.py:1829-1
 RomP downloads one file at a time with its own `file_ids`, resuming with `Range`. It checks the result against the file's `sha1_hash`, or against `file_size_bytes` when there's no hash or the file is an archive (`download.rs:90-185`).
 
 - **A zip's hashes aren't the zip's.** For an archive RomM can read, `crc_hash`, `md5_hash` and `sha1_hash` are computed over the files inside, in path order, so a hash database can match them (`handler/filesystem/roms_handler.py:1030-1102`). A downloaded zip never matches them: check its size, and each unpacked file against its entry in `archive_members`. An archive RomM can't read is hashed as its raw bytes, and lists no `archive_members`.
-- **A zip in a game's folder never lists `archive_members`,** even when RomM hashes it. Its hashes are those of the biggest file inside (`get_rom_files` and `_calculate_rom_hashes`, `handler/filesystem/roms_handler.py`; the same on `master` on 2026-12-28).
+- **A zip in a game's folder doesn't list `archive_members`,** even when RomM hashes it, and its hashes are those of the biggest file inside (`get_rom_files` and `_calculate_rom_hashes`, `handler/filesystem/roms_handler.py`; the same on `master` on 2026-12-28). The exception is a lone zip that RomM moved into a folder itself, as it does when someone uploads a manual for the game: it keeps its list and hashes until RomM next hashes it (`promote_single_file_to_folder`, `handler/rom_conversion.py`).
 
 ### Firmware
 

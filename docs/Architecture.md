@@ -107,7 +107,7 @@ What RomM already provides, so the plugin doesn't have to:
 
 - **Devices and pairing:** a device approves itself through RomM's web page and gets a token bound to it. Pairing again with the same identifier and user gives back the same device, while it exists. RomM has no server ID; a device ID that changes when the Pocket pairs again means a different server, or a device deleted in RomM.
 - **Collections:** the game list can be filtered by a collection and can include each game's files.
-- **File details:** each file has its name, size, CRC, MD5 and SHA-1, its category, and for zips the name, size and hashes of every file inside (`archive_members`).
+- **File details:** each file has its name, size, CRC, MD5 and SHA-1, and its category. For most zips it also has the name, size and hashes of every file inside (`archive_members`); [9.2](#92-choosing-what-to-copy), step 4, says when RomM leaves them out.
 - **Save sync:** channels, each one playthrough of one game file, holding a line of snapshots; a record of which snapshot each device holds; a `409` when a push would go over a snapshot the device hasn't seen, with the push kept as a branch; and old snapshots kept per channel (the newest 10 by default, plus pinned ones).
 - **Install on device:** the web page queues a game for a device; the device claims it and reports the outcome.
 
@@ -446,7 +446,7 @@ Permissions requested when pairing, covering every planned milestone so nobody h
 - Init takes `client` `romm-sync`, `platform` `analogue-pocket` (the `emulator` label of the Pocket's saves) and the plugin's version as `client_version`. It returns `expires_in` 600 seconds and `interval` 5 seconds.
 - The approval link is `verification_path_complete` joined onto the server address, sub-path included.
 - The plugin polls every 2 seconds (`POLL_INTERVAL` in `plugin/src/romm/pairing.rs`), faster than `interval`. While waiting, RomM answers `slow_down` to a poll inside 5 seconds of the last, which the plugin treats as still waiting; the first poll after approval gets the token all the same. A `429` adds 5 seconds to the wait.
-- The approver chooses which of the requested permissions to grant, and can only grant ones they have themselves. RomM's own permission groups, Viewer and Editor, have every one the plugin asks for; a group an admin made may not.
+- The approver chooses which of the requested permissions to grant, and can only grant ones they have themselves. RomM's own permission groups, Viewer and Editor, start with every one the plugin asks for, but an admin can change those groups, make others, or take a permission from one user.
 - Polling `/api/auth/device/token` answers:
   - **400 `authorization_pending`** while waiting;
   - **400 `slow_down`** when polled faster than the interval;
@@ -532,8 +532,8 @@ Inputs: the Pocket collection's games (with files), the manifest, the card, the 
 
 How RomM reports a changed file:
 
-- A file renamed or moved on RomM's disk keeps its game, with a new `file_name`: a scan matches it to the game by its CRC, MD5 and SHA-1. With hashing turned off in RomM, it becomes a new game instead.
-- A different dump under a new name becomes a new game with a new ID, synced once it's in the collection. The old game is flagged missing until it's taken out of the collection.
+- A file renamed or moved on RomM's disk keeps its game, with a new `file_name`: a scan matches it to the game by its CRC, MD5 and SHA-1, or else by its title ID, or else by its name ([research](research/romm-api.md#physical-missing-and-renamed-games)). RomM reads title IDs for N64, and for DS when the server turns that on. With hashing turned off in RomM, a renamed file with no title ID becomes a new game instead.
+- A different dump under a new name becomes a new game with a new ID, synced once it's in the collection. The old game is flagged missing until it's taken out of the collection. But a dump with the old game's title ID, such as a later revision of an N64 game, takes over the old game instead, so it's an **Update**.
 - A physical game never gets a file. Adding the game's file to RomM makes a separate game, which has to be added to the collection.
 - A scan flags a game missing when it can't find the game's file, such as on a share that wasn't mounted, and clears the flag when a later scan finds it. That's why a missing game is skipped, never removed.
 
