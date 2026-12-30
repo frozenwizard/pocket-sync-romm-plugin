@@ -79,7 +79,7 @@
     "unlisted_zips": {
       "name": "Zips RomM didn't list",
       "purpose": "Sets whether a sync looks inside the zips RomM didn't list the contents of, to find the games in them.",
-      "details": "Some RomM servers don't record what's inside each zip, so RomM Sync can't tell which game a zip holds without downloading it.\nLooking inside downloads each of those zips.",
+      "details": "RomM doesn't list what's inside some zips, such as those in a game's own folder, so RomM Sync can't tell which game such a zip holds without downloading it.\nLooking inside downloads each of those zips.",
       "on": "Look inside",
       "off": "Skip them",
       "now_on": "downloaded and looked inside",
@@ -237,7 +237,7 @@
     "game_physical": "⏭️ {game}: skipped, it's a physical game with no file in RomM.",
     "game_missing": "⏭️ {game}: skipped, RomM couldn't find its file when it last scanned the library.",
     "no_game_file": "⏭️ {game}: skipped, it has no file this Pocket takes ({extensions}).",
-    "zip_not_listed": "⏭️ {game}: skipped, RomM didn't list what's in its zip, which it does only when it hashes files. To look inside it anyway, choose {sync_settings}, {games}, {setting}, then {choice}, in Settings.",
+    "zip_not_listed": "⏭️ {game}: skipped, RomM didn't list what's in its zip. That usually means the zip is in the game's own folder, RomM doesn't hash files, or RomM last hashed the zip before version 4.9 (a Recalculate hashes scan in RomM fixes that). To look inside it anyway, choose {sync_settings}, {games}, {setting}, then {choice}, in Settings.",
     "several_game_files": "⏭️ {game}: skipped, it has several files that could be the game, and RomM's region order doesn't pick one: {files}",
     "unusable_name": "⏭️ {game}: skipped, its file name has nothing left once the characters the card can't hold are replaced.",
     "same_path": "⏭️ {game}: skipped, {first} already goes to the same place on the Pocket.",
