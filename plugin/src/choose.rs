@@ -121,6 +121,12 @@ impl Choice {
         Some(Fingerprint { size, md5 })
     }
 
+    /// Whether RomM's file can change without its hash changing: RomM's hash for a zip in a game's
+    /// own folder covers only the biggest file inside. For a zip it listed, it covers them all.
+    pub fn hash_may_miss_a_change(&self) -> bool {
+        self.file.is_zip() && !matches!(self.unpack, Unpack::Listed(_))
+    }
+
     /// The name it goes on the card with. A Neo Geo game's files may all come out of one RomM file.
     pub fn name(&self) -> &str {
         card::file_name(&self.path)
