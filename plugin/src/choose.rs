@@ -369,6 +369,11 @@ fn is_zip(name: &str) -> bool {
     extension_of(name).eq_ignore_ascii_case("zip")
 }
 
+/// Whether RomM's `file` is a zip whose contents RomM didn't list.
+pub fn is_unlisted_zip(file: &GameFile) -> bool {
+    is_zip(&file.file_name) && file.archive_members.is_none()
+}
+
 /// The extension of file `name`, without its dot, or `""` when it has none.
 fn extension_of(name: &str) -> &str {
     match name.rsplit_once('.') {
@@ -398,6 +403,13 @@ fn card_stem(name: &str) -> Option<String> {
         .collect();
     let stem = stem.trim();
     (!stem.is_empty() && stem.chars().any(|c| c != '.' && c != '_')).then(|| stem.into())
+}
+
+/// The name RomM's file `name`, or a file with it inside a zip, gets on the card, but for how its
+/// extension is capitalised. `None` when nothing's left of it.
+pub fn card_name(name: &str) -> Option<String> {
+    let name = base_name(name);
+    Some(format!("{}.{}", card_stem(name)?, extension_of(name)))
 }
 
 /// Which of the files named `names` RomM's `region_order` wants most, by the regions in their

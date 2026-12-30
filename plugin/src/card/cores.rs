@@ -214,6 +214,17 @@ impl Card {
         Ok(cores)
     }
 
+    /// The platforms core `folder` plays, or `None` when it isn't installed.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "backing up Memories (MEM step 2) uses it")
+    )]
+    pub fn core_platforms(&self, folder: &str) -> Result<Option<Vec<String>>, FileError> {
+        let path = self.root.join(CORES).join(folder).join("core.json");
+        let core: Option<CoreFile> = read_json(&path)?;
+        Ok(core.map(|core| core.core.metadata.platform_ids.unwrap_or_default()))
+    }
+
     /// The core in `Cores/<folder>`.
     fn core(&self, folder: String) -> Result<Core, UnreadableCore> {
         let path = self.root.join(CORES).join(&folder);
@@ -299,6 +310,22 @@ mod tests {
             })
             .collect();
         Core { bios_files, ..core }
+    }
+
+    #[test]
+    fn a_cores_platforms_are_known_only_while_its_installed() {
+        let root = super::super::test_card();
+        let card = Card::new(root.path());
+        assert_eq!(card.core_platforms("Fixture.Core"), Ok(None));
+
+        let file = root.path().join("Cores/Fixture.Core/core.json");
+        let core = json!({"core": {"metadata": {"platform_ids": ["gbc", "gb"]}}});
+        crate::card::test_json::write(&file, &core);
+        let platforms = Some(vec!["gbc".into(), "gb".into()]);
+        assert_eq!(card.core_platforms("Fixture.Core"), Ok(platforms));
+
+        std::fs::write(&file, "{").unwrap();
+        assert!(card.core_platforms("Fixture.Core").is_err());
     }
 
     /// The BIOS files a core with `platforms` names in its one data slot, `slot`.
