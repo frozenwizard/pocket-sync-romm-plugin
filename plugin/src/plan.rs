@@ -50,9 +50,9 @@ pub enum Plan {
     /// Repair: copy RomM's file over the managed file at this path, keeping its name: the file
     /// isn't the one the plugin wrote, nor RomM's.
     Damaged(AssetPath),
-    /// Repair: skip it, something the plugin didn't put there is at its path, and RomM has no hash
-    /// for the file it would put there, so the two can't be shown to be the same (Architecture
-    /// §19, question 7).
+    /// Repair: skip it, something the plugin didn't put there is at its path, and RomM gives no
+    /// hash known to be that of the file it would put there, so the two can't be shown to be the
+    /// same (Architecture §19, question 7).
     NoHash,
     /// Repair: leave it as it is, the file at this path can't be read back to check it.
     NotReadBack(String, FileError),
@@ -90,8 +90,8 @@ pub enum SetPlan {
     SamePath(u64),
     /// Leave it: the manifest records one of its files at this path, outside `Assets/`.
     NotInAssets(String),
-    /// Repair: skip it, something is at this path, one of its files', and RomM has no hash to show
-    /// it's the same file.
+    /// Repair: skip it, something is at this path, one of its files', and RomM gives no hash to
+    /// show it's the same file.
     NoHash(String),
     /// Repair: leave it as it is, its file at this path can't be read back to check it.
     NotReadBack(String, FileError),
@@ -275,7 +275,7 @@ fn read_back(file: &FileRecord, choice: &Choice, card: &impl OnCard) -> Option<P
 }
 
 /// Repair, finding something the manifest doesn't record at `choice`'s path: whether it's the file
-/// RomM's would make, to adopt. One RomM has no hash for is never adopted.
+/// RomM's would make, to adopt. One RomM gives no hash known to be its is never adopted.
 fn adopt(choice: &Choice, card: &impl OnCard) -> Plan {
     let Some(romms) = choice.fingerprint() else {
         return Plan::NoHash;
@@ -394,9 +394,9 @@ fn moves(choice: &Choice, recorded: &str) -> bool {
 }
 
 /// Where `choice` renames its game, on the card at `recorded`, to. A zip RomM didn't list can still
-/// have hashes, over its bytes, so it can be renamed; its choice has the platform's first extension
-/// until a download shows the file inside, which isn't downloaded for a rename, so the file keeps
-/// the extension it has.
+/// have a hash, if only of the biggest file inside, so it can be renamed; its choice has the
+/// platform's first extension until a download shows the file inside, which isn't downloaded for a
+/// rename, so the file keeps the extension it has.
 fn renamed_to(choice: &Choice, recorded: &str) -> String {
     match (&choice.unpack, extension(recorded)) {
         (Unpack::UnlistedByExtension { stem, .. }, Some(extension)) => {
@@ -875,7 +875,7 @@ mod tests {
     #[test]
     fn a_game_from_a_zip_romm_didnt_list_keeps_its_extension_when_renamed() {
         let manifest = hashed_tetris();
-        // RomM hashed the zip as it is, since it can't look inside, and the file inside is a `.gb`.
+        // RomM hashed the zip without listing what's in it, and the file inside is a `.gb`.
         let mut renamed = test_choice("Tetris (World) (Rev 1).zip", 32768, Some(MD5.into()));
         renamed.path = "Assets/gb/common/Tetris (World) (Rev 1).gbc".into();
         renamed.unpack = Unpack::UnlistedByExtension {

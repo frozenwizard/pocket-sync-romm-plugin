@@ -2970,7 +2970,8 @@ fn save_games(manifest: &Manifest, syncs: impl Fn(u64) -> bool) -> Vec<SaveGame>
                 name: record.name.clone(),
                 path: record.save_named_after()?,
                 file_id: file.romm_file_id,
-                // A zip has a name of its own.
+                // A zip has a name of its own. When RomM knows it by the biggest file inside
+                // instead, a clone's zip can share that: rare, and accepted (Architecture §10.1).
                 file_not_hashed: neo_geo
                     && file.source == Source::File
                     && file.romm_file_md5.is_none(),

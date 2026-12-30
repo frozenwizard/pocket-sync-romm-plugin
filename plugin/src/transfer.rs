@@ -160,7 +160,7 @@ fn download_file(
     to: &Path,
 ) -> Result<Fingerprint, CopyError> {
     let download = romm::game_file(copier.base, copier.sign_in, game.id, file.id, &file.name);
-    // RomM's hash for a zip is over the files inside it, so a zip is checked by size only.
+    // RomM's hash for a zip isn't the zip's own, so a zip is checked by size only.
     let expected_md5 = file.md5.as_deref().filter(|_| !file.is_zip());
     download_checked(pocket_sync, copier, &download, file.size, expected_md5, to)
 }

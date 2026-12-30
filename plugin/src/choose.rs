@@ -102,15 +102,16 @@ pub struct RommFile {
     pub id: u64,
     pub name: String,
     pub size: u64,
-    /// `None` when RomM has no hash for it. For a zip, RomM's hash is over the files inside, not
-    /// the zip itself, so it can't check a downloaded zip: only its size can.
+    /// `None` when RomM has no hash for it. For a zip, RomM's hash is over the files inside, or
+    /// only the biggest, not the zip itself, so it can't check a downloaded zip: only its size can.
     pub md5: Option<String>,
 }
 
 impl Choice {
     /// The size and MD5 of the file it puts on the card, when RomM gives them: RomM's file's own,
     /// or those of the file RomM listed inside its zip. A zip copied as it is has none, since
-    /// RomM's hash for a zip is over the files inside, and so does a zip RomM didn't list.
+    /// RomM's hash for a zip isn't the zip's own, nor does one RomM didn't list, whose hash may be
+    /// another file's inside.
     pub fn fingerprint(&self) -> Option<Fingerprint> {
         let (size, md5) = match &self.unpack {
             Unpack::No if !self.file.is_zip() => (self.file.size, self.file.md5.as_ref()?),
