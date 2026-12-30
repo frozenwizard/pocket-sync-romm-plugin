@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use crate::card::{self, NOT_ON_CARD};
-use crate::hash::Fingerprint;
-use crate::manifest::Source;
+use crate::hash::{Fingerprint, same_md5};
+use crate::manifest::{FileRecord, Source};
 use crate::platforms::{NoTarget, Platforms};
 use crate::romm::{ArchiveMember, Game, GameFile};
 
@@ -217,6 +217,18 @@ struct Candidate<'a> {
     extension: &'a str,
 }
 
+impl Candidate<'_> {
+    /// Whether it's a file RomM listed inside its zip that's identical to `recorded`, one on the
+    /// Pocket.
+    fn is_listed_as(&self, recorded: &FileRecord) -> bool {
+        let Origin::Listed(member) = self.origin else {
+            return false;
+        };
+        let same = |md5: &String| same_md5(md5, &recorded.md5);
+        member.size == recorded.size && member.md5_hash.as_ref().is_some_and(same)
+    }
+}
+
 /// Where a candidate comes from.
 enum Origin<'a> {
     /// RomM's file itself.
@@ -229,17 +241,17 @@ enum Origin<'a> {
 
 /// Each game's file and where it goes on the Pocket, or why it's skipped, in the order of `games`.
 /// `region_order` is RomM's, most wanted first. With `unzip_unlisted`, a zip RomM didn't list the
-/// contents of can be chosen too, to look inside once downloaded. `recorded` gives the RomM file the
-/// manifest records for a game already on the Pocket: while it's still one the game could use,
-/// it's kept, so a better region added to RomM doesn't replace it (Architecture §9.3). Of two games
-/// that would go to the same path, the first keeps it: the card doesn't tell capitals from small
-/// letters, so neither does the check.
-pub fn choose(
+/// contents of can be chosen too, to look inside once downloaded. `recorded` gives the file the
+/// manifest records for a game already on the Pocket: while RomM still has it, on its own or in a
+/// zip, and the game could use it, it's kept, so a better region added to RomM doesn't replace it
+/// (Architecture §9.2, step 5). Of two games that would go to the same path, the first keeps it:
+/// the card doesn't tell capitals from small letters, so neither does the check.
+pub fn choose<'a>(
     games: &[Game],
     platforms: &Platforms,
     region_order: &[String],
     unzip_unlisted: bool,
-    recorded: impl Fn(u64) -> Option<u64>,
+    recorded: impl Fn(u64) -> Option<&'a FileRecord>,
 ) -> Vec<Result<Choice, Skip>> {
     let mut claimed = HashMap::<String, String>::new();
     let mut chosen = Vec::new();
@@ -258,14 +270,14 @@ pub fn choose(
     chosen
 }
 
-/// `game`'s file and where it goes, or why it's skipped. `recorded` is the RomM file the manifest
+/// `game`'s file and where it goes, or why it's skipped. `recorded` is the file the manifest
 /// records for it, kept while it's one of the candidates.
 fn choose_one(
     game: &Game,
     platforms: &Platforms,
     region_order: &[String],
     unzip_unlisted: bool,
-    recorded: Option<u64>,
+    recorded: Option<&FileRecord>,
 ) -> Result<Choice, Skip> {
     if game.is_physical {
         return Err(Skip::Physical);
@@ -320,12 +332,14 @@ fn choose_one(
             }
         }
     }
-    if let Some(recorded) = recorded
-        && candidates
-            .iter()
-            .any(|candidate| candidate.file.id == recorded)
-    {
-        candidates.retain(|candidate| candidate.file.id == recorded);
+    if let Some(recorded) = recorded {
+        narrow(&mut candidates, |candidate| {
+            candidate.file.id == recorded.romm_file_id
+        });
+        // Its zip can hold other games too, such as other regions. The Pocket's save is this one's.
+        narrow(&mut candidates, |candidate| {
+            candidate.is_listed_as(recorded)
+        });
     }
     weigh_unlisted_zips(&mut candidates, region_order);
     let candidate = match candidates.len() {
@@ -366,16 +380,21 @@ fn weigh_unlisted_zips(candidates: &mut Vec<Candidate>, region_order: &[String])
     let unlisted = |candidate: &Candidate| matches!(candidate.origin, Origin::UnlistedZip);
     let top_level = |candidate: &Candidate| candidate.file.is_top_level;
     let likely = |candidate: &Candidate| !unlisted(candidate) || top_level(candidate);
-    if candidates.iter().any(likely) {
-        candidates.retain(likely);
-    }
+    narrow(candidates, likely);
     if candidates.iter().any(|zip| unlisted(zip) && top_level(zip)) {
         candidates.retain(top_level);
     }
     // The region order picks between those left. When it can't, a file that's surely a game wins.
     let known = |candidate: &Candidate| !unlisted(candidate);
-    if most_wanted(candidates, region_order).is_none() && candidates.iter().any(known) {
-        candidates.retain(known);
+    if most_wanted(candidates, region_order).is_none() {
+        narrow(candidates, known);
+    }
+}
+
+/// Leaves only those of `candidates` that `fit`, unless none does.
+fn narrow(candidates: &mut Vec<Candidate>, fit: impl Fn(&Candidate) -> bool) {
+    if candidates.iter().any(&fit) {
+        candidates.retain(fit);
     }
 }
 
@@ -645,6 +664,20 @@ mod tests {
         choose(&[game], &platforms(), &region_order(), false, |_| None).remove(0)
     }
 
+    /// The record of a game copied from RomM's file `romm_file_id`, whose bytes are `bytes`.
+    fn copied_from(romm_file_id: u64, bytes: &[u8]) -> FileRecord {
+        FileRecord {
+            path: "Assets/gb/common/Tetris (Europe).gb".into(),
+            size: bytes.len() as u64,
+            md5: crate::hash::md5(bytes),
+            romm_file_id,
+            romm_file_name: "Tetris.zip".into(),
+            romm_file_size: 1024,
+            romm_file_md5: None,
+            source: Source::ZipMember,
+        }
+    }
+
     fn path(chosen: Result<Choice, Skip>) -> Result<String, Skip> {
         chosen.map(|choice| choice.path)
     }
@@ -755,7 +788,8 @@ mod tests {
         assert_eq!(choose(vec![listed, extra()], None).unwrap().file.id, 5);
         // A game already copied out of a zip stays with it.
         let files = vec![file(5, "Metroid Fusion (USA).gba"), extra()];
-        assert_eq!(choose(files, Some(6)).unwrap().file.id, 6);
+        let recorded = copied_from(6, b"the game");
+        assert_eq!(choose(files, Some(&recorded)).unwrap().file.id, 6);
     }
 
     #[test]
@@ -912,15 +946,49 @@ mod tests {
     #[test]
     fn the_file_a_game_on_the_pocket_was_copied_from_is_kept_while_it_can_be() {
         let chosen_with = |recorded: Option<u64>| {
+            let recorded = recorded.map(|id| copied_from(id, b"the game"));
             let files = vec![file(1, "Tetris (Europe).gb"), file(2, "Tetris (USA).gb")];
             let tetris = game("Tetris", "gb", files);
-            let recorded = move |_| recorded;
+            let recorded = |_| recorded.as_ref();
             choose(&[tetris], &platforms(), &region_order(), false, recorded).remove(0)
         };
         assert_eq!(chosen_with(None).unwrap().file.id, 2);
         assert_eq!(chosen_with(Some(1)).unwrap().file.id, 1);
         // RomM no longer has it, or the game's cores no longer take it.
         assert_eq!(chosen_with(Some(9)).unwrap().file.id, 2);
+    }
+
+    #[test]
+    fn a_game_on_the_pocket_keeps_its_file_in_a_zip_romm_listed_while_its_there() {
+        let recorded = copied_from(5, b"Europe's game");
+        let chosen = |zip_id, names: [&str; 2], europes: &[u8]| {
+            let member = |name: &str, bytes: &[u8]| ArchiveMember {
+                name: name.into(),
+                size: bytes.len() as u64,
+                md5_hash: Some(crate::hash::md5(bytes).to_uppercase()),
+            };
+            let mut zip = file(zip_id, "Tetris.zip");
+            let members = vec![
+                member(names[0], europes),
+                member(names[1], b"another game!"),
+            ];
+            zip.archive_members = Some(members);
+            let tetris = game("Tetris", "gb", vec![zip]);
+            let recorded = |_| Some(&recorded);
+            let chosen = choose(&[tetris], &platforms(), &region_order(), false, recorded);
+            chosen.into_iter().next().unwrap().map(|choice| choice.path)
+        };
+        let europe = || Ok("Assets/gb/common/Tetris (Europe).gb".to_string());
+        // A region RomM wants more, of the same size.
+        let regions = ["Tetris (Europe).gb", "Tetris (USA).gb"];
+        assert_eq!(chosen(5, regions, b"Europe's game"), europe());
+        // A file the region order can't tell from it, and the zip added to RomM again.
+        let hack = ["Tetris (Europe).gb", "Tetris (Europe) (Hack).gb"];
+        assert_eq!(chosen(5, hack, b"Europe's game"), europe());
+        assert_eq!(chosen(9, regions, b"Europe's game"), europe());
+        // No longer in the zip, so the region order picks.
+        let usa = Ok("Assets/gb/common/Tetris (USA).gb".to_string());
+        assert_eq!(chosen(5, regions, b"another dump"), usa);
     }
 
     #[test]
