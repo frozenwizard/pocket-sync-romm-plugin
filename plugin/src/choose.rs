@@ -226,13 +226,13 @@ struct Candidate<'a> {
 }
 
 impl Candidate<'_> {
-    /// Whether it's a file RomM listed inside its zip that's identical to `recorded`, one on the
-    /// Pocket.
-    fn is_listed_as(&self, recorded: &FileRecord) -> bool {
-        let Origin::Listed(member) = self.origin else {
-            return false;
-        };
-        member.fingerprint() == Some(recorded.fingerprint())
+    /// The size and MD5 of the file it would put on the card, when RomM gives them.
+    fn fingerprint(&self) -> Option<Fingerprint> {
+        match self.origin {
+            Origin::File => RommFile::from(self.file).fingerprint(),
+            Origin::Listed(member) => member.fingerprint(),
+            Origin::UnlistedZip => None,
+        }
     }
 }
 
@@ -249,10 +249,10 @@ enum Origin<'a> {
 /// Each game's file and where it goes on the Pocket, or why it's skipped, in the order of `games`.
 /// `region_order` is RomM's, most wanted first. With `unzip_unlisted`, a zip RomM didn't list the
 /// contents of can be chosen too, to look inside once downloaded. `recorded` gives the file the
-/// manifest records for a game already on the Pocket: while RomM still has it, on its own or in a
-/// zip, and the game could use it, it's kept, so a better region added to RomM doesn't replace it
-/// (Architecture §9.2, step 5). Of two games that would go to the same path, the first keeps it:
-/// the card doesn't tell capitals from small letters, so neither does the check.
+/// manifest records for a game already on the Pocket: while RomM still has it, by its ID or its
+/// contents, and the game could use it, it's kept, so a better region added to RomM doesn't
+/// replace it (Architecture §9.2, step 5). Of two games that would go to the same path, the first
+/// keeps it: the card doesn't tell capitals from small letters, so neither does the check.
 pub fn choose<'a>(
     games: &[Game],
     platforms: &Platforms,
@@ -343,9 +343,11 @@ fn choose_one(
         narrow(&mut candidates, |candidate| {
             candidate.file.id == recorded.romm_file_id
         });
-        // Its zip can hold other games too, such as other regions. The Pocket's save is this one's.
-        // Of identical files, any will do.
-        let same = |candidate: &Candidate| candidate.is_listed_as(recorded);
+        // Its zip can hold other games too, such as other regions, or be unpacked in RomM, which
+        // gives the files new IDs. The Pocket's save is this one's. Of identical files, any will
+        // do.
+        let own = Some(recorded.fingerprint());
+        let same = |candidate: &Candidate| candidate.fingerprint() == own;
         if let Some(same) = candidates.iter().position(same) {
             candidates = vec![candidates.swap_remove(same)];
         }
@@ -998,6 +1000,27 @@ mod tests {
         // No longer in the zip, so the region order picks.
         let usa = Ok("Assets/gb/common/Tetris (USA).gb".to_string());
         assert_eq!(chosen(5, regions, b"another dump"), usa);
+    }
+
+    #[test]
+    fn a_game_on_the_pocket_keeps_its_file_when_romm_has_it_under_another_id() {
+        let recorded = copied_from(5, b"Europe's game");
+        let chosen_with = |europes_id, europes_md5: Option<&str>| {
+            let mut europe = file(europes_id, "Tetris (Europe).gb");
+            europe.file_size_bytes = recorded.size;
+            europe.md5_hash = europes_md5.map(String::from);
+            let files = vec![file(2, "Tetris (USA).gb"), europe];
+            let tetris = game("Tetris", "gb", files);
+            let recorded = |_| Some(&recorded);
+            let chosen = choose(&[tetris], &platforms(), &region_order(), false, recorded);
+            chosen.into_iter().next().unwrap().unwrap().file.id
+        };
+        assert_eq!(chosen_with(41, Some(&recorded.md5)), 41);
+        // Another dump, or one RomM didn't hash, can't be shown to be the same game.
+        assert_eq!(chosen_with(41, Some(&"f".repeat(32))), 2);
+        assert_eq!(chosen_with(41, None), 2);
+        // The file it came from is still there, so it's kept, whatever's in it now.
+        assert_eq!(chosen_with(5, None), 5);
     }
 
     #[test]

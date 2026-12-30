@@ -7447,19 +7447,25 @@ mod tests {
             "id": 33, "file_name": "Tetris.zip", "file_size_bytes": zip.len(), "md5_hash": hash,
             "category": "game", "is_top_level": true, "archive_members": listed.then_some(members)
         });
-        let tetris = json!({
-            "id": 12, "name": "Tetris", "platform_slug": "gb", "is_physical": false,
-            "missing_from_fs": false, "files": [tetris_zip]
-        });
-        let mut pocket_sync = romm_at(HOST);
-        pocket_sync.respond("GET", COLLECTION_URL, 200, POCKET_COLLECTION);
-        pocket_sync.respond("GET", GAMES, 200, json!({"items": [tetris]}).to_string());
-        pocket_sync.respond("GET", CONFIG, 200, REGION_CONFIG);
+        let mut pocket_sync = romm_with_tetris_files(json!([tetris_zip]));
         let url = "https://romm.example.com/api/roms/12/content/Tetris.zip?file_ids=33";
         pocket_sync.respond("GET", url, 200, &zip);
         no_channels_on(&mut pocket_sync, 33);
         play(root, &mut pocket_sync, &["Connect", "Sync now"]);
         times_sent(&pocket_sync, url)
+    }
+
+    /// RomM at `HOST` with Tetris in the Pocket collection, whose files are `files`.
+    fn romm_with_tetris_files(files: extism_pdk::json::Value) -> FakePocketSync {
+        let tetris = json!({
+            "id": 12, "name": "Tetris", "platform_slug": "gb", "is_physical": false,
+            "missing_from_fs": false, "files": files
+        });
+        let mut pocket_sync = romm_at(HOST);
+        pocket_sync.respond("GET", COLLECTION_URL, 200, POCKET_COLLECTION);
+        pocket_sync.respond("GET", GAMES, 200, json!({"items": [tetris]}).to_string());
+        pocket_sync.respond("GET", CONFIG, 200, REGION_CONFIG);
+        pocket_sync
     }
 
     #[test]
@@ -7477,6 +7483,45 @@ mod tests {
             let held = fs::read(root.path().join("Assets/gb/common").join(name)).unwrap();
             assert_eq!(held, TETRIS_BYTES, "{name}");
         }
+    }
+
+    #[test]
+    fn a_game_stays_the_same_when_its_zip_is_unpacked_in_romm() {
+        let europe: (&str, &[u8]) = ("Tetris (Europe).gb", TETRIS_BYTES);
+        let usa: (&str, &[u8]) = ("Tetris (USA).gb", b"the USA's game!");
+        let root = signed_in_card();
+        install_core(&root, "gb", &["gb"]);
+        skip_saves(&root);
+        sync_tetris_zip(&root, &[europe], true);
+        let saves = root.path().join("Saves/gb/common");
+        fs::create_dir_all(&saves).unwrap();
+        fs::write(saves.join("Tetris (Europe).sav"), "progress").unwrap();
+        // The files are RomM's own now, with new IDs.
+        let loose = |id: u64, (name, bytes): (&str, &[u8])| {
+            json!({
+                "id": id, "file_name": name, "file_size_bytes": bytes.len(),
+                "md5_hash": crate::hash::md5(bytes), "category": "game", "is_top_level": true,
+                "archive_members": null
+            })
+        };
+        let files = json!([loose(41, europe), loose(42, usa)]);
+        let content = "https://romm.example.com/api/roms/12/content";
+        let europe_url = format!("{content}/Tetris%20(Europe).gb?file_ids=41");
+        let usa_url = format!("{content}/Tetris%20(USA).gb?file_ids=42");
+        let sync = || {
+            let mut pocket_sync = romm_with_tetris_files(files.clone());
+            pocket_sync.respond("GET", &europe_url, 200, europe.1);
+            pocket_sync.respond("GET", &usa_url, 200, usa.1);
+            play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
+            [&europe_url, &usa_url].map(|url| times_sent(&pocket_sync, url))
+        };
+        // Europe's new file is recorded, so it's downloaded only once.
+        assert_eq!(sync(), [1, 0]);
+        assert_eq!(sync(), [0, 0]);
+        let games = root.path().join("Assets/gb/common");
+        assert_eq!(fs::read(games.join(europe.0)).unwrap(), TETRIS_BYTES);
+        assert!(!games.join(usa.0).exists());
+        assert!(saves.join("Tetris (Europe).sav").exists());
     }
 
     const FIRMWARE: &str = "https://romm.example.com/api/firmware";
