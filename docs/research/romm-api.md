@@ -359,6 +359,7 @@ RomP downloads one file at a time with its own `file_ids`, resuming with `Range`
 
 - **A zip's hashes aren't the zip's.** For an archive RomM can read, `crc_hash`, `md5_hash` and `sha1_hash` are computed over the files inside, in path order, so a hash database can match them (`handler/filesystem/roms_handler.py:1030-1102`). A downloaded zip never matches them: check its size, and each unpacked file against its entry in `archive_members`. An archive RomM can't read is hashed as its raw bytes, and lists no `archive_members`.
 - **A zip in a game's folder doesn't list `archive_members`,** even when RomM hashes it, and its hashes are those of the biggest file inside (`get_rom_files` and `_calculate_rom_hashes`, `handler/filesystem/roms_handler.py`; the same on `master` on 2026-12-28). The exception is a lone zip that RomM moved into a folder itself, as it does when someone uploads a manual for the game: it keeps its list and hashes until RomM next hashes it (`promote_single_file_to_folder`, `handler/rom_conversion.py`).
+- **A zip last hashed before RomM 4.9.0 has hashes but no `archive_members`.** 4.9.0 added the list without filling it in, and a quick scan keeps the old row while the file's size and date are the same (`_flat_file_unchanged`, `handler/filesystem/roms_handler.py`). A **Recalculate hashes** scan reads it again.
 
 ### Firmware
 

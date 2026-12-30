@@ -251,8 +251,8 @@ pub struct GameFile {
     /// Whether it's directly in its game's folder, not in one inside it.
     #[serde(default)]
     pub is_top_level: bool,
-    /// The files inside, when the game is one archive and RomM hashed it. RomM doesn't list them for
-    /// an archive in a game's folder.
+    /// The files inside, when it's an archive RomM listed the contents of (Architecture §9.2, step 4,
+    /// says when it doesn't).
     pub archive_members: Option<Vec<ArchiveMember>>,
 }
 
