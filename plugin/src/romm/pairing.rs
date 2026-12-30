@@ -292,7 +292,7 @@ pub fn test_token_response(permissions: &[Permission]) -> String {
 
 /// What the plugin gets when the approver leaves out everything but the `.read` permissions.
 #[cfg(test)]
-pub fn read_permissions() -> Vec<Permission> {
+pub fn read_only_permissions() -> Vec<Permission> {
     (Permission::ALL.into_iter())
         .filter(|permission| permission.name().ends_with(".read"))
         .collect()
@@ -467,7 +467,7 @@ mod tests {
     fn every_permission_asked_for_is_granted_or_missing() {
         assert_eq!(missing(&Permission::ALL), []);
         assert_eq!(
-            missing(&read_permissions()),
+            missing(&read_only_permissions()),
             [
                 Permission::CollectionsWrite,
                 Permission::DevicesWrite,
