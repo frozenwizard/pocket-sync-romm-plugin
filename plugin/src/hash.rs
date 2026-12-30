@@ -56,11 +56,17 @@ impl Fingerprinter {
 
 /// A file's size and MD5: enough to tell whether a file on the card is the one the manifest
 /// records, or the one RomM's would make, without comparing their bytes.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Fingerprint {
     pub size: u64,
     /// In hex, either case.
     pub md5: String,
+}
+
+impl PartialEq for Fingerprint {
+    fn eq(&self, other: &Self) -> bool {
+        self.size == other.size && same_md5(&self.md5, &other.md5)
+    }
 }
 
 /// Whether the MD5s `md5` and `other`, in hex, are the same, whichever case each is written in:
@@ -79,6 +85,15 @@ mod tests {
         assert_eq!(md5, "51fa1db0ec7c4af52d93a6f5d0e86bc5");
         assert!(same_md5(&md5, &md5.to_uppercase()));
         assert!(!same_md5(&md5, &"0".repeat(32)));
+    }
+
+    #[test]
+    fn fingerprints_are_the_same_whichever_case_their_md5_is_in() {
+        let fingerprint = |size, md5: String| Fingerprint { size, md5 };
+        let game = fingerprint(8, md5(b"the game"));
+        assert_eq!(game, fingerprint(8, md5(b"the game").to_uppercase()));
+        assert_ne!(game, fingerprint(9, md5(b"the game")));
+        assert_ne!(game, fingerprint(8, md5(b"a hack!!")));
     }
 
     #[test]
