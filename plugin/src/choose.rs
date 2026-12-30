@@ -344,9 +344,11 @@ fn choose_one(
             candidate.file.id == recorded.romm_file_id
         });
         // Its zip can hold other games too, such as other regions. The Pocket's save is this one's.
-        narrow(&mut candidates, |candidate| {
-            candidate.is_listed_as(recorded)
-        });
+        // Of identical files, any will do.
+        let same = |candidate: &Candidate| candidate.is_listed_as(recorded);
+        if let Some(same) = candidates.iter().position(same) {
+            candidates = vec![candidates.swap_remove(same)];
+        }
     }
     weigh_unlisted_zips(&mut candidates, region_order);
     let candidate = match candidates.len() {
@@ -996,6 +998,24 @@ mod tests {
         // No longer in the zip, so the region order picks.
         let usa = Ok("Assets/gb/common/Tetris (USA).gb".to_string());
         assert_eq!(chosen(5, regions, b"another dump"), usa);
+    }
+
+    #[test]
+    fn identical_copies_of_a_game_on_the_pocket_dont_stop_its_updates() {
+        let recorded = copied_from(5, b"Europe's game");
+        let member = |name: &str| ArchiveMember {
+            name: name.into(),
+            size: 13,
+            md5_hash: Some(recorded.md5.clone()),
+        };
+        let mut zip = file(5, "Tetris.zip");
+        let twins = ["Old/Tetris (Europe).gb", "Tetris (Europe).gb"];
+        zip.archive_members = Some(twins.map(member).to_vec());
+        let tetris = game("Tetris", "gb", vec![zip]);
+        let recorded = |_| Some(&recorded);
+        let chosen = choose(&[tetris], &platforms(), &region_order(), false, recorded).remove(0);
+        // Either would do: the first.
+        assert_eq!(chosen.unwrap().unpack, Unpack::Listed(member(twins[0])));
     }
 
     #[test]
