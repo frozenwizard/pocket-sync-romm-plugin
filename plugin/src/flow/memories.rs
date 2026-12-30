@@ -3,7 +3,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use super::{Copying, MEMORIES_PERMISSIONS, end_line, list_failed, names, request_error};
+use super::summary::MemoriesCount;
+use super::{
+    Copying, MEMORIES_PERMISSIONS, end_line, list_failed, log_section, names, request_error,
+};
 use crate::card::{
     Card, CoreMemories, MemoriesSetting, MemoryFile, UnlistedMemories, without_extension,
 };
@@ -56,7 +59,8 @@ enum Stop {
 
 /// Backs up the Memories on `card` that RomM at `copying` doesn't have (Architecture §10.8): those
 /// `setting` says, of the games in `manifest` or of every game RomM has. Nothing on the card
-/// changes, and what can't be backed up is logged and left for the next sync. The error is the
+/// changes, and what can't be backed up is logged and left for the next sync. Returns how many of
+/// them RomM has now, or `None` when they aren't backed up. The error is the
 /// question the sync ends with, when RomM rejects the sign-in.
 pub fn back_up(
     strings: &Strings,
@@ -65,19 +69,30 @@ pub fn back_up(
     manifest: &Manifest,
     setting: MemoriesSetting,
     pocket_sync: &mut impl PocketSync,
-) -> Result<(), PluginMessage> {
+) -> Result<Option<MemoriesCount>, PluginMessage> {
     if setting == MemoriesSetting::Off {
-        return Ok(());
+        return Ok(None);
     }
     let CoreMemories { files, unlisted } = card.memories();
+    if !files.is_empty() || !unlisted.is_empty() {
+        log_section(strings, Key::SectionBackingUpMemories, pocket_sync);
+    }
     for memories in &unlisted {
         log_unlisted(strings, memories, pocket_sync);
     }
     if files.is_empty() {
-        return Ok(());
+        return Ok(Some(MemoriesCount::default()));
     }
+    let total = files.len();
+    let counted = |uploaded: usize, in_romm: usize| {
+        Some(MemoriesCount {
+            uploaded,
+            in_romm,
+            not_backed_up: total - uploaded - in_romm,
+        })
+    };
     let host = copying.host;
-    let count = files.len().to_string();
+    let count = total.to_string();
     let values = [("count", count.as_str()), ("host", host)];
     pocket_sync.log(&strings.fill(Key::ReadingStates, &values));
     let states = match states::states(pocket_sync, copying.base, copying.sign_in) {
@@ -85,11 +100,15 @@ pub fn back_up(
         Err(ListError::Request(error)) => {
             let reason = request_error(strings, host, error);
             pocket_sync.log(&ui::with_reason(strings, Key::StatesUnread, &[], &reason));
-            return Ok(());
+            return Ok(counted(0, 0));
         }
-        Err(ListError::Rejected) => return stopped(strings, host, Stop::Rejected, pocket_sync),
+        Err(ListError::Rejected) => {
+            stopped(strings, host, Stop::Rejected, pocket_sync)?;
+            return Ok(counted(0, 0));
+        }
         Err(ListError::NotAllowed) => {
-            return stopped(strings, host, Stop::NotAllowed, pocket_sync);
+            stopped(strings, host, Stop::NotAllowed, pocket_sync)?;
+            return Ok(counted(0, 0));
         }
     };
     let mut backup = Backup {
@@ -99,27 +118,45 @@ pub fn back_up(
         states,
         names_device: true,
         in_romm: 0,
+        uploaded: 0,
     };
     let everything = setting == MemoriesSetting::Everything;
     let left_out = match backup.run(files, manifest, everything, pocket_sync) {
         Ok(left_out) => left_out,
-        Err(stop) => return stopped(strings, host, stop, pocket_sync),
+        Err(stop) => {
+            stopped(strings, host, stop, pocket_sync)?;
+            return Ok(counted(backup.uploaded, backup.in_romm));
+        }
     };
-    if left_out > 0 {
-        let count = left_out.to_string();
-        let count = [("count", count.as_str())];
-        pocket_sync.log(&ui::memories_line(
-            strings,
-            Key::MemoriesLeftOut,
-            setting,
-            &count,
-        ));
+    if !left_out.is_empty() {
+        log_left_out(strings, &left_out, pocket_sync);
     }
     if backup.in_romm > 0 {
         let count = backup.in_romm.to_string();
         pocket_sync.log(&strings.fill(Key::MemoriesInRomm, &[("count", &count)]));
     }
-    Ok(())
+    Ok(counted(backup.uploaded, backup.in_romm))
+}
+
+/// Says which games' Memories were left out because the plugin didn't copy the games, with how many
+/// each has.
+fn log_left_out(
+    strings: &Strings,
+    left_out: &BTreeMap<String, usize>,
+    pocket_sync: &mut impl PocketSync,
+) {
+    let games = left_out.iter().map(|(game, count)| {
+        let values = [("game", game.as_str()), ("count", &count.to_string())];
+        strings.fill(Key::MemoriesLeftOutGame, &values)
+    });
+    let games = games.collect::<Vec<_>>().join("\n");
+    let count = left_out.values().sum::<usize>().to_string();
+    let values = [
+        ("count", count.as_str()),
+        ("games", &games),
+        ("everything", strings.get(Key::MemoriesEverything)),
+    ];
+    pocket_sync.log(&strings.fill(Key::MemoriesLeftOut, &values));
 }
 
 /// Says why no more Memories are backed up. The error is the question the sync ends with; without
@@ -151,18 +188,21 @@ struct Backup<'a> {
     names_device: bool,
     /// How many Memories RomM had already.
     in_romm: usize,
+    /// How many it uploaded.
+    uploaded: usize,
 }
 
 impl Backup<'_> {
-    /// Backs up those of `files` RomM doesn't have. Without `everything`, returns how many were left
-    /// out because their game isn't in the manifest.
+    /// Backs up those of `files` RomM doesn't have. Without `everything`, returns the games whose
+    /// Memories were left out because the manifest doesn't have them, by name, with how many each
+    /// has.
     fn run(
         &mut self,
         files: Vec<MemoryFile>,
         manifest: &Manifest,
         everything: bool,
         pocket_sync: &mut impl PocketSync,
-    ) -> Result<usize, Stop> {
+    ) -> Result<BTreeMap<String, usize>, Stop> {
         let on_pocket = ManifestGames::new(manifest);
         let is_on_card = |state: &State| files.iter().any(|file| file.name == state.file_name);
         // Otherwise no Memory needs its bytes compared, which means reading it whole.
@@ -205,14 +245,15 @@ impl Backup<'_> {
                 .fill(Key::LookingForGames, &[("count", &count)]);
             pocket_sync.log(&line);
         }
-        let mut left_out = 0;
+        let mut left_out = BTreeMap::new();
         let mut systems = None;
         for ((game_file, platforms), memories) in others {
             let count = memories.len();
             if on_pocket.fit(&game_file, platforms.as_deref()) == Fit::Several {
                 self.log_left(Key::MemoriesFitSeveral, &game_file, count, pocket_sync);
             } else if !everything {
-                left_out += count;
+                let game = without_extension(&game_file).to_string();
+                *left_out.entry(game).or_default() += count;
             } else {
                 let platforms = platforms.as_deref();
                 match self.find_in_romm(&game_file, platforms, &mut systems, pocket_sync) {
@@ -378,6 +419,7 @@ impl Backup<'_> {
                 }
             }
         }
+        self.uploaded += done;
         end_line(strings, done == memories.len(), pocket_sync);
         for line in &failed {
             pocket_sync.log(line);
@@ -621,6 +663,7 @@ mod tests {
             setting,
             pocket_sync,
         )
+        .map(drop)
     }
 
     /// What was sent to RomM, as each request's method and path, without its query.
@@ -644,17 +687,20 @@ mod tests {
         );
     }
 
-    /// Checks that the log says `count` Memories were left out, and which setting did it.
-    fn assert_left_out(pocket_sync: &FakePocketSync, count: &str) {
-        let line = format!(
-            "⏭️ Memories of games RomM Sync didn't copy aren't backed up ({count}), as set in \
-             Settings (Memories: synced games backed up)."
+    /// Checks that the log says `count` Memories were left out, of `games`, each with how many it
+    /// has, and how to include them.
+    fn assert_left_out(pocket_sync: &FakePocketSync, count: usize, games: &[&str]) {
+        let mut expected = vec![format!(
+            "⏭️ Memories skipped: {count}. RomM Sync didn't copy these games to this Pocket:"
+        )];
+        expected.extend(games.iter().map(|game| format!("    {game}")));
+        expected.push(
+            "To include them, add the games to RomM if they aren't there, and choose \"Back up \
+             everything\" in Settings."
+                .to_string(),
         );
-        assert!(
-            pocket_sync.lines.contains(&line),
-            "{:#?}",
-            pocket_sync.lines
-        );
+        let log = pocket_sync.lines.join("\n");
+        assert!(log.contains(&expected.join("\n")), "{log}");
     }
 
     const FUSION: (&str, &str) = ("game", "Metroid Fusion");
@@ -762,7 +808,7 @@ mod tests {
         let root = card_with("Kirby (USA).gba", &[FIRST, SECOND]);
         let mut romm = romm_finding(&json!([kirby(202)]));
         assert_eq!(backed_up(&root, SYNCED, &mut romm), Ok(()));
-        assert_left_out(&romm, "2");
+        assert_left_out(&romm, 2, &["Kirby (USA): 2"]);
         assert_eq!(sent(&romm), ["GET /api/states"]);
 
         let mut romm = romm_finding(&json!([kirby(202)]));
@@ -918,12 +964,26 @@ mod tests {
     }
 
     #[test]
+    fn the_games_left_out_are_listed_by_name_with_how_many_memories_each_has() {
+        let root = card_with("Kirby (USA).gba", &[FIRST, SECOND]);
+        let folder = root.path().join("Memories/Save States").join(CORE);
+        let (name, game_file) = (
+            "20230901_120000_USR_00000000_Doom (USA).sta",
+            "Doom (USA).gba",
+        );
+        fs::write(folder.join(name), contents(game_file, name)).unwrap();
+        let mut romm = romm(&[]);
+        assert_eq!(backed_up(&root, SYNCED, &mut romm), Ok(()));
+        assert_left_out(&romm, 3, &["Doom (USA): 1", "Kirby (USA): 2"]);
+    }
+
+    #[test]
     fn a_renamed_memory_of_another_game_isnt_left_out() {
         let root = card_with("Kirby (USA).gba", &[FIRST, SECOND]);
         let md5 = hash::md5(&contents("Kirby (USA).gba", SECOND));
         let mut romm = romm(&[test_state_json(2, "renamed.sta", &md5)]);
         assert_eq!(backed_up(&root, SYNCED, &mut romm), Ok(()));
-        assert_left_out(&romm, "1");
+        assert_left_out(&romm, 1, &["Kirby (USA): 1"]);
     }
 
     #[test]

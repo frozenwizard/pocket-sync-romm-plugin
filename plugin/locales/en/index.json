@@ -117,6 +117,37 @@
       "now_everything": "everything backed up"
     }
   },
+  "headings": {
+    "line": "──────── {title} ────────",
+    "section": "──── {title} ────",
+    "starting_sync": "==================================\n──────── Starting Sync  ────────\n==================================",
+    "sync_complete": "===================================\n──────── Sync Complete ────────\n===================================",
+    "starting_repair": "===================================\n──────── Starting Repair ────────\n===================================",
+    "repair_complete": "=====================================\n────────  Repair Complete  ────────\n=====================================",
+    "unpairing": "================================\n──────── Unpairing  ────────\n================================",
+    "unpair_complete": "=====================================\n────────  Unpair Complete  ────────\n=====================================",
+    "summary": "Summary"
+  },
+  "sections": {
+    "checking_games": "Checking games",
+    "checking_bios": "Checking BIOS files",
+    "syncing_saves": "Syncing saves",
+    "backing_up_memories": "Backing up Memories",
+    "cleaning_up": "Cleaning up",
+    "removing_games": "Removing games",
+    "renaming_games": "Renaming games",
+    "recording_files": "Recording files already on the Pocket",
+    "copying_bios": "Copying BIOS files",
+    "copying_games": "Copying games"
+  },
+  "summary": {
+    "games": "Games:\nAdded\tUpdated\tUnchanged\tRemoved  \tPlatform",
+    "platform": "{added}\t\t{updated}\t\t{unchanged}\t\t\t{removed}\t\t\t{platform}",
+    "total": "Total",
+    "bios": "BIOS files:\n    Copied: {copied}\n    Already on the Pocket: {on_pocket}\n    Not copied: {not_copied}",
+    "saves": "Save Upload Results:\n    Uploaded to RomM: {uploaded}\n    Copied from RomM: {downloaded}\n    Deleted from the Pocket: {deleted}\n    Conflicts left: {conflicts}\n    Couldn't be synced: {not_synced}",
+    "memories": "Memories:\n    Backed up to RomM: {uploaded}\n    Already in RomM: {in_romm}\n    Not backed up: {not_backed_up}"
+  },
   "log": {
     "setting_saved": "✅ {setting}: now {state}.",
     "setting_not_saved": "❌ Couldn't save the setting to romm-sync/server.json on the card: {reason}",
@@ -301,7 +332,7 @@
     "no_neo_geo_zip": "⚠️ RomM has no copy the core takes of these Neo Geo BIOS files: {paths}. Upload MAME's neogeo.zip, which holds them, to the firmware of RomM's {system} system to have them copied.",
     "not_in_neo_geo_zip": "⚠️ BIOS file {path} wasn't copied: {file} on RomM's {system} system doesn't hold the version the Neo Geo core takes. Upload a newer neogeo.zip from MAME there to have it copied.",
     "bios_copied": "BIOS files copied: {copied} of {total}",
-    "reading_states": "Reading the save states RomM has on {host}, to back up this Pocket's Memories (Memories: {count})…",
+    "reading_states": "Checking {host} for Memories already backed up (on this Pocket: {count})…",
     "states_unread": "❌ Couldn't read the save states RomM has. {reason} No Memories were backed up.",
     "memories_not_allowed": "⏭️ Backing up Memories is off: it needs {permissions}.",
     "memories_unlisted": "❌ Couldn't read {path} on the card: {reason}. Any Memories there weren't backed up.",
@@ -316,7 +347,8 @@
     "memory_not_uploaded": "❌ Couldn't back up {path}. {reason}",
     "memories_partly_backed_up": "⚠️ {done} of {game}'s {count} Memories were backed up.",
     "memories_not_labelled": "⚠️ {game}: {count} of the Memories backed up don't have the {label} label in RomM. {reason}",
-    "memories_left_out": "⏭️ Memories of games RomM Sync didn't copy aren't backed up ({count}), as set in Settings ({setting}: {state}).",
+    "memories_left_out_game": "    {game}: {count}",
+    "memories_left_out": "⏭️ Memories skipped: {count}. RomM Sync didn't copy these games to this Pocket:\n{games}\nTo include them, add the games to RomM if they aren't there, and choose \"{everything}\" in Settings.",
     "memories_in_romm": "Memories already in RomM: {count}",
     "reading_saves": "Reading the saves RomM has for this Pocket's games on {host} (games: {count})…",
     "saves_unread": "❌ Couldn't read the saves RomM has for this Pocket's games. {reason} No saves were synced.",
@@ -352,8 +384,7 @@
     "save_gone_from_romm": "⏭️ {game}'s save isn't synced: RomM no longer has the save it listed. The next sync tries again.",
     "save_not_synced": "❌ Couldn't sync {game}'s save: {reason}",
     "save_not_backed_up": "❌ Couldn't back up {game}'s save on this computer: {reason}. It's left as it is on the Pocket.",
-    "save_not_recorded": "❌ Couldn't save romm-sync/manifest.json on the card: {reason}. It doesn't record the save just synced, no more saves are synced in this sync, and the next sync records it.",
-    "saves_synced": "Saves uploaded to RomM: {uploaded}, copied from RomM: {downloaded}, deleted from the Pocket: {deleted}, save conflicts: {conflicts}, couldn't be synced: {not_synced} (games: {count})"
+    "save_not_recorded": "❌ Couldn't save romm-sync/manifest.json on the card: {reason}. It doesn't record the save just synced, no more saves are synced in this sync, and the next sync records it."
   },
   "save_conflict": {
     "query": "{game}'s save changed on the Pocket and in RomM since the last sync.\nPocket: {pocket}\nRomM: {romm}\nThe copy you don't choose is kept too: in RomM, or backed up on this computer.",
