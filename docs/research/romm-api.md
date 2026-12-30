@@ -1,13 +1,13 @@
 # RomM API
 
-**Status:** research notes, 2026-11-19; physical, missing and renamed games and empty hashes added 2026-11-28; firmware added 2026-12-06; [save channels and snapshots](#save-channels-and-snapshots) added 2026-12-15, read from RomM 5.5.2 (tag `5.5.2`), with save fields, pruned parents and how a channel follows its file read from the same tag on 2026-12-20; checked against the same tag and corrected on 2026-12-28 (paging, permissions, file categories, zips in folders, renames, `is_verified`). Read from RomM's source (`rommapp/romm` at `c9d06c8`, 2026-11-19) and RomP's client (`RompEmu/RomP` at `1f16682`, 2026-11-15). Nothing here was called against a live server. Covers every endpoint RomP calls and every endpoint [Architecture.md §8](../Architecture.md#8-romm-api-used) plans for the plugin. RomM 5.5.2 has 302 routes, so something this note leaves out may still exist: 293 are in its OpenAPI spec. The other nine aren't: they're the WebDAV routes RetroArch syncs with, under `/api/sync/retroarch` (`endpoints/sync/retroarch.py`).
+**Status:** research notes, 2026-11-19; physical, missing and renamed games and empty hashes added 2026-11-28; firmware added 2026-12-06; [save channels and snapshots](#save-channels-and-snapshots) added 2026-12-15, read from RomM 5.5.2 (tag `5.5.2`), with save fields, pruned parents and how a channel follows its file read from the same tag on 2026-12-20; [memory cards](#memory-cards) added 2026-12-30 from the same tag; checked against the same tag and corrected on 2026-12-28 (paging, permissions, file categories, zips in folders, renames, `is_verified`). Read from RomM's source (`rommapp/romm` at `c9d06c8`, 2026-11-19) and RomP's client (`RompEmu/RomP` at `1f16682`, 2026-11-15). Nothing here was called against a live server. Covers every endpoint RomP calls and every endpoint [Architecture.md §8](../Architecture.md#8-romm-api-used) plans for the plugin. RomM 5.5.2 has 302 routes, so something this note leaves out may still exist: 293 are in its OpenAPI spec. The other nine aren't: they're the WebDAV routes RetroArch syncs with, under `/api/sync/retroarch` (`endpoints/sync/retroarch.py`).
 
 ## Summary
 
 - **OpenAPI:** yes. Every RomM server serves its spec at `/openapi.json`, with Swagger UI at `/api/docs` and ReDoc at `/api/redoc`. RomP doesn't use it; its client is written by hand.
 - **Auth:** a bearer client token (`rmm_…`) from device pairing. Each endpoint needs one or more permissions (scopes).
 - **Shapes:** JSON in and out, except uploads (multipart, with the metadata in the query string, not the form) and file content (raw bytes).
-- **RomP** calls 46 routes plus one Socket.IO channel (counted 2026-11-19, before RomM 5.5). The plugin needs 24 routes: 20 in v1 and 4 more for M6. RomP calls 21 of them.
+- **RomP** calls 46 routes plus one Socket.IO channel (counted 2026-11-19, before RomM 5.5). The plugin needs 32 routes: 28 in v1 and 4 more for M6. RomP calls 24 of them.
 - **Saves changed in 5.5:** RomM 5.5.0 (2026-12-06) keeps saves in channels of snapshots, one channel per playthrough of one game file, written with `POST /api/snapshots`. A push that lost a race is kept as a branch and answered with `409`. The 5.4 slot routes still work and file into channels ([Save channels and snapshots](#save-channels-and-snapshots)).
 - **What clients get wrong:** `/api/roms` returns heavy extras unless told not to; `updated_after` is strict and its `+00:00` must be escaped; collections take multipart forms and `PUT` replaces the whole membership; save calls with a `device_id` need `devices.*` as well as `assets.*`; a hash RomM didn't compute is `""`; physical and missing games come back in game lists. Details in [Gotchas](#gotchas).
 
@@ -97,12 +97,26 @@ RomM is a FastAPI app (`backend/main.py:118-124`) that keeps FastAPI's default s
 | `POST /api/saves` | `assets.write` + `devices.write` | ✓ | |
 | `GET /api/saves/{id}/content` | `assets.read` + `devices.read` | ✓ | see below |
 | `POST /api/saves/{id}/downloaded` | `devices.write` | ✓ | |
-| `GET /api/states` | `assets.read` | ✓ | |
-| `POST /api/states` | `assets.write` | ✓ | |
-| `GET /api/states/{id}/content` | `assets.read` | ✓ | |
+| `GET /api/states` | `assets.read` | ✓ | ✓ |
+| `POST /api/states` | `assets.write` | ✓ | ✓ |
+| `GET /api/states/{id}/content` | `assets.read` | ✓ | ✓ |
+| `PUT /api/states/{id}/labels` | `assets.write` | | ✓ |
 | `POST /api/states/delete` | `assets.write` | ✓ | |
 | `POST /api/screenshots` | `assets.write` | ✓ | |
 | `GET /api/screenshots/{id}/content` | `assets.read` | ✓ | |
+
+### Memory cards (RomM 5.3)
+
+| Call | Permission | RomP | Plugin |
+|---|---|---|---|
+| `GET /api/memory-cards` | `assets.read` | | ✓ |
+| `POST /api/memory-cards` | `assets.write` | | ✓ |
+| `GET /api/memory-cards/{id}/versions` | `assets.read` | | ✓ |
+| `POST /api/memory-cards/{id}/versions` | `assets.write` | | ✓ |
+| `GET /api/memory-cards/{id}/content` | `assets.read` | | |
+| `GET /api/memory-cards/versions/{id}/content` | `assets.read` | | |
+| `PUT /api/memory-cards/{id}`, `PUT /api/memory-cards/{id}/visibility` | `assets.write` | | |
+| `POST /api/memory-cards/delete` | `assets.write` | | |
 
 ### Save channels and snapshots (RomM 5.5)
 
@@ -562,6 +576,22 @@ Answers (`endpoints/snapshots.py:638-660, 778-797`; `handler/snapshots/write.py:
 - **A lost file stays marked.** When RomM notes that a state's file is gone (`missing_from_fs`, which only its RetroArch sync does), uploading the state again stores the file but doesn't clear the mark (`store_state_file`, 5.5.2). `GET /api/states/{id}/content` tells whether the file is there: `404` when it isn't.
 - **`POST /api/screenshots?rom_id=7`**, multipart `screenshotFile` (RomP sends `image/png`) → `ScreenshotSchema`.
 - **`GET /api/screenshots/{id}/content`** → bytes.
+
+### Memory cards
+
+RomM's saves for the emulators it streams, which belong to a user rather than a game. The plugin keeps system saves in them ([system-saves.md](system-saves.md)). Read from RomM 5.5.2. On `master` on 2026-12-30 the calls the plugin makes work the same.
+
+- **`GET /api/memory-cards?emulator=…`** → the user's own `MemoryCardSchema`s, the last uploaded to first: `id`, `user_id`, `emulator`, `platform_id`, `name`, `slot`, `is_public`, `created_at`, `updated_at`. Those on a system hidden from the user are left out.
+- **`POST /api/memory-cards`**, JSON `{"name": "…", "emulator": "…", "platform_id": 4, "is_public": false}` → `MemoryCardSchema`, with no version yet.
+  - `name` up to 255 characters, and not unique. `emulator` up to 50, matching `^[A-Za-z0-9][A-Za-z0-9 ._-]*$`, or `400`.
+  - `platform_id` may be left out. `404` when the user can't see that system.
+- **`GET /api/memory-cards/{id}/versions`** → its versions, newest first: `id`, `memory_card_id`, `file_name`, `file_size_bytes`, `content_hash` (may be `null`), `download_path`, `missing_from_fs`, `created_at`, `updated_at`. Listing them checks that each file is still there.
+- **`POST /api/memory-cards/{id}/versions`**, multipart `cardFile`, a zip of up to 256 MiB, unpacked too → the new version. Not a zip, or one with a path outside its folder or a symlink, gets `400`; too big, `413`.
+  - It's always the newest version, even when it's the same as an older one. Nothing deletes old versions, and there's no conflict check.
+- **`content_hash`** is over what the zip holds, not the zip: the MD5 of a `<name>:<MD5 in hex>` line for each file, sorted by name and joined by `\n` (`hash_zip_contents`, `backend/handler/filesystem/assets_handler.py`). So it can be worked out from the files, however they're compressed.
+- **`GET /api/memory-cards/{id}/content`** → the newest version's zip, `404` when there's none. `GET /api/memory-cards/versions/{id}/content` → an older one.
+- **`PUT /api/memory-cards/{id}`** renames, `PUT …/visibility` makes it public or private. The emulator and system can't be changed.
+- **`POST /api/memory-cards/delete`**, JSON `{"cards": [3]}`. One version can't be deleted on its own.
 
 ### Play tracking
 

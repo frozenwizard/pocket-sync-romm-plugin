@@ -102,6 +102,14 @@ _Avoid_: srm, save state (save states are Memories)
 A save state made on the Pocket, in its `Memories` folder. A core's Memory belongs to that core, and only it can load it. RomM calls its copy a state.
 _Avoid_: save, snapshot, memory card (a Neo Geo save, and something else in RomM)
 
+**System save**:
+A save file every game of a system shares on the Pocket, such as Game.com's `gamecom.sav` or Neo Geo's `backup.bak`. One core writes it, and it belongs to one Pocket. The plugin only backs it up.
+_Avoid_: shared save (carrying a game on with RomM's other clients), backup RAM, memory card
+
+**RomM memory card**:
+RomM's store for saves that belong to a user rather than to a game: a name, an emulator and versions, each a zip. The plugin backs a core's system saves up to one. Always named in full.
+_Avoid_: memory card on its own (also a Neo Geo game's save), card (the SD card)
+
 **Pocket channel**:
 The RomM save channel that holds one game's saves from one Pocket and nothing else: on the RomM file the plugin copied, labelled after the Pocket's ID. A game whose RomM file changes gets a new one.
 _Avoid_: Pocket slot, slot, autosave, save channel (unqualified)
