@@ -307,7 +307,7 @@
     "shared_record_dropped": "⚠️ romm-sync/manifest.json records both {kept} and {game} at {path}. Repair keeps {kept}'s record and drops {game}'s.",
     "adopted": "✅ {game}: {path} is identical to RomM's file, so it's recorded as RomM Sync's without copying it again.",
     "adopted_replacing": "✅ {game}: {path} is identical to RomM's file for it, copied by a sync that stopped before it finished, so it's recorded without copying it again, and its old file, {old}, is removed.",
-    "no_hash": "⏭️ {game}: skipped, something RomM Sync didn't put there is already at {path}, and RomM has no hash of the file it would put there to show they're the same, so RomM Sync never records it.",
+    "no_hash": "⏭️ {game}: skipped, something RomM Sync didn't put there is already at {path}, and RomM gives no hash that shows it's the same file, so RomM Sync never records it.",
     "not_read_back": "❌ {game}: {path} can't be read back from the card to check it: {reason}. The game is left as it is.",
     "repairing": "{game}: {path} isn't the file RomM Sync copied there, so RomM's file is copied over it…",
     "bios_adopted": "✅ BIOS file {path} is identical to RomM's {file}, so it's recorded as RomM Sync's without copying it again.",

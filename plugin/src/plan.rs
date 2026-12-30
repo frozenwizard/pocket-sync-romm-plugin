@@ -50,9 +50,9 @@ pub enum Plan {
     /// Repair: copy RomM's file over the managed file at this path, keeping its name: the file
     /// isn't the one the plugin wrote, nor RomM's.
     Damaged(AssetPath),
-    /// Repair: skip it, something the plugin didn't put there is at its path, and RomM has no hash
-    /// for the file it would put there, so the two can't be shown to be the same (Architecture
-    /// §19, question 7).
+    /// Repair: skip it, something the plugin didn't put there is at its path, and RomM gives no
+    /// hash known to be that of the file it would put there, so the two can't be shown to be the
+    /// same (Architecture §19, question 7).
     NoHash,
     /// Repair: leave it as it is, the file at this path can't be read back to check it.
     NotReadBack(String, FileError),
@@ -90,8 +90,8 @@ pub enum SetPlan {
     SamePath(u64),
     /// Leave it: the manifest records one of its files at this path, outside `Assets/`.
     NotInAssets(String),
-    /// Repair: skip it, something is at this path, one of its files', and RomM has no hash to show
-    /// it's the same file.
+    /// Repair: skip it, something is at this path, one of its files', and RomM gives no hash to
+    /// show it's the same file.
     NoHash(String),
     /// Repair: leave it as it is, its file at this path can't be read back to check it.
     NotReadBack(String, FileError),
@@ -275,7 +275,7 @@ fn read_back(file: &FileRecord, choice: &Choice, card: &impl OnCard) -> Option<P
 }
 
 /// Repair, finding something the manifest doesn't record at `choice`'s path: whether it's the file
-/// RomM's would make, to adopt. One RomM has no hash for is never adopted.
+/// RomM's would make, to adopt. One RomM gives no hash known to be its is never adopted.
 fn adopt(choice: &Choice, card: &impl OnCard) -> Plan {
     let Some(romms) = choice.fingerprint() else {
         return Plan::NoHash;
@@ -302,7 +302,7 @@ fn changes(
     };
     let romm = &choice.file;
     let same_hash = same_hash(romm, file);
-    let changed = changed(romm, file);
+    let changed = changed(choice, file);
     let renamed = romm.name != file.romm_file_name;
     let moves = moves(choice, &file.path);
     enum Change {
@@ -360,10 +360,15 @@ fn same_hash(romm: &RommFile, file: &FileRecord) -> Option<bool> {
     Some(same_md5(now, then))
 }
 
-/// Whether RomM's file `romm` changed since `file` was copied from it: its hash, or its size when
-/// there's no hash to compare.
-fn changed(romm: &RommFile, file: &FileRecord) -> bool {
-    same_hash(romm, file).map_or(romm.size != file.romm_file_size, |same| !same)
+/// Whether RomM's file for `choice` changed since `file` was copied from it: its hash, or its size
+/// when there's no hash to compare, or the hash may miss a change.
+fn changed(choice: &Choice, file: &FileRecord) -> bool {
+    let resized = choice.file.size != file.romm_file_size;
+    match same_hash(&choice.file, file) {
+        Some(true) => resized && choice.hash_may_miss_a_change(),
+        Some(false) => true,
+        None => resized,
+    }
 }
 
 /// Whether RomM's file for `choice`, one of a Neo Geo game's, isn't the one the plugin wrote as
@@ -372,7 +377,7 @@ fn changed(romm: &RommFile, file: &FileRecord) -> bool {
 pub fn set_file_changed(choice: &Choice, own: &FileRecord) -> bool {
     match choice.fingerprint() {
         Some(romms) => romms.size != own.size || !same_md5(&romms.md5, &own.md5),
-        None => changed(&choice.file, own),
+        None => changed(choice, own),
     }
 }
 
@@ -389,9 +394,9 @@ fn moves(choice: &Choice, recorded: &str) -> bool {
 }
 
 /// Where `choice` renames its game, on the card at `recorded`, to. A zip RomM didn't list can still
-/// have hashes, over its bytes, so it can be renamed; its choice has the platform's first extension
-/// until a download shows the file inside, which isn't downloaded for a rename, so the file keeps
-/// the extension it has.
+/// have a hash, if only of the biggest file inside, so it can be renamed; its choice has the
+/// platform's first extension until a download shows the file inside, which isn't downloaded for a
+/// rename, so the file keeps the extension it has.
 fn renamed_to(choice: &Choice, recorded: &str) -> String {
     match (&choice.unpack, extension(recorded)) {
         (Unpack::UnlistedByExtension { stem, .. }, Some(extension)) => {
@@ -870,7 +875,7 @@ mod tests {
     #[test]
     fn a_game_from_a_zip_romm_didnt_list_keeps_its_extension_when_renamed() {
         let manifest = hashed_tetris();
-        // RomM hashed the zip as it is, since it can't look inside, and the file inside is a `.gb`.
+        // RomM hashed the zip without listing what's in it, and the file inside is a `.gb`.
         let mut renamed = test_choice("Tetris (World) (Rev 1).zip", 32768, Some(MD5.into()));
         renamed.path = "Assets/gb/common/Tetris (World) (Rev 1).gbc".into();
         renamed.unpack = Unpack::UnlistedByExtension {
@@ -883,6 +888,48 @@ mod tests {
             to: at(RENAMED),
         };
         assert_eq!(plan_on_pocket(&renamed, &manifest), rename);
+    }
+
+    #[test]
+    fn a_zip_romm_didnt_list_changed_when_its_size_did_whatever_its_hash() {
+        // RomM's hash for a zip in a game's own folder covers only the biggest file inside.
+        let mut manifest = hashed_tetris();
+        let record = &mut manifest.game_mut(12).unwrap().files[0];
+        record.romm_file_name = "Tetris.zip".into();
+        let record = record.clone();
+        let zip = |name: &str, size, unpack: &Unpack| Choice {
+            path: PATH.into(),
+            unpack: unpack.clone(),
+            ..test_choice(name, size, Some(MD5.into()))
+        };
+        let look_inside = Unpack::UnlistedByExtension {
+            extensions: vec!["gb".into()],
+            stem: "Assets/gb/common/Tetris (World)".into(),
+            region_order: Vec::new(),
+        };
+        // Copied as it is, by a core that takes zips, or looked inside.
+        for unpack in [Unpack::No, look_inside] {
+            let plan = |name, size| plan_on_pocket(&zip(name, size, &unpack), &manifest);
+            assert_eq!(plan("Tetris.zip", 32768), Plan::OnPocket);
+            assert_eq!(plan("Tetris.zip", 40000), Plan::Update(at(PATH)));
+            // Renamed too, it isn't the same file under another name.
+            assert_eq!(plan("Tetris v2.zip", 40000), Plan::Update(at(PATH)));
+        }
+        // A Neo Geo game's files, too.
+        let named = Unpack::UnlistedNamed("prom".into());
+        assert!(!set_file_changed(
+            &zip("Tetris.zip", 32768, &named),
+            &record
+        ));
+        assert!(set_file_changed(&zip("Tetris.zip", 40000, &named), &record));
+        // RomM's hash for a zip it listed covers every file inside.
+        let listed = Unpack::Listed(ArchiveMember {
+            name: "Tetris (World).gb".into(),
+            size: 32768,
+            md5_hash: None,
+        });
+        let repacked = zip("Tetris.zip", 40000, &listed);
+        assert_eq!(plan_on_pocket(&repacked, &manifest), Plan::OnPocket);
     }
 
     #[test]
