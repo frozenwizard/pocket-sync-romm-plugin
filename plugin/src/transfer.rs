@@ -14,7 +14,7 @@ use zip::result::ZipError;
 
 use crate::card::{self, AssetPath, BiosFile, Card, FileError, IoProblem};
 use crate::choose::{self, Choice, RommFile, Unpack};
-use crate::hash::{Fingerprint, Fingerprinter, same_md5};
+use crate::hash::{self, Fingerprint, Fingerprinter, same_md5};
 use crate::manifest::{BiosRecord, FileRecord, GameRecord, Source};
 use crate::pocket_sync::PocketSync;
 use crate::romm::{
@@ -127,20 +127,25 @@ pub struct Destination<'a> {
 }
 
 /// Copies `game`, chosen as `choice`, onto the Pocket as `destination` says, and returns its record
-/// for the manifest. It's downloaded, checked and unzipped in `host/tmp/<game ID>/`, which is
+/// for the manifest. `recorded` is its record until now, `None` for a game that isn't on the Pocket
+/// yet. It's downloaded, checked and unzipped in `host/tmp/<game ID>/`, which is
 /// deleted once it's copied or fails. Nothing is written to the card until the file is checked.
 pub fn copy_game(
     pocket_sync: &mut impl PocketSync,
     copier: &Copier,
     game: &Game,
     choice: &Choice,
+    recorded: Option<&GameRecord>,
     destination: &Destination,
 ) -> Result<GameRecord, CopyError> {
     let file = &choice.file;
     let staged = stage(copier, &game.id.to_string())?;
     let downloaded = staged.path(DOWNLOADED);
     let checked = download_file(pocket_sync, copier, game, file, &downloaded)?;
-    let (from, checked, path) = unpack(choice, downloaded, checked, staged.path(UNZIPPED))?;
+    let own = recorded.and_then(GameRecord::file);
+    let own = own.map(FileRecord::fingerprint);
+    let unzipped = staged.path(UNZIPPED);
+    let (from, checked, path) = unpack(choice, own.as_ref(), downloaded, checked, unzipped)?;
     let path = place(copier.card, &from, checked.size, destination.over, &path)?;
     let record = file_record(file, path, checked, choice.source());
     Ok(GameRecord::new(
@@ -167,9 +172,10 @@ fn download_file(
 
 /// The file `choice` puts on the card, out of its RomM file, at `downloaded` with fingerprint
 /// `checked`: where it is, unzipped to `unzipped` when that's a zip, its fingerprint, and its path
-/// on the card.
+/// on the card. `own` is the fingerprint of the file the Pocket has for the game, if it has one.
 fn unpack(
     choice: &Choice,
+    own: Option<&Fingerprint>,
     downloaded: PathBuf,
     checked: Fingerprint,
     unzipped: PathBuf,
@@ -191,7 +197,7 @@ fn unpack(
             region_order,
         } => {
             let (extension, checked) =
-                unzip_unlisted(&downloaded, extensions, region_order, &unzipped)?;
+                unzip_unlisted(&downloaded, extensions, region_order, own, &unzipped)?;
             // The plan checked the path only with the platform's first extension. Writing never
             // replaces what's at the one it holds.
             (unzipped, checked, format!("{stem}.{extension}"))
@@ -247,7 +253,8 @@ pub fn copy_set(
             }
         };
         let unzipped = staged.path(&format!("{UNZIPPED}-{index}"));
-        let (from, fingerprint, _) = unpack(choice, downloaded, fingerprint, unzipped)?;
+        // A Neo Geo game's files are taken out by name, so none has to be told from another.
+        let (from, fingerprint, _) = unpack(choice, None, downloaded, fingerprint, unzipped)?;
         checked.push((choice, from, fingerprint));
     }
     let set_record = |files| {
@@ -705,11 +712,14 @@ fn unzip_named(zip: &Path, name: &str, to: &Path) -> Result<Fingerprint, CopyErr
 
 /// Unzips the one file in the zip at `zip`, which RomM didn't list, with one of `extensions`, a
 /// platform's, to `to`, beside it. Returns its extension as `extensions` spells it, and its
-/// fingerprint; the zip's own CRC checks it. Of several, RomM's `region_order` picks one.
+/// fingerprint; the zip's own CRC checks it. Of several, it's the one with fingerprint `own`, the
+/// file the Pocket has for the game, so its save stays with the same game. Without that one, RomM's
+/// `region_order` picks.
 fn unzip_unlisted(
     zip: &Path,
     extensions: &[String],
     region_order: &[String],
+    own: Option<&Fingerprint>,
     to: &Path,
 ) -> Result<(String, Fingerprint), CopyError> {
     let mut archive = open_zip(zip)?;
@@ -723,10 +733,15 @@ fn unzip_unlisted(
         0 => return Err(GameError::NoFileInZip(extensions.to_vec()).into()),
         1 => 0,
         _ => {
+            let kept = own.and_then(|own| {
+                candidates
+                    .iter()
+                    .position(|(index, ..)| is_file(&mut archive, *index, own))
+            });
             let names = candidates
                 .iter()
                 .map(|(_, name, _)| choose::base_name(name));
-            match choose::by_region(names, region_order) {
+            match kept.or_else(|| choose::by_region(names, region_order)) {
                 Some(chosen) => chosen,
                 None => {
                     let names = candidates.into_iter().map(|(_, name, _)| name);
@@ -741,6 +756,19 @@ fn unzip_unlisted(
         .map_err(|_| GameError::ZipUnreadable)?;
     let unzipped = unzip_to(&mut file, to)?;
     Ok((extension, unzipped))
+}
+
+/// Whether the file at `index` in `archive` has `fingerprint`. It's read only when it has its size.
+/// One that can't be read hasn't.
+fn is_file(
+    archive: &mut ZipArchive<BufReader<File>>,
+    index: usize,
+    fingerprint: &Fingerprint,
+) -> bool {
+    archive.by_index(index).is_ok_and(|file| {
+        file.size() == fingerprint.size
+            && hash::md5_of(file).is_ok_and(|md5| same_md5(&md5, &fingerprint.md5))
+    })
 }
 
 /// Unzips `file`, from a zip, to `to`, `UNZIP_SIZE` at a time, and returns its fingerprint. The zip
@@ -922,6 +950,7 @@ mod tests {
             &copying.copier(),
             &tetris(),
             choice,
+            None,
             &Destination {
                 over: None,
                 platform: "gb",
@@ -1075,6 +1104,50 @@ mod tests {
     }
 
     #[test]
+    fn a_game_copied_again_from_an_unlisted_zip_stays_the_file_the_pocket_has() {
+        let (copied, _) = copy(&plain(None), TETRIS, GAME);
+        let recorded = copied.unwrap();
+        let copy_again = |files: &[(&str, &[u8])]| {
+            let zip = test_zip(files);
+            let root = card::test_card();
+            let copying = Copying::onto(&root);
+            let mut pocket_sync = FakePocketSync::default();
+            pocket_sync.respond("GET", ZIPPED, 206, &zip);
+            let destination = Destination {
+                over: None,
+                platform: "gb",
+                added_at: &recorded.added_at,
+            };
+            copy_game(
+                &mut pocket_sync,
+                &copying.copier(),
+                &tetris(),
+                &unlisted(&zip, &["gb"]),
+                Some(&recorded),
+                &destination,
+            )
+            .map(|_| String::from_utf8(game_on_card(&root).unwrap()).unwrap())
+        };
+        let kept = Ok("a Game Boy game".to_string());
+        // Whatever RomM's region order wants more, or can't tell apart, at the same size too.
+        let europe = ("Tetris (Europe).gb", GAME);
+        assert_eq!(
+            copy_again(&[("Tetris (USA).gb", b"the USA's game!"), europe]),
+            kept
+        );
+        assert_eq!(
+            copy_again(&[("Tetris hack.gb", b"a hack"), ("Tetris.gb", GAME)]),
+            kept
+        );
+        // Once it's gone from the zip, the region order picks again.
+        let fixed = [
+            ("Tetris (Europe).gb", &b"fixed"[..]),
+            ("Tetris (Japan).gb", b"Japan's"),
+        ];
+        assert_eq!(copy_again(&fixed), Ok("fixed".into()));
+    }
+
+    #[test]
     fn an_unlisted_zip_without_a_file_the_platform_takes_is_skipped() {
         let zip = zip_of(&["readme.txt"]);
         let (copied, _) = copy(&unlisted(&zip, &["gb"]), ZIPPED, &zip);
@@ -1124,6 +1197,7 @@ mod tests {
             &copying.copier(),
             &tetris(),
             &choice,
+            None,
             &destination,
         )
         .unwrap();
@@ -1536,7 +1610,14 @@ mod tests {
         };
         let choice = plain(None);
         let copier = copying.copier();
-        let copied = copy_game(&mut pocket_sync, &copier, &tetris(), &choice, &destination);
+        let copied = copy_game(
+            &mut pocket_sync,
+            &copier,
+            &tetris(),
+            &choice,
+            None,
+            &destination,
+        );
         assert!(
             matches!(copied, Err(CopyError::Stop(Stop::Staging(_)))),
             "{copied:?}"
