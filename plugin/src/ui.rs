@@ -6,7 +6,7 @@ mod strings;
 use extism_pdk::{FromBytes, Json, ToBytes};
 pub use problems::{backup_problem, file_error, staging_problem};
 
-use crate::card::Setting;
+use crate::card::{MemoriesSetting, Setting};
 use crate::removal::OnPocket;
 use serde::{Deserialize, Serialize};
 pub use strings::{Key, Strings};
@@ -68,6 +68,7 @@ pub const GAMES_WITHOUT_CORE: &str = "games-without-core";
 pub const UNLISTED_ZIPS: &str = "unlisted-zips";
 pub const BIOS_FILES: &str = "bios-files";
 pub const SAVES: &str = "saves";
+pub const MEMORIES: &str = "memories";
 pub const COLLECTION: &str = "collection";
 pub const CONFIRM_SYNC: &str = "confirm-sync";
 pub const REPAIR: &str = "repair";
@@ -720,7 +721,7 @@ pub fn server_settings(
 /// A question in Settings with settings' buttons, and only buttons.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SettingsList {
-    /// BIOS files and Saves, and Games for the game settings.
+    /// BIOS files, Saves and Memories, and Games for the game settings.
     SyncSettings,
     /// The settings about which games are copied.
     Games,
@@ -746,6 +747,8 @@ pub enum ListChoice {
     Games,
     /// Asks for this setting's value.
     Change(Setting),
+    /// Asks whose Memories to back up, on Sync settings.
+    Memories,
     Back,
 }
 
@@ -755,13 +758,14 @@ impl ListChoice {
         match self {
             ListChoice::Games => Key::Games,
             ListChoice::Change(setting) => setting_name(setting),
+            ListChoice::Memories => Key::MemoriesName,
             ListChoice::Back => Key::Back,
         }
     }
 }
 
 /// The buttons of `list`, in the order shown: Games on Sync settings, a button for each setting
-/// listed in it, in `Setting::ALL`'s order, then Back.
+/// listed in it, in `Setting::ALL`'s order, Memories on Sync settings, then Back.
 fn list_buttons(list: SettingsList) -> Vec<ListChoice> {
     let mut buttons = match list {
         SettingsList::SyncSettings => vec![ListChoice::Games],
@@ -770,6 +774,9 @@ fn list_buttons(list: SettingsList) -> Vec<ListChoice> {
     let settings = Setting::ALL.into_iter();
     let listed = settings.filter(|&setting| listed_in(setting) == list);
     buttons.extend(listed.map(ListChoice::Change));
+    if list == SettingsList::SyncSettings {
+        buttons.push(ListChoice::Memories);
+    }
     buttons.push(ListChoice::Back);
     buttons
 }
@@ -1023,16 +1030,23 @@ fn setting_choices(setting: Setting) -> [(SettingChoice, Key); 3] {
 /// for, and more about it, each line a bullet point.
 pub fn setting(strings: &Strings, setting: Setting, on: bool) -> PluginMessage {
     let question = setting_question(setting);
-    let mut lines = vec![
+    let query = setting_query(
+        strings,
         setting_values(strings, setting, on),
-        String::new(),
-        strings.get(question.purpose).to_string(),
-    ];
-    let details = strings.get(question.details).lines();
-    lines.extend(details.map(|line| strings.fill(Key::SettingDetail, &[("line", line)])));
-    let query = lines.join("\n");
+        question.purpose,
+        question.details,
+    );
     let labels = setting_choices(setting).map(|(_, label)| label);
     self::question(strings, question.name, query, labels)
+}
+
+/// What a setting's question says: its `values`, then, after a blank line, its `purpose`, and each
+/// line of its `details` as a bullet point.
+fn setting_query(strings: &Strings, values: String, purpose: Key, details: Key) -> String {
+    let mut lines = vec![values, String::new(), strings.get(purpose).to_string()];
+    let details = strings.get(details).lines();
+    lines.extend(details.map(|line| strings.fill(Key::SettingDetail, &[("line", line)])));
+    lines.join("\n")
 }
 
 /// The setting whose question is named `name`, if it's a setting's question.
@@ -1045,6 +1059,76 @@ pub fn setting_asked(name: &str) -> Option<Setting> {
 /// The button labelled `value` on `setting`'s question, in `strings`' language.
 pub fn chosen_setting(strings: &Strings, setting: Setting, value: &str) -> Option<SettingChoice> {
     labelled(strings, setting_choices(setting), value)
+}
+
+/// A button on the question about whose Memories to back up.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MemoriesChoice {
+    Set(MemoriesSetting),
+    Back,
+}
+
+impl Choices for MemoriesChoice {
+    const ALL: &'static [Self] = &[
+        MemoriesChoice::Set(MemoriesSetting::Off),
+        MemoriesChoice::Set(MemoriesSetting::SyncedGames),
+        MemoriesChoice::Set(MemoriesSetting::Everything),
+        MemoriesChoice::Back,
+    ];
+
+    fn label(self) -> Key {
+        match self {
+            MemoriesChoice::Set(MemoriesSetting::Off) => Key::MemoriesOff,
+            MemoriesChoice::Set(MemoriesSetting::SyncedGames) => Key::MemoriesSynced,
+            MemoriesChoice::Set(MemoriesSetting::Everything) => Key::MemoriesEverything,
+            MemoriesChoice::Back => Key::Back,
+        }
+    }
+}
+
+/// The words for whose Memories are backed up: `synced games backed up`.
+fn memories_state(setting: MemoriesSetting) -> Key {
+    match setting {
+        MemoriesSetting::Off => Key::MemoriesNowOff,
+        MemoriesSetting::SyncedGames => Key::MemoriesNowSynced,
+        MemoriesSetting::Everything => Key::MemoriesNowEverything,
+    }
+}
+
+/// `setting_line`, for whose Memories are backed up, filling the rest of `key`'s line with `values`.
+pub fn memories_line(
+    strings: &Strings,
+    key: Key,
+    setting: MemoriesSetting,
+    values: &[(&str, &str)],
+) -> String {
+    let name = ("setting", strings.get(Key::MemoriesName));
+    let state = ("state", strings.get(memories_state(setting)));
+    strings.fill(key, &[&[name, state], values].concat())
+}
+
+/// Asks whose Memories to back up, now `setting`, in the way `setting` asks for a setting's value.
+pub fn memories(strings: &Strings, setting: MemoriesSetting) -> PluginMessage {
+    let [off, synced, everything] = MemoriesSetting::ALL.map(|value| {
+        let state = strings.get(memories_state(value));
+        match value == setting {
+            true => strings.fill(Key::MemoriesCurrentValue, &[("value", state)]),
+            false => state.into(),
+        }
+    });
+    let values = [
+        ("setting", strings.get(Key::MemoriesName)),
+        ("off", &off),
+        ("synced", &synced),
+        ("everything", &everything),
+    ];
+    let query = setting_query(
+        strings,
+        strings.fill(Key::MemoriesValues, &values),
+        Key::MemoriesPurpose,
+        Key::MemoriesDetails,
+    );
+    choice::<MemoriesChoice>(strings, MEMORIES, query)
 }
 
 /// Asks before unpairing the Pocket from Server settings, saying what it removes as `unpair` does.
@@ -1154,6 +1238,7 @@ mod tests {
         let use_romms = Some(SaveConflictChoice::UseRommsForAll);
         assert_eq!(chosen_conflict(&english, for_all, true), use_romms);
         labels_find_their_choice::<RepairChoice>();
+        labels_find_their_choice::<MemoriesChoice>();
         let english = Strings::new("en-US");
         for setting in Setting::ALL {
             for (choice, label) in setting_choices(setting) {
@@ -1205,7 +1290,7 @@ mod tests {
         let sync_settings = settings_list(&english, SettingsList::SyncSettings);
         assert_eq!(
             buttons(sync_settings),
-            ["Games", "BIOS files", "Saves", "Back"]
+            ["Games", "BIOS files", "Saves", "Memories", "Back"]
         );
         let games = settings_list(&english, SettingsList::Games);
         assert_eq!(
@@ -1253,6 +1338,15 @@ mod tests {
              firmware.\n\
              • Some cores won't play a game without its BIOS file.\n\
              • Skipping leaves the ones already copied on the Pocket."
+        );
+        assert_eq!(
+            query(super::memories(&english, MemoriesSetting::SyncedGames)),
+            "Memories: not backed up/[synced games backed up]/everything backed up\n\
+             \n\
+             Copies the save states you make on the Pocket to their games in RomM. (Memories of \
+             cartridges aren't included).\n\
+             • Synced games are the ones RomM Sync copied to this Pocket.\n\
+             • Everything adds the other games RomM has."
         );
         let zips = query(super::setting(&english, Setting::UnlistedZips, true));
         assert!(
@@ -1406,6 +1500,7 @@ mod tests {
             labels::<ServerSettingsChoice>(),
             labels::<ConfirmSyncChoice>(),
             labels::<RepairChoice>(),
+            labels::<MemoriesChoice>(),
         ];
         let questions = questions.into_iter().chain(Setting::ALL.map(|setting| {
             setting_choices(setting)

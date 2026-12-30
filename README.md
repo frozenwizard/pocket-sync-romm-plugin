@@ -9,8 +9,12 @@ It requires **RomM 5.5 or newer**, which keeps saves in the channels and snapsho
 - **Games** in one RomM collection, the Pocket collection, copied to the Pocket for the cores installed on it, updated or renamed as RomM's copies change, and removed, after asking, when they leave the collection. A removed game's save stays on the Pocket.
 - **BIOS files** the Pocket's games need, from RomM's firmware.
 - **Saves**, both ways: each game's save goes to its Pocket channel, a RomM save channel of this Pocket's alone, and a save changed there in RomM, as when you restore an older one, comes back to the Pocket. In v1 saves aren't shared with other Pockets, RomM's web player or other apps. When both copies changed since the last sync, the plugin asks which to keep, and keeps the other too: pinned in RomM, backed up on the computer, or both. Every save it replaces or deletes on the Pocket is backed up first, in the plugin's folder of Pocket Sync's data, under `host/backups/saves/<Pocket ID>/<platform>/<save name>/`. Removing the plugin under **Plugins → Remove** deletes that folder too, so copy the backups somewhere else first.
+- **Memories**, the save states you make on the Pocket, when you turn it on in Settings: each one RomM doesn't have is copied to its game's states there, with its picture and the label `Analogue Pocket`. They're only backed up: the plugin never changes or deletes them on the Pocket, or puts one back.
+  - **Which games:** those RomM Sync copied, or every game RomM has, found by its file name. Memories of cartridges aren't included, since they don't say which game they're of.
+  - **Last played:** RomM shows a game as just played whenever one of its Memories is uploaded. So after the first backup, every game with Memories looks just played.
+  - **Deleted in RomM:** a state you delete there comes back with the next sync, while its Memory is still on the Pocket.
 
-In Settings, **Sync settings** turns BIOS files and saves off, and chooses what happens to games without a core and zips RomM didn't list. **Server settings** changes the collection or the server's address, runs Repair, and unpairs the Pocket.
+In Settings, **Sync settings** turns BIOS files and saves off and Memories on, and chooses what happens to games without a core and zips RomM didn't list. **Server settings** changes the collection or the server's address, runs Repair, and unpairs the Pocket.
 
 The card holds the plugin's RomM sign-in, which can read and change your games and saves. If you lose the card, revoke its token in RomM.
 
