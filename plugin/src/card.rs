@@ -20,6 +20,7 @@ mod memories;
 mod neo_geo;
 
 pub use cores::{BiosFile, Core, Extensions, UnreadableCore};
+pub use memories::{CoreMemories, MemoryFile, UnlistedMemories};
 pub use neo_geo::{
     FileMove, InstanceJsonProblem, InstanceJsons, NEO_GEO_CORE, NEO_GEO_PLATFORM, NEO_GEO_PROGRAM,
     RejectedInstanceJson, SETS_FOLDER,

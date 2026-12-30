@@ -1,13 +1,17 @@
 //! Backing up Memories, the save states the Pocket's cores make: what each one is of, and which
 //! game it belongs to. See Architecture.md, section 10.8, and docs/research/memories.md.
 
+pub mod picture;
+
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use icu_normalizer::ComposingNormalizerBorrowed;
 
 use crate::card::{file_name, folded, without_extension};
-use crate::choose::{card_name, is_unlisted_zip};
+use crate::choose::{base_name, card_name, is_unlisted_zip};
 use crate::manifest::Manifest;
+use crate::romm::states::State;
 use crate::romm::{Game, GameFile};
 
 /// How many bytes a Memory's header has. What the core saved follows it.
@@ -41,10 +45,6 @@ pub struct Header {
 
 impl Header {
     /// The header `bytes`, or `None` when it isn't one: it's too short, or names no core or game.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "backing up Memories (MEM step 2) uses it")
-    )]
     pub fn parse(bytes: &[u8]) -> Option<Self> {
         let text = |(start, size): (usize, usize)| {
             let text = decode(bytes.get(start..start + size)?);
@@ -62,16 +62,12 @@ impl Header {
     }
 
     /// The platforms its game can be on: `core_platforms`, those its core plays
-    /// (`Card::core_platforms`), or the header's when the core is uninstalled or lists none. `None`
-    /// when neither says.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "backing up Memories (MEM step 2) uses it")
-    )]
+    /// (`Card::core_platforms`, `None` when it's uninstalled), and the header's, since a core may
+    /// have played others when it made the Memory. `None` when neither says.
     pub fn platforms(&self, core_platforms: Option<Vec<String>>) -> Option<Vec<String>> {
-        core_platforms
-            .filter(|platforms| !platforms.is_empty())
-            .or_else(|| Some(vec![self.platform.clone()?]))
+        let mut platforms = core_platforms.unwrap_or_default();
+        platforms.extend(self.platform.clone());
+        (!platforms.is_empty()).then_some(platforms)
     }
 }
 
@@ -97,8 +93,12 @@ fn from_code_page_437(byte: u8) -> char {
 /// come from a system that writes the accent apart, and without telling capitals from small letters,
 /// as the card doesn't (`card::folded`).
 fn comparable(name: &str) -> String {
-    let composed = ComposingNormalizerBorrowed::new_nfc().normalize(name);
-    folded(&composed).collect()
+    folded(&composed(name)).collect()
+}
+
+/// `name` with each accented letter as one character (NFC).
+fn composed(name: &str) -> Cow<'_, str> {
+    ComposingNormalizerBorrowed::new_nfc().normalize(name)
 }
 
 /// The games a Memory fits.
@@ -128,10 +128,6 @@ impl Fit {
 pub struct ManifestGames<'a>(HashMap<String, Vec<(u64, &'a str)>>);
 
 impl<'a> ManifestGames<'a> {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "backing up Memories (MEM step 2) uses it")
-    )]
     pub fn new(manifest: &'a Manifest) -> Self {
         let mut games: HashMap<_, Vec<_>> = HashMap::new();
         for (id, record) in manifest.games_by_id() {
@@ -145,10 +141,6 @@ impl<'a> ManifestGames<'a> {
 
     /// The games a Memory of `game_file` fits: those with a file of that name, on one of
     /// `platforms` (`Header::platforms`), or on any when those aren't known.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "backing up Memories (MEM step 2) uses it")
-    )]
     pub fn fit(&self, game_file: &str, platforms: Option<&[String]>) -> Fit {
         let named = self.0.get(&comparable(game_file));
         let is_played = |on: &str| {
@@ -164,14 +156,13 @@ impl<'a> ManifestGames<'a> {
 /// RomM's names are compared as the card holds them, since `game_file` is one from the card. Extras
 /// such as patches, often named after their game, don't count, nor do games whose file RomM lost.
 /// `games` are those on RomM's systems for the Memory's platforms.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "backing up Memories (MEM step 2) uses it")
-)]
 pub fn fit_in_romm(game_file: &str, games: &[Game]) -> Fit {
     let wanted = comparable(game_file);
     let on_card = |name: &str| card_name(name).map(|name| comparable(&name));
-    let is_it = |name: &str| on_card(name).is_some_and(|name| name == wanted);
+    // As the card holds it, or as RomM does, for a game the player copied.
+    let is_it = |name: &str| {
+        on_card(name).is_some_and(|name| name == wanted) || comparable(base_name(name)) == wanted
+    };
     let holds_it = |file: &GameFile| {
         let mut members = file.archive_members.iter().flatten();
         is_it(&file.file_name) || members.any(|member| is_it(&member.name))
@@ -195,6 +186,76 @@ fn fit_by(games: &[Game], fits: impl Fn(&GameFile) -> bool) -> Fit {
         files.any(&fits)
     });
     Fit::of(fitting.map(|game| game.id))
+}
+
+/// What can join the letters of one word in RomM's search index.
+const WORD_JOINERS: [char; 2] = ['_', '\''];
+
+/// What to search RomM for to find the game of `game_file`: the words of its name, without tags such
+/// as `(USA)` and `[!]`, which a game whose zip or folder is called something else doesn't have.
+/// RomM only finds games that have every word, so words with accents are left out when there are
+/// others: RomM's file may be named with them written apart. `fit_in_romm` then tells which game it
+/// is.
+pub fn search_term(game_file: &str) -> String {
+    let name = composed(game_file);
+    let stem = without_extension(&name);
+    let mut depth = 0_usize;
+    let untagged: String = stem
+        .chars()
+        .map(|character| {
+            match character {
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth = depth.saturating_sub(1),
+                _ if depth == 0 => return character,
+                _ => {}
+            }
+            ' '
+        })
+        .collect();
+    let mut words = words(&untagged);
+    if words.is_empty() {
+        words = self::words(stem);
+    }
+    let plain: Vec<_> = (words.iter().copied())
+        .filter(|word| word.is_ascii())
+        .collect();
+    // A few letters alone would find most games.
+    match plain.iter().any(|word| word.len() > 3) {
+        true => plain.join(" "),
+        false => words.join(" "),
+    }
+}
+
+/// The words of `text`, as RomM's search tells them apart.
+fn words(text: &str) -> Vec<&str> {
+    text.split(|character: char| !character.is_alphanumeric() && !WORD_JOINERS.contains(&character))
+        .map(|word| word.trim_matches(WORD_JOINERS))
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+/// Whether RomM has a Memory.
+#[derive(Debug, PartialEq)]
+pub enum Stored {
+    Yes,
+    /// RomM noted that the file of the state with this ID is gone, which it may no longer be
+    /// (`State::missing_from_fs`).
+    Lost(u64),
+    No,
+}
+
+impl Stored {
+    /// Whether RomM has the Memory that `is_it` finds among its `states`.
+    pub fn of(states: &[State], is_it: impl Fn(&State) -> bool) -> Self {
+        let mut stored = Stored::No;
+        for state in states.iter().filter(|state| is_it(state)) {
+            if !state.missing_from_fs {
+                return Stored::Yes;
+            }
+            stored = Stored::Lost(state.id);
+        }
+        stored
+    }
 }
 
 /// The header of a Memory that `core`, as `<author>.<core>`, made of `game_file`.
@@ -285,7 +346,7 @@ mod tests {
     }
 
     #[test]
-    fn a_memorys_platforms_are_its_cores_or_else_the_headers() {
+    fn a_memorys_platforms_are_its_cores_and_the_headers() {
         let mut bytes = test_header("a.b", "1", FUSION.as_bytes());
         let of = |bytes: &[u8], core: Option<&[&str]>| {
             let core = core.map(|core| core.iter().map(|&platform| platform.into()).collect());
@@ -297,8 +358,8 @@ mod tests {
         let gba = Some(vec!["gba".into()]);
         assert_eq!(of(&bytes, None), gba);
         assert_eq!(of(&bytes, Some(&[])), gba);
-        let core = Some(vec!["gbc".into(), "gb".into()]);
-        assert_eq!(of(&bytes, Some(&["gbc", "gb"])), core);
+        let both = Some(vec!["gbc".into(), "gb".into(), "gba".into()]);
+        assert_eq!(of(&bytes, Some(&["gbc", "gb"])), both);
     }
 
     #[test]
@@ -418,6 +479,10 @@ mod tests {
             romm_game(1, &[("Zelda: Oracle of Ages.gbc", None)]),
             romm_game(2, &[("fusion.zip", Some(windows))]),
         ];
+        assert_eq!(
+            fit_in_romm("Zelda: Oracle of Ages.gbc", &games),
+            Fit::One(1)
+        );
         let on_card = "Zelda_ Oracle of Ages.gbc";
         assert_eq!(fit_in_romm(on_card, &games), Fit::One(1));
         assert_eq!(fit_in_romm(FUSION, &games), Fit::One(2));
@@ -434,6 +499,49 @@ mod tests {
 
         games.push(romm_game(3, &[(FUSION, None)]));
         assert_eq!(fit_in_romm(FUSION, &games), Fit::One(3));
+    }
+
+    #[test]
+    fn romm_is_searched_for_a_names_words_without_its_tags() {
+        let terms = [
+            (FUSION, "Metroid Fusion"),
+            (
+                "Pokemon - Emerald Version (USA, Europe) (Rev 1).gba",
+                "Pokemon Emerald Version",
+            ),
+            (
+                "Legend of Zelda, The - Link's Awakening [!].gb",
+                "Legend of Zelda The Link's Awakening",
+            ),
+            ("Zelda_ Oracle of Ages.gbc", "Zelda Oracle of Ages"),
+            ("goodboy_galaxy.gba", "goodboy_galaxy"),
+            ("Poke\u{301}mon - Edici\u{f3}n Esmeralda.gba", "Esmeralda"),
+            ("Pok\u{e9}mon 3.gba", "Pok\u{e9}mon 3"),
+            ("(Demo).gba", "Demo"),
+        ];
+        for (file, term) in terms {
+            assert_eq!(search_term(file), term);
+        }
+    }
+
+    #[test]
+    fn a_state_whose_file_romm_lost_may_not_be_stored() {
+        let state = |id, name: &str, missing_from_fs| State {
+            id,
+            file_name: name.into(),
+            content_hash: None,
+            missing_from_fs,
+            labels: None,
+        };
+        let states = [
+            state(1, "a.sta", true),
+            state(2, "b.sta", true),
+            state(3, "b.sta", false),
+        ];
+        let named = |name: &str| Stored::of(&states, |state| state.file_name == name);
+        assert_eq!(named("a.sta"), Stored::Lost(1));
+        assert_eq!(named("b.sta"), Stored::Yes);
+        assert_eq!(named("c.sta"), Stored::No);
     }
 
     #[test]

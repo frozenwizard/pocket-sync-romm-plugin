@@ -32,13 +32,13 @@ The question: can the plugin copy the Pocket's Memories to RomM, and back? When 
 
 ### The picture
 
-It's stored as 121 columns of 145 pixels, from the right edge of the picture to the left, each column from top to bottom. The first column isn't shown, so the picture is 120 wide and 145 high.
+It's stored as 121 columns of 109 pixels, from the right edge of the picture to the left, each column from top to bottom. The first column isn't shown, so the picture is 120 wide and 109 high, the shape of the Pocket's screen.
 
-- A pixel is 3 bytes: blue, green, red.
-- A column takes 436 bytes: 145 × 3, and 1 more. All 121 take 52,756.
-- Pixel `y` of column `c` starts at `436 × c + 3 × y + (y mod 4)`, counted from the start of the 52,756 bytes. The `y mod 4` is how Pocket Sync reads it.
+- A pixel is 4 bytes: blue, green, red, and one more.
+- A column takes 436 bytes. All 121 take 52,756.
+- Pixel `y` of column `c` starts at `436 × c + 4 × y`, counted from the start of the 52,756 bytes.
 
-Read this way, two Memories of a cartridge and one from `Spiritualized.GBC` gave clear, upright pictures.
+Pocket Sync's decoder draws it 145 high instead, from `436 × c + 3 × y + (y mod 4)`, which reads every third pixel twice and so stretches the picture. On two pictures from the real card, each of those pairs of rows was identical, and colours ran smoothly from pixel to pixel only when read 4 bytes apart (a mean step of 8 against 33, and 24 against 61). Drawn 109 high, their proportions are right.
 
 ## Which cores make them
 

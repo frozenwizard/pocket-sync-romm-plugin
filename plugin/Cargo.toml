@@ -10,6 +10,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 extism-pdk = "1.3.0"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
 md-5 = "0.10"
 serde = { version = "1", features = ["derive"] }

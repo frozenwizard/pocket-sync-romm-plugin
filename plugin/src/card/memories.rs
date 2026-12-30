@@ -53,10 +53,6 @@ pub struct CoreMemories {
 impl Card {
     /// The Memories the Pocket's cores made. Those of cartridges are left out: they don't say which
     /// game they're of (Architecture §10.8).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "backing up Memories (MEM step 2) uses it")
-    )]
     pub fn memories(&self) -> CoreMemories {
         let mut memories = CoreMemories::default();
         for (core, is_folder) in self.names_in(MEMORIES, &mut memories.unlisted) {
@@ -77,16 +73,17 @@ impl Card {
 
     /// The start of `memory`, which says what it's of (`memories::Header`). Shorter than a header
     /// when the file is.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "backing up Memories (MEM step 2) uses it")
-    )]
     pub fn memory_header(&self, memory: &MemoryFile) -> Result<Vec<u8>, FileError> {
         let mut header = Vec::with_capacity(HEADER_SIZE);
         File::open(self.root.join(memory.path()))?
             .take(HEADER_SIZE as u64)
             .read_to_end(&mut header)?;
         Ok(header)
+    }
+
+    /// All of `memory`, which is up to a few MB.
+    pub fn memory_contents(&self, memory: &MemoryFile) -> Result<Vec<u8>, FileError> {
+        Ok(fs::read(self.root.join(memory.path()))?)
     }
 
     /// The names in the folder at `path`, each with whether it's a folder, or none when there's no
@@ -221,7 +218,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_header_of_a_memory_is_read() {
+    fn a_memorys_header_is_read_without_the_rest() {
         let root = test_card();
         let header = test_header(CORE, "1.0.0", b"Metroid Fusion (USA).gba");
         let contents = [header.as_slice(), &[7; 5000]].concat();
@@ -233,5 +230,6 @@ mod tests {
         let short = card.memory_header(&memory(CORE, "short.sta"));
         assert_eq!(short, Ok(b"short".to_vec()));
         assert!(card.memory_header(&memory(CORE, "gone.sta")).is_err());
+        assert_eq!(card.memory_contents(&memory(CORE, FUSION)), Ok(contents));
     }
 }
