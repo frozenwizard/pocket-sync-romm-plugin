@@ -12,6 +12,8 @@ use crate::romm::memory_cards::MemoryCard;
 /// A core whose games share saves.
 #[derive(Debug, PartialEq)]
 pub struct SharingCore {
+    /// Its system's name, for the log.
+    pub system: &'static str,
     /// Its folder in `Cores/`, such as `jakesjews.GameCom`, which its RomM memory card is named
     /// after.
     pub folder: &'static str,
@@ -30,6 +32,7 @@ pub struct SharingCore {
 /// gets a row once it does.
 pub const SHARING_CORES: [SharingCore; 4] = [
     SharingCore {
+        system: "Neo Geo",
         folder: NEO_GEO_CORE,
         platform: NEO_GEO_PLATFORM,
         files: &["backup.bak"],
@@ -37,18 +40,21 @@ pub const SHARING_CORES: [SharingCore; 4] = [
         systems: &["neogeomvs", "neogeoaes"],
     },
     SharingCore {
+        system: "Game.com",
         folder: "jakesjews.GameCom",
         platform: "gamecom",
         files: &["gamecom.sav"],
         systems: &["game-dot-com"],
     },
     SharingCore {
+        system: "Atari 7800",
         folder: "Miasmark.7800",
         platform: "7800",
         files: &["hsc.sav", "savekey.sav"],
         systems: &["atari7800"],
     },
     SharingCore {
+        system: "Atari 2600",
         folder: "Miasmark.2600",
         platform: "2600",
         files: &["savekey.sav", "fa2.sav"],
@@ -66,6 +72,26 @@ pub struct CoreMemoryCards<'a> {
     pub dated: Vec<&'a MemoryCard>,
 }
 
+/// A core whose system saves a sync backs up.
+#[derive(Debug, PartialEq)]
+pub struct ToBackUp {
+    pub core: &'static SharingCore,
+    /// RomM's ID for the system a new RomM memory card for them goes under (`system_id`).
+    pub system_id: Option<u64>,
+}
+
+/// The cores whose system saves a sync backs up: those with a game of their platform in `manifest`,
+/// games about to be removed included. `games` are the Pocket collection's.
+pub fn to_back_up(manifest: &Manifest, games: &[Game]) -> Vec<ToBackUp> {
+    let cores = SHARING_CORES.iter().filter(|core| core.has_games(manifest));
+    cores
+        .map(|core| ToBackUp {
+            core,
+            system_id: core.system_id(manifest, games),
+        })
+        .collect()
+}
+
 /// Where a core's system saves are uploaded.
 #[derive(Debug, PartialEq)]
 pub enum Destination {
@@ -78,14 +104,14 @@ pub enum Destination {
 impl SharingCore {
     /// Whether the plugin put a game of its platform on the Pocket, by `manifest`. Only then are
     /// its system saves backed up.
-    pub fn has_games(&self, manifest: &Manifest) -> bool {
+    fn has_games(&self, manifest: &Manifest) -> bool {
         manifest.games().any(|game| game.platform == self.platform)
     }
 
     /// RomM's ID for the system its RomM memory card goes under: that of its games in `manifest`,
     /// as `games`, the Pocket collection's, say. `None` when the collection has none of them, as
     /// when they're all being removed.
-    pub fn system_id(&self, manifest: &Manifest, games: &[Game]) -> Option<u64> {
+    fn system_id(&self, manifest: &Manifest, games: &[Game]) -> Option<u64> {
         self.systems.iter().find_map(|system| {
             let mut games = games.iter().filter(|game| {
                 let record = manifest.game(game.id);

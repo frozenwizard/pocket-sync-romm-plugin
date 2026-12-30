@@ -6,7 +6,7 @@ mod strings;
 use extism_pdk::{FromBytes, Json, ToBytes};
 pub use problems::{backup_problem, file_error, staging_problem};
 
-use crate::card::{MemoriesSetting, Setting};
+use crate::card::{MemoriesSetting, Setting, SystemSavesSetting};
 use crate::removal::OnPocket;
 use serde::{Deserialize, Serialize};
 pub use strings::{Key, Strings};
@@ -68,6 +68,7 @@ pub const GAMES_WITHOUT_CORE: &str = "games-without-core";
 pub const UNLISTED_ZIPS: &str = "unlisted-zips";
 pub const BIOS_FILES: &str = "bios-files";
 pub const SAVES: &str = "saves";
+pub const SYSTEM_SAVES: &str = "system-saves";
 pub const MEMORIES: &str = "memories";
 pub const COLLECTION: &str = "collection";
 pub const CONFIRM_SYNC: &str = "confirm-sync";
@@ -721,7 +722,7 @@ pub fn server_settings(
 /// A question in Settings with settings' buttons, and only buttons.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SettingsList {
-    /// BIOS files, Saves and Memories, and Games for the game settings.
+    /// BIOS files, Saves, System saves and Memories, and Games for the game settings.
     SyncSettings,
     /// The settings about which games are copied.
     Games,
@@ -747,6 +748,8 @@ pub enum ListChoice {
     Games,
     /// Asks for this setting's value.
     Change(Setting),
+    /// Asks how to back up system saves, on Sync settings.
+    SystemSaves,
     /// Asks whose Memories to back up, on Sync settings.
     Memories,
     Back,
@@ -758,6 +761,7 @@ impl ListChoice {
         match self {
             ListChoice::Games => Key::Games,
             ListChoice::Change(setting) => setting_name(setting),
+            ListChoice::SystemSaves => Key::SystemSavesName,
             ListChoice::Memories => Key::MemoriesName,
             ListChoice::Back => Key::Back,
         }
@@ -765,7 +769,7 @@ impl ListChoice {
 }
 
 /// The buttons of `list`, in the order shown: Games on Sync settings, a button for each setting
-/// listed in it, in `Setting::ALL`'s order, Memories on Sync settings, then Back.
+/// listed in it, in `Setting::ALL`'s order, System saves and Memories on Sync settings, then Back.
 fn list_buttons(list: SettingsList) -> Vec<ListChoice> {
     let mut buttons = match list {
         SettingsList::SyncSettings => vec![ListChoice::Games],
@@ -775,7 +779,7 @@ fn list_buttons(list: SettingsList) -> Vec<ListChoice> {
     let listed = settings.filter(|&setting| listed_in(setting) == list);
     buttons.extend(listed.map(ListChoice::Change));
     if list == SettingsList::SyncSettings {
-        buttons.push(ListChoice::Memories);
+        buttons.extend([ListChoice::SystemSaves, ListChoice::Memories]);
     }
     buttons.push(ListChoice::Back);
     buttons
@@ -854,6 +858,9 @@ pub const REASON_LINES: &[Key] = &[
     Key::BiosNotCopied,
     Key::BiosCopyingStopped,
     Key::SavesUnread,
+    Key::MemoryCardsUnread,
+    Key::SystemSaveUnread,
+    Key::SystemSaveNotBackedUp,
     Key::StatesUnread,
     Key::MemoriesUnlisted,
     Key::MemoryUnread,
@@ -1061,6 +1068,63 @@ pub fn chosen_setting(strings: &Strings, setting: Setting, value: &str) -> Optio
     labelled(strings, setting_choices(setting), value)
 }
 
+/// A button on the question about how to back up system saves.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SystemSavesChoice {
+    Set(SystemSavesSetting),
+    Back,
+}
+
+impl Choices for SystemSavesChoice {
+    const ALL: &'static [Self] = &[
+        SystemSavesChoice::Set(SystemSavesSetting::Overwrite),
+        SystemSavesChoice::Set(SystemSavesSetting::CreateNew),
+        SystemSavesChoice::Set(SystemSavesSetting::Off),
+        SystemSavesChoice::Back,
+    ];
+
+    fn label(self) -> Key {
+        match self {
+            SystemSavesChoice::Set(SystemSavesSetting::Overwrite) => Key::SystemSavesOverwrite,
+            SystemSavesChoice::Set(SystemSavesSetting::CreateNew) => Key::SystemSavesCreateNew,
+            SystemSavesChoice::Set(SystemSavesSetting::Off) => Key::SystemSavesOff,
+            SystemSavesChoice::Back => Key::Back,
+        }
+    }
+}
+
+/// The words for how system saves are backed up: `overwrite existing backup`.
+fn system_saves_state(setting: SystemSavesSetting) -> Key {
+    match setting {
+        SystemSavesSetting::Overwrite => Key::SystemSavesNowOverwrite,
+        SystemSavesSetting::CreateNew => Key::SystemSavesNowCreateNew,
+        SystemSavesSetting::Off => Key::SystemSavesNowOff,
+    }
+}
+
+/// The log line saying system saves are now backed up as `setting` says, naming its button: its
+/// value doesn't read as a state, as `setting_line`'s do.
+pub fn system_saves_saved(strings: &Strings, setting: SystemSavesSetting) -> String {
+    let name = ("setting", strings.get(Key::SystemSavesName));
+    let label = SystemSavesChoice::Set(setting).label();
+    let values = [name, ("choice", strings.get(label))];
+    strings.fill(Key::SystemSavesSettingSaved, &values)
+}
+
+/// Asks how to back up system saves, now `setting`, in the way `setting` asks for a setting's
+/// value.
+pub fn system_saves(strings: &Strings, setting: SystemSavesSetting) -> PluginMessage {
+    let states = SystemSavesSetting::ALL.map(|value| (system_saves_state(value), value == setting));
+    let values = three_values(strings, Key::SystemSavesName, states);
+    let query = setting_query(
+        strings,
+        values,
+        Key::SystemSavesPurpose,
+        Key::SystemSavesDetails,
+    );
+    choice::<SystemSavesChoice>(strings, SYSTEM_SAVES, query)
+}
+
 /// A button on the question about whose Memories to back up.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MemoriesChoice {
@@ -1104,26 +1168,29 @@ pub fn memories_line(strings: &Strings, key: Key, setting: MemoriesSetting) -> S
 
 /// Asks whose Memories to back up, now `setting`, in the way `setting` asks for a setting's value.
 pub fn memories(strings: &Strings, setting: MemoriesSetting) -> PluginMessage {
-    let [off, synced, everything] = MemoriesSetting::ALL.map(|value| {
-        let state = strings.get(memories_state(value));
-        match value == setting {
-            true => strings.fill(Key::MemoriesCurrentValue, &[("value", state)]),
+    let states = MemoriesSetting::ALL.map(|value| (memories_state(value), value == setting));
+    let values = three_values(strings, Key::MemoriesName, states);
+    let query = setting_query(strings, values, Key::MemoriesPurpose, Key::MemoriesDetails);
+    choice::<MemoriesChoice>(strings, MEMORIES, query)
+}
+
+/// The first line of the question of the setting `name`, which has three values: the words for
+/// each, the one it has in brackets, as `setting_values` is for a setting that's on or off.
+fn three_values(strings: &Strings, name: Key, states: [(Key, bool); 3]) -> String {
+    let [first, second, third] = states.map(|(state, is_current)| {
+        let state = strings.get(state);
+        match is_current {
+            true => strings.fill(Key::SettingCurrentValue, &[("value", state)]),
             false => state.into(),
         }
     });
     let values = [
-        ("setting", strings.get(Key::MemoriesName)),
-        ("off", &off),
-        ("synced", &synced),
-        ("everything", &everything),
+        ("setting", strings.get(name)),
+        ("first", &first),
+        ("second", &second),
+        ("third", &third),
     ];
-    let query = setting_query(
-        strings,
-        strings.fill(Key::MemoriesValues, &values),
-        Key::MemoriesPurpose,
-        Key::MemoriesDetails,
-    );
-    choice::<MemoriesChoice>(strings, MEMORIES, query)
+    strings.fill(Key::SettingThreeValues, &values)
 }
 
 /// Asks before unpairing the Pocket from Server settings, saying what it removes as `unpair` does.
@@ -1233,6 +1300,7 @@ mod tests {
         let use_romms = Some(SaveConflictChoice::UseRommsForAll);
         assert_eq!(chosen_conflict(&english, for_all, true), use_romms);
         labels_find_their_choice::<RepairChoice>();
+        labels_find_their_choice::<SystemSavesChoice>();
         labels_find_their_choice::<MemoriesChoice>();
         let english = Strings::new("en-US");
         for setting in Setting::ALL {
@@ -1285,7 +1353,14 @@ mod tests {
         let sync_settings = settings_list(&english, SettingsList::SyncSettings);
         assert_eq!(
             buttons(sync_settings),
-            ["Games", "BIOS files", "Saves", "Memories", "Back"]
+            [
+                "Games",
+                "BIOS files",
+                "Saves",
+                "System saves",
+                "Memories",
+                "Back"
+            ]
         );
         let games = settings_list(&english, SettingsList::Games);
         assert_eq!(
@@ -1333,6 +1408,17 @@ mod tests {
              firmware.\n\
              • Some cores won't play a game without its BIOS file.\n\
              • Skipping leaves the ones already copied on the Pocket."
+        );
+        assert_eq!(
+            query(super::system_saves(&english, SystemSavesSetting::Overwrite)),
+            "System saves: [overwrite existing backup]/create new backup/do not back up\n\
+             \n\
+             Backs up the saves all of a system's games share, such as Game.com's, to RomM memory \
+             cards.\n\
+             • Overwriting keeps one RomM memory card for each core, with its older versions.\n\
+             • Creating new makes another RomM memory card each time a save changes.\n\
+             • RomM Sync can't put these saves back on the Pocket. The README says how to do it by \
+             hand."
         );
         assert_eq!(
             query(super::memories(&english, MemoriesSetting::SyncedGames)),
@@ -1495,6 +1581,7 @@ mod tests {
             labels::<ServerSettingsChoice>(),
             labels::<ConfirmSyncChoice>(),
             labels::<RepairChoice>(),
+            labels::<SystemSavesChoice>(),
             labels::<MemoriesChoice>(),
         ];
         let questions = questions.into_iter().chain(Setting::ALL.map(|setting| {

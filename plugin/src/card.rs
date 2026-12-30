@@ -18,10 +18,6 @@ use crate::romm::SignIn;
 mod cores;
 mod memories;
 mod neo_geo;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "SYS step 4, syncing system saves, reads them")
-)]
 mod system_saves;
 
 pub use cores::{BiosFile, Core, Extensions, UnreadableCore};
@@ -32,6 +28,7 @@ pub use neo_geo::{
 };
 #[cfg(test)]
 pub use neo_geo::{InstanceJson, test_instance_jsons};
+pub use system_saves::UnreadableSave;
 
 /// The folder the Pocket's cores write saves to, mirroring `Assets/`.
 const SAVES: &str = "Saves";
@@ -148,13 +145,6 @@ impl MemoriesSetting {
 
 /// `back_up_system_saves` in `romm-sync/server.json`: how a sync backs up system saves to RomM
 /// (Architecture §10.9).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "SYS step 4, syncing system saves, reads the setting"
-    )
-)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SystemSavesSetting {
     /// As a new version of one RomM memory card for each core: the usual value.
@@ -165,13 +155,6 @@ pub enum SystemSavesSetting {
     Off,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "SYS step 4, syncing system saves, reads the setting"
-    )
-)]
 impl SystemSavesSetting {
     /// Every value, in the order Settings shows them.
     pub const ALL: [SystemSavesSetting; 3] = [
@@ -516,13 +499,6 @@ impl Card {
 
     /// How a sync backs up system saves, from `back_up_system_saves` in `romm-sync/server.json`:
     /// `Overwrite` when it's missing or anything else. The error says why the file can't be read.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "SYS step 4, syncing system saves, reads the setting"
-        )
-    )]
     pub fn system_saves_setting(&self) -> Result<SystemSavesSetting, FileError> {
         let file = self.read::<Map<String, Value>>(SERVER_FILE)?;
         let text = text_field(file.as_ref(), "back_up_system_saves");
@@ -596,13 +572,6 @@ impl Card {
 
     /// Sets `back_up_system_saves` in `romm-sync/server.json` to `setting`, as `save_setting` sets
     /// a setting.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "SYS step 4, syncing system saves, changes the setting"
-        )
-    )]
     pub fn save_system_saves_setting(&self, setting: SystemSavesSetting) -> Result<(), FileError> {
         self.change_server_file(|file| {
             file.insert("back_up_system_saves".into(), setting.text().into());
