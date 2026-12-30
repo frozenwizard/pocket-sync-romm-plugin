@@ -968,7 +968,7 @@ mod tests {
     #[test]
     fn a_game_on_the_pocket_keeps_its_file_in_a_zip_romm_listed_while_its_there() {
         let recorded = copied_from(5, b"Europe's game");
-        let chosen = |zip_id, names: [&str; 2], europes: &[u8]| {
+        let chosen = |zip_id, names: [&str; 2], europe_bytes: &[u8]| {
             let member = |name: &str, bytes: &[u8]| ArchiveMember {
                 name: name.into(),
                 size: bytes.len() as u64,
@@ -976,7 +976,7 @@ mod tests {
             };
             let mut zip = file(zip_id, "Tetris.zip");
             let members = vec![
-                member(names[0], europes),
+                member(names[0], europe_bytes),
                 member(names[1], b"another game!"),
             ];
             zip.archive_members = Some(members);

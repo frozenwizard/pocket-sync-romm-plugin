@@ -7424,8 +7424,8 @@ mod tests {
         assert_logged(&pocket_sync.lines, &went);
     }
 
-    /// Syncs Tetris onto the card at `root` from RomM's `Tetris.zip` holding `files`, which RomM
-    /// listed when it's `listed`. Returns how many times the zip was downloaded.
+    /// Syncs Tetris onto the card at `root` from RomM's `Tetris.zip` holding `files`, the biggest
+    /// first, which RomM listed when it's `listed`. Returns how many times the zip was downloaded.
     fn sync_tetris_zip(root: &TempDir, files: &[(&str, &[u8])], listed: bool) -> usize {
         let zip = transfer::test_zip(files);
         let md5 = crate::hash::md5;
@@ -7433,7 +7433,8 @@ mod tests {
             |(name, bytes)| json!({"name": name, "size": bytes.len(), "md5_hash": md5(bytes)}),
         );
         let members: Vec<_> = members.collect();
-        // RomM hashes every file in a zip it lists, and only the biggest in one it doesn't.
+        // RomM hashes every file in a zip it lists. It doesn't list one in the game's own folder,
+        // and hashes only the biggest file in it.
         let hash = match listed {
             true => md5(&files
                 .iter()
@@ -7474,11 +7475,7 @@ mod tests {
             assert_eq!(sync_tetris_zip(&root, &[europe, usa], listed), 1);
             assert_eq!(sync_tetris_zip(&root, &[europe, usa], listed), 0);
             let held = fs::read(root.path().join("Assets/gb/common").join(name)).unwrap();
-            assert_eq!(
-                String::from_utf8(held).unwrap(),
-                "a Game Boy game",
-                "{name}"
-            );
+            assert_eq!(held, TETRIS_BYTES, "{name}");
         }
     }
 
