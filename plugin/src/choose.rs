@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use crate::card::{self, NOT_ON_CARD};
-use crate::hash::{Fingerprint, same_md5};
+use crate::hash::Fingerprint;
 use crate::manifest::{FileRecord, Source};
 use crate::platforms::{NoTarget, Platforms};
 use crate::romm::{ArchiveMember, Game, GameFile};
@@ -113,13 +113,11 @@ impl Choice {
     /// RomM's hash for a zip isn't the zip's own, nor does one RomM didn't list, whose hash may be
     /// another file's inside.
     pub fn fingerprint(&self) -> Option<Fingerprint> {
-        let (size, md5) = match &self.unpack {
-            Unpack::No if !self.file.is_zip() => (self.file.size, self.file.md5.as_ref()?),
-            Unpack::Listed(member) => (member.size, member.md5_hash.as_ref()?),
-            _ => return None,
-        };
-        let md5 = md5.clone();
-        Some(Fingerprint { size, md5 })
+        match &self.unpack {
+            Unpack::No => self.file.fingerprint(),
+            Unpack::Listed(member) => member.fingerprint(),
+            _ => None,
+        }
     }
 
     /// Whether RomM's file can change without its hash changing: RomM's hash for a zip in a game's
@@ -166,6 +164,16 @@ impl From<&GameFile> for RommFile {
 }
 
 impl RommFile {
+    /// Its size and MD5, when RomM gives them. `None` for a zip, whose hash in RomM isn't the zip's
+    /// own.
+    fn fingerprint(&self) -> Option<Fingerprint> {
+        let md5 = self.md5.clone().filter(|_| !self.is_zip())?;
+        Some(Fingerprint {
+            size: self.size,
+            md5,
+        })
+    }
+
     /// Whether it's a zip, whose hash in RomM isn't the zip's own.
     pub fn is_zip(&self) -> bool {
         is_zip(&self.name)
@@ -224,8 +232,7 @@ impl Candidate<'_> {
         let Origin::Listed(member) = self.origin else {
             return false;
         };
-        let same = |md5: &String| same_md5(md5, &recorded.md5);
-        member.size == recorded.size && member.md5_hash.as_ref().is_some_and(same)
+        member.fingerprint() == Some(recorded.fingerprint())
     }
 }
 

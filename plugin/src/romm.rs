@@ -276,6 +276,17 @@ pub struct ArchiveMember {
     pub md5_hash: Option<String>,
 }
 
+impl ArchiveMember {
+    /// Its size and MD5, when RomM gives them.
+    pub fn fingerprint(&self) -> Option<Fingerprint> {
+        let md5 = self.md5_hash.clone()?;
+        Some(Fingerprint {
+            size: self.size,
+            md5,
+        })
+    }
+}
+
 /// A firmware file in RomM, such as a BIOS file. Keeps only what the plugin reads.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Firmware {

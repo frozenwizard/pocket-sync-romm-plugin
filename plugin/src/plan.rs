@@ -376,7 +376,7 @@ fn changed(choice: &Choice, file: &FileRecord) -> bool {
 /// a hash for it, whether RomM's file changed.
 pub fn set_file_changed(choice: &Choice, own: &FileRecord) -> bool {
     match choice.fingerprint() {
-        Some(romms) => romms.size != own.size || !same_md5(&romms.md5, &own.md5),
+        Some(romms) => romms != own.fingerprint(),
         None => changed(choice, own),
     }
 }
