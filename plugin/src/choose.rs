@@ -222,11 +222,11 @@ enum Origin<'a> {
 
 /// Each game's file and where it goes on the Pocket, or why it's skipped, in the order of `games`.
 /// `region_order` is RomM's, most wanted first. With `unzip_unlisted`, a zip RomM didn't list the
-/// contents of is chosen too, to look inside once downloaded. `recorded` gives the RomM file the
-/// manifest records for a game already on the Pocket: while it's still one the game could use,
-/// it's kept, so a better region added to RomM doesn't replace it (Architecture §9.3). Of two games
-/// that would go to the same path, the first keeps it: the card doesn't tell capitals from small
-/// letters, so neither does the check.
+/// contents of is chosen when nothing else fits, to look inside once downloaded. `recorded` gives
+/// the RomM file the manifest records for a game already on the Pocket: while it's still one the
+/// game could use, it's kept, so a better region added to RomM doesn't replace it (Architecture
+/// §9.3). Of two games that would go to the same path, the first keeps it: the card doesn't tell
+/// capitals from small letters, so neither does the check.
 pub fn choose(
     games: &[Game],
     platforms: &Platforms,
@@ -319,6 +319,12 @@ fn choose_one(
             .any(|candidate| candidate.file.id == recorded)
     {
         candidates.retain(|candidate| candidate.file.id == recorded);
+    }
+    // A zip RomM didn't list may hold anything, such as a scanned manual, so it's only looked
+    // inside when nothing else fits.
+    let fits = |candidate: &Candidate| !matches!(candidate.origin, Origin::UnlistedZip);
+    if candidates.iter().any(fits) {
+        candidates.retain(fits);
     }
     let candidate = match candidates.len() {
         0 if unlisted_zip => return Err(Skip::ZipNotListed),
@@ -693,6 +699,38 @@ mod tests {
         let zip = file(5, "Metroid Fusion (USA).zip");
         let metroid = game("Metroid", "gba", vec![zip]);
         assert_eq!(choose_for(metroid), Err(Skip::ZipNotListed));
+    }
+
+    #[test]
+    fn a_zip_is_looked_inside_only_when_the_game_has_no_file_of_its_own() {
+        // As RomM sends `Extras/Manual (USA).zip`, whose region would win.
+        let extra = || GameFile {
+            category: Some("game".into()),
+            is_top_level: false,
+            ..file(6, "Manual (USA).zip")
+        };
+        let choose = |files, recorded| {
+            let metroid = game("Metroid", "gba", files);
+            choose(&[metroid], &platforms(), &region_order(), true, |_| {
+                recorded
+            })
+            .remove(0)
+        };
+        for name in ["Metroid Fusion (USA).gba", "Metroid Fusion.gba"] {
+            let chosen = choose(vec![file(5, name), extra()], None).unwrap();
+            assert_eq!((chosen.file.id, chosen.unpack), (5, Unpack::No), "{name}");
+        }
+        // A zip whose contents RomM listed holds the game for sure.
+        let mut listed = file(5, "Metroid Fusion.zip");
+        listed.archive_members = Some(vec![ArchiveMember {
+            name: "Metroid Fusion.gba".into(),
+            size: 8388608,
+            md5_hash: None,
+        }]);
+        assert_eq!(choose(vec![listed, extra()], None).unwrap().file.id, 5);
+        // A game already copied out of a zip stays with it.
+        let files = vec![file(5, "Metroid Fusion (USA).gba"), extra()];
+        assert_eq!(choose(files, Some(6)).unwrap().file.id, 6);
     }
 
     #[test]
