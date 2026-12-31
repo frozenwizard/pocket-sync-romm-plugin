@@ -36,8 +36,8 @@ Neo Geo games work differently from the rest:
 
 RomM's web pages don't show these RomM memory cards, but your browser can download them:
 
-1. Sign in to RomM in your browser, then open the address the log gives after **Download:** when it backs a system save up, `<your RomM server>/api/memory-cards/<number>/content`. Without the log, `<your RomM server>/api/memory-cards` lists your RomM memory cards, each with its number, `id`, and its `name`.
-2. That's the newest version. For an older one, `/api/memory-cards/<number>/versions` lists them, each with its `download_path`.
+1. Sign in to RomM in your browser, then open the address the log gives after **Download:** when it backs a system save up, `<your RomM server>/api/memory-cards/<number>/content`. Without the log, `<your RomM server>/api/memory-cards` lists your RomM memory cards, each with its number, `id`, and its `name`. If you've synced more than one Pocket, their names are the same: this Pocket's have an `emulator` of `analogue-pocket-` and the first 8 characters of the `pocket_id` in `romm-sync/device.json` on its SD card.
+2. That's the newest version in that RomM memory card. For an older one, `<your RomM server>/api/memory-cards/<number>/versions` lists them, each with its `download_path`, which goes after your server's address. With **Create new backup**, each backup is a RomM memory card of its own instead: pick it by the date in its `name`.
 3. Unzip the download, and copy the file you want into its folder on the Pocket's SD card. This replaces the save of every game on that system, so keep a copy of the Pocket's file first.
 
 | System | Files | Folder on the SD card |

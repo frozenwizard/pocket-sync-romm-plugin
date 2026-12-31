@@ -858,7 +858,7 @@ pub const REASON_LINES: &[Key] = &[
     Key::BiosNotCopied,
     Key::BiosCopyingStopped,
     Key::SavesUnread,
-    Key::MemoryCardsUnread,
+    Key::RommMemoryCardsUnread,
     Key::SystemSaveUnread,
     Key::SystemSaveNotBackedUp,
     Key::StatesUnread,

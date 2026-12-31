@@ -1,4 +1,4 @@
-//! Backing up system saves in a sync: which ones RomM doesn't have, and uploading them to its
+//! Backing up system saves in a sync: which ones RomM doesn't have, and uploading them to RomM
 //! memory cards. See Architecture.md, section 10.9.
 
 use super::summary::SystemSavesCount;
@@ -9,7 +9,7 @@ use crate::pocket_sync::PocketSync;
 use crate::romm::ListError;
 use crate::romm::memory_cards::{self, MemoryCard, SaveFile, Version};
 use crate::romm::pairing::Permission;
-use crate::system_saves::{Destination, ToBackUp};
+use crate::system_saves::{CoreToBackUp, Destination};
 use crate::ui::{self, Key, PluginMessage, Strings};
 
 /// The permissions backing up system saves needs (Architecture §8).
@@ -43,7 +43,7 @@ pub fn back_up(
     copying: &Copying,
     label: &str,
     setting: SystemSavesSetting,
-    cores: &[ToBackUp],
+    cores: &[CoreToBackUp],
     pocket_sync: &mut impl PocketSync,
 ) -> Result<Option<SystemSavesCount>, PluginMessage> {
     if setting == SystemSavesSetting::Off {
@@ -56,7 +56,7 @@ pub fn back_up(
         match card.system_saves(to_back_up.core) {
             Ok(files) if files.is_empty() => {}
             Ok(files) => saves.push((to_back_up, files)),
-            Err(save) => unreadable.push((to_back_up.core.system, save)),
+            Err(save) => unreadable.push((strings.get(to_back_up.core.system_name), save)),
         }
     }
     if saves.is_empty() && unreadable.is_empty() {
@@ -76,13 +76,13 @@ pub fn back_up(
     let count = saves.len().to_string();
     let values = [("count", count.as_str()), ("host", host)];
     // Logged first: when the server can't be reached, Extism ends the call before anything else is.
-    pocket_sync.log(&strings.fill(Key::ReadingMemoryCards, &values));
+    pocket_sync.log(&strings.fill(Key::ReadingRommMemoryCards, &values));
     let listed = memory_cards::memory_cards(pocket_sync, copying.base, copying.sign_in, label);
     let memory_cards = match listed {
         Ok(memory_cards) => memory_cards,
         Err(ListError::Request(error)) => {
             let reason = request_error(strings, host, error);
-            let line = ui::with_reason(strings, Key::MemoryCardsUnread, &[], &reason);
+            let line = ui::with_reason(strings, Key::RommMemoryCardsUnread, &[], &reason);
             pocket_sync.log(&line);
             return Ok(Some(counted));
         }
@@ -106,7 +106,7 @@ pub fn back_up(
             Ok(BackedUp::Uploaded) => counted.uploaded += 1,
             Err(ListError::Request(error)) => {
                 let reason = request_error(strings, host, error);
-                let system = [("system", to_back_up.core.system)];
+                let system = [("system", strings.get(to_back_up.core.system_name))];
                 let key = Key::SystemSaveNotBackedUp;
                 pocket_sync.log(&ui::with_reason(strings, key, &system, &reason));
                 continue;
@@ -141,7 +141,7 @@ impl Backup<'_> {
     /// weren't.
     fn back_up_core(
         &self,
-        to_back_up: &ToBackUp,
+        to_back_up: &CoreToBackUp,
         files: &[SaveFile],
         memory_cards: &[MemoryCard],
         pocket_sync: &mut impl PocketSync,
@@ -170,7 +170,7 @@ impl Backup<'_> {
             true => core.creating_new(&own, last_dated_is_empty, &clock::now()),
             false => core.overwriting(&own),
         };
-        let system = [("system", core.system)];
+        let system = [("system", self.strings.get(core.system_name))];
         pocket_sync.write(&self.strings.fill(Key::BackingUpSystemSave, &system));
         let uploaded = self.upload(to_back_up, files, destination, pocket_sync);
         end_line(self.strings, uploaded.is_ok(), pocket_sync);
@@ -194,7 +194,7 @@ impl Backup<'_> {
     /// card's ID.
     fn upload(
         &self,
-        to_back_up: &ToBackUp,
+        to_back_up: &CoreToBackUp,
         files: &[SaveFile],
         destination: Destination,
         pocket_sync: &mut impl PocketSync,
@@ -288,7 +288,7 @@ mod tests {
             base: &base_url(HOST).unwrap(),
             sign_in: &test_sign_in("rmm_x"),
         };
-        let to_back_up = |folder: &&str| ToBackUp {
+        let to_back_up = |folder: &&str| CoreToBackUp {
             core: test_sharing_core(folder),
             system_id: Some(40),
         };
@@ -328,7 +328,7 @@ mod tests {
     }
 
     #[test]
-    fn a_first_backup_makes_a_memory_card_named_after_the_core() {
+    fn a_first_backup_makes_a_romm_memory_card_named_after_the_core() {
         let root = card_with("saves");
         let mut romm = romm(&[]);
         assert_eq!(
@@ -498,12 +498,12 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_uploaded_when_romms_memory_cards_cant_be_read() {
+    fn nothing_is_uploaded_when_the_romm_memory_cards_cant_be_read() {
         let root = card_with("saves");
         let strings = Strings::new("en-US");
         let list = url(&format!("?emulator={LABEL}"));
         let reason = request_error(&strings, HOST, RequestError::Unexpected(500));
-        let unread = ui::with_reason(&strings, Key::MemoryCardsUnread, &[], &reason);
+        let unread = ui::with_reason(&strings, Key::RommMemoryCardsUnread, &[], &reason);
         let off = "⏭️ Backing up system saves is off: it needs assets.read, assets.write.";
         for (status, line) in [(500, unread.as_str()), (403, off)] {
             let mut romm = romm(&[]);

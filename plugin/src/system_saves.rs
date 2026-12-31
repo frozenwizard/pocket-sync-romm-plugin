@@ -8,12 +8,13 @@ use crate::card::{NEO_GEO_CORE, NEO_GEO_PLATFORM};
 use crate::manifest::Manifest;
 use crate::romm::Game;
 use crate::romm::memory_cards::MemoryCard;
+use crate::ui::Key;
 
 /// A core whose games share saves.
 #[derive(Debug, PartialEq)]
 pub struct SharingCore {
     /// Its system's name, for the log.
-    pub system: &'static str,
+    pub system_name: Key,
     /// Its folder in `Cores/`, such as `jakesjews.GameCom`, which its RomM memory card is named
     /// after.
     pub folder: &'static str,
@@ -32,7 +33,7 @@ pub struct SharingCore {
 /// gets a row once it does.
 pub const SHARING_CORES: [SharingCore; 4] = [
     SharingCore {
-        system: "Neo Geo",
+        system_name: Key::NeoGeo,
         folder: NEO_GEO_CORE,
         platform: NEO_GEO_PLATFORM,
         files: &["backup.bak"],
@@ -40,21 +41,21 @@ pub const SHARING_CORES: [SharingCore; 4] = [
         systems: &["neogeomvs", "neogeoaes"],
     },
     SharingCore {
-        system: "Game.com",
+        system_name: Key::GameCom,
         folder: "jakesjews.GameCom",
         platform: "gamecom",
         files: &["gamecom.sav"],
         systems: &["game-dot-com"],
     },
     SharingCore {
-        system: "Atari 7800",
+        system_name: Key::Atari7800,
         folder: "Miasmark.7800",
         platform: "7800",
         files: &["hsc.sav", "savekey.sav"],
         systems: &["atari7800"],
     },
     SharingCore {
-        system: "Atari 2600",
+        system_name: Key::Atari2600,
         folder: "Miasmark.2600",
         platform: "2600",
         files: &["savekey.sav", "fa2.sav"],
@@ -74,7 +75,7 @@ pub struct CoreMemoryCards<'a> {
 
 /// A core whose system saves a sync backs up.
 #[derive(Debug, PartialEq)]
-pub struct ToBackUp {
+pub struct CoreToBackUp {
     pub core: &'static SharingCore,
     /// RomM's ID for the system a new RomM memory card for them goes under (`system_id`).
     pub system_id: Option<u64>,
@@ -82,10 +83,10 @@ pub struct ToBackUp {
 
 /// The cores whose system saves a sync backs up: those with a game of their platform in `manifest`,
 /// games about to be removed included. `games` are the Pocket collection's.
-pub fn to_back_up(manifest: &Manifest, games: &[Game]) -> Vec<ToBackUp> {
+pub fn cores_to_back_up(manifest: &Manifest, games: &[Game]) -> Vec<CoreToBackUp> {
     let cores = SHARING_CORES.iter().filter(|core| core.has_games(manifest));
     cores
-        .map(|core| ToBackUp {
+        .map(|core| CoreToBackUp {
             core,
             system_id: core.system_id(manifest, games),
         })

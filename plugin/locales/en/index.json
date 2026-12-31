@@ -161,6 +161,12 @@
     "system_saves": "System saves:\n    Backed up to RomM: {uploaded}\n    Already in RomM: {in_romm}\n    Not backed up: {not_backed_up}",
     "memories": "Memories:\n    Backed up to RomM: {uploaded}\n    Already in RomM: {in_romm}\n    Not backed up: {not_backed_up}"
   },
+  "systems": {
+    "neo_geo": "Neo Geo",
+    "game_com": "Game.com",
+    "atari_7800": "Atari 7800",
+    "atari_2600": "Atari 2600"
+  },
   "log": {
     "setting_saved": "✅ {setting}: now {state}.",
     "system_saves_setting_saved": "✅ {setting}: now set to \"{choice}\".",
@@ -346,8 +352,8 @@
     "no_neo_geo_zip": "⚠️ RomM has no copy the core takes of these Neo Geo BIOS files: {paths}. Upload MAME's neogeo.zip, which holds them, to the firmware of RomM's {system} system to have them copied.",
     "not_in_neo_geo_zip": "⚠️ BIOS file {path} wasn't copied: {file} on RomM's {system} system doesn't hold the version the Neo Geo core takes. Upload a newer neogeo.zip from MAME there to have it copied.",
     "bios_copied": "BIOS files copied: {copied} of {total}",
-    "reading_memory_cards": "Checking {host} for system saves already backed up (on this Pocket: {count})…",
-    "memory_cards_unread": "❌ Couldn't read this Pocket's RomM memory cards. {reason} No system saves were backed up.",
+    "reading_romm_memory_cards": "Checking {host} for system saves already backed up (on this Pocket: {count})…",
+    "romm_memory_cards_unread": "❌ Couldn't read this Pocket's RomM memory cards. {reason} No system saves were backed up.",
     "system_saves_not_allowed": "⏭️ Backing up system saves is off: it needs {permissions}.",
     "system_save_unread": "❌ Couldn't read {path} on the card: {reason}. {system}'s system save wasn't backed up.",
     "backing_up_system_save": "Backing up {system}'s system save to RomM…",

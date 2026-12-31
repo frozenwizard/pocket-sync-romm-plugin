@@ -752,7 +752,7 @@ Some cores keep one save file, or two, for every game of a system, instead of on
    - **Create new backup**: the first version of a new one, whose name has the date and time after the core's, in UTC: `jakesjews.GameCom 2026-12-30 18:04 UTC`. When the last one made this way has no version yet, as when its upload failed, that one is used instead.
 7. **When:** after the saves in step 4 of [5.2](#52-sync-now), before Memories, and before any game is removed, so a system whose last game is leaving gets one last backup. The **Saves** setting doesn't affect it.
 8. **Failures:** a file that can't be read, or an upload that fails, is logged with why. The core's other files aren't uploaded without it, the other cores go on, and the next sync tries again. When RomM's list can't be fetched, nothing is uploaded, and when pairing didn't grant what an upload needs, the cores left aren't tried. No game stays on the Pocket for it.
-9. **The log** first says it's checking RomM, and for how many cores. Each core it uploads gets "Backing up Game.com's system save to RomM… ✅", and below that where to download it, `<RomM's address>/api/memory-cards/<id>/content`, which a browser signed in to RomM opens. It ends with how many RomM already had.
+9. **The log** first says which files couldn't be read, then that it's checking RomM, and for how many cores. Each core it uploads gets "Backing up Game.com's system save to RomM… ✅", and below that where to download it, `<RomM's address>/api/memory-cards/<id>/content`, which a browser signed in to RomM opens. It ends with how many cores' RomM already had, if any.
 
 ## 11. Install on device
 
