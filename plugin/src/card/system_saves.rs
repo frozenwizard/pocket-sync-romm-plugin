@@ -22,25 +22,11 @@ impl Card {
     pub fn system_saves(&self, core: &SharingCore) -> Result<Vec<SaveFile>, UnreadableSave> {
         let mut saves = Vec::new();
         for name in core.files {
-            if let Some(contents) = self.system_save(core, name)? {
-                saves.push(SaveFile { name, contents });
-            }
-        }
-        Ok(saves)
-    }
-
-    /// What's in `core`'s system save `name`, or `None` when it isn't on the card. It's the one in
-    /// the platform's folder, or else the one in the core's own: Neo Geo's may be in either
-    /// (docs/research/system-saves.md, "Where the files are").
-    fn system_save(
-        &self,
-        core: &SharingCore,
-        name: &str,
-    ) -> Result<Option<Vec<u8>>, UnreadableSave> {
-        for folder in ["common", core.folder] {
-            let path = format!("{SAVES}/{}/{folder}/{name}", core.platform);
+            // Not the core's own folder: the `backup.bak` Neo Geo's has there is the one its zip
+            // ships (docs/research/system-saves.md, "Where the files are").
+            let path = format!("{SAVES}/{}/common/{name}", core.platform);
             match fs::read(self.root.join(&path)) {
-                Ok(contents) => return Ok(Some(contents)),
+                Ok(contents) => saves.push(SaveFile { name, contents }),
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => {
                     let error = error.into();
@@ -48,7 +34,7 @@ impl Card {
                 }
             }
         }
-        Ok(None)
+        Ok(saves)
     }
 }
 
@@ -94,13 +80,13 @@ mod tests {
     }
 
     #[test]
-    fn a_system_save_may_be_in_the_cores_own_folder() {
-        let own = ("ng/Mazamars312.NeoGeo/backup.bak", "own");
-        let common = ("ng/common/backup.bak", "common");
+    fn the_backup_bak_neo_geos_core_ships_isnt_read() {
+        let shipped = ("ng/Mazamars312.NeoGeo/backup.bak", "shipped");
+        let written = ("ng/common/backup.bak", "scores");
         let read = |files: &[_]| system_saves("Mazamars312.NeoGeo", files);
-        assert_eq!(read(&[own]), [("backup.bak", b"own".to_vec())]);
-        let from_common = [("backup.bak", b"common".to_vec())];
-        assert_eq!(read(&[own, common]), from_common);
+        assert_eq!(read(&[shipped]), []);
+        let scores = [("backup.bak", b"scores".to_vec())];
+        assert_eq!(read(&[shipped, written]), scores);
     }
 
     #[test]
