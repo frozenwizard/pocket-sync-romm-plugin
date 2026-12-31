@@ -581,11 +581,11 @@ Answers (`endpoints/snapshots.py:638-660, 778-797`; `handler/snapshots/write.py:
 
 RomM's saves for the emulators it streams, which belong to a user rather than a game. The plugin keeps system saves in them ([system-saves.md](system-saves.md)). Read from RomM 5.5.2. On `master` on 2026-12-30 the calls the plugin makes work the same.
 
-- **`GET /api/memory-cards?emulator=…`** → the user's own `MemoryCardSchema`s, the last uploaded to first: `id`, `user_id`, `emulator`, `platform_id`, `name`, `slot`, `is_public`, `created_at`, `updated_at`. Those on a system hidden from the user are left out.
+- **`GET /api/memory-cards?emulator=…`** → the user's own `MemoryCardSchema`s, the last changed first (`updated_at`): `id`, `user_id`, `emulator`, `platform_id`, `name`, `slot`, `is_public`, `created_at`, `updated_at`. An upload moves one to the front, but so does renaming it or making it public, so the first isn't always the last uploaded to. Those on a system hidden from the user are left out.
 - **`POST /api/memory-cards`**, JSON `{"name": "…", "emulator": "…", "platform_id": 4, "is_public": false}` → `MemoryCardSchema`, with no version yet.
   - `name` up to 255 characters, and not unique. `emulator` up to 50, matching `^[A-Za-z0-9][A-Za-z0-9 ._-]*$`, or `400`.
   - `platform_id` may be left out. `404` when the user can't see that system.
-- **`GET /api/memory-cards/{id}/versions`** → its versions, newest first: `id`, `memory_card_id`, `file_name`, `file_size_bytes`, `content_hash` (may be `null`), `download_path`, `missing_from_fs`, `created_at`, `updated_at`. Listing them checks that each file is still there.
+- **`GET /api/memory-cards/{id}/versions`** → its versions, newest first: `id`, `memory_card_id`, `file_name`, `file_size_bytes`, `content_hash` (may be `null`), `download_path`, `missing_from_fs`, `created_at`, `updated_at`. Listing them checks that each file is still there. IDs go up with each upload, whichever RomM memory card it's to, so they tell which of two versions is newer.
 - **`POST /api/memory-cards/{id}/versions`**, multipart `cardFile`, a zip of up to 256 MiB, unpacked too → the new version. Not a zip, or one with a path outside its folder or a symlink, gets `400`; too big, `413`.
   - It's always the newest version, even when it's the same as an older one. Nothing deletes old versions, and there's no conflict check.
 - **`content_hash`** is over what the zip holds, not the zip: the MD5 of a `<name>:<MD5 in hex>` line for each file, sorted by name and joined by `\n` (`hash_zip_contents`, `backend/handler/filesystem/assets_handler.py`). So it can be worked out from the files, however they're compressed.

@@ -1,12 +1,12 @@
 # System saves
 
-**Status:** research notes, 2026-12-30. Which Pocket cores keep one save file for every game of a system, and how RomM's memory cards can hold it. [Architecture §10.9](../Architecture.md#109-system-saves) is the design. Read from source and docs: nothing here was tried on a Pocket, and only the upload was tried on a RomM server.
+**Status:** research notes, 2026-12-30. Which Pocket cores keep one save file for every game of a system, and how RomM memory cards can hold it. [Architecture §10.9](../Architecture.md#109-system-saves) is the design. Read from source and docs: nothing here was tried on a Pocket, and only the upload was tried on a RomM server.
 
 ## Summary
 
 - Most cores keep one save for each game, which save sync covers. A few keep one file, or two, that every game of the system shares: a **system save**.
 - Four systems the plugin syncs have one: Neo Geo, Game.com, Atari 7800 and Atari 2600.
-- RomM's save channels can't hold one, since a channel belongs to one game's file. RomM's **memory cards** can: they belong to a user, not a game, and take any zip.
+- RomM's save channels can't hold one, since a channel belongs to one game's file. **RomM memory cards** can: they belong to a user, not a game, and take any zip.
 - A core's `data.json` doesn't reliably say which saves are shared, so the plugin needs a table checked by hand.
 
 ## Which cores share a save
@@ -44,7 +44,7 @@ Found by reading the save slots in `data.json` of the newest release of all 613 
 ### Where the files are
 
 - Bit 1 of `parameters` puts a slot's file in the core's own folder. It's clear for all six files of the synced systems, so by Analogue's docs they're in `Saves/<platform>/common/`. Game.com's README says so too.
-- **Neo Geo isn't sure.** Mazamars312's release zip ships a `backup.bak` in `Saves/ng/Mazamars312.NeoGeo/`. NeoMillie, whose slot has the same settings, documents `Saves/ng/common/backup.bak`. A Pocket's card has to show which one the core writes.
+- **Neo Geo isn't sure.** Mazamars312's release zip ships a `backup.bak` in `Saves/ng/Mazamars312.NeoGeo/`. NeoMillie, whose slot has the same settings, documents `Saves/ng/common/backup.bak`. The Pocket picks the folder from the slot's settings, so `common` is likelier, and both cores would then share the file. A game's own save being in `Saves/ng/Mazamars312.NeoGeo/` says nothing about it: that save is named after the game's instance JSON, and goes where the JSON is. A Pocket's card has to show which one the core writes.
 
 ### Blank files
 
@@ -59,13 +59,13 @@ A core can have the Pocket save a file no game has used, filled with one repeate
 
 The maintainer decided to back blank ones up like any other: a blank save is valid.
 
-## RomM's memory cards
+## RomM memory cards
 
 There since RomM 5.3.0, so every server the plugin accepts has them. The calls are in [romm-api.md](romm-api.md#memory-cards).
 
 - **Made for streaming.** RomM uses them for the emulators it streams (PCSX2, Dolphin). Its docs don't mention other uses. The code takes any emulator name and doesn't look at what a zip's files are. A later RomM could.
 - **What one holds:** a name (up to 255 characters, not unique), an emulator (up to 50), a system, whether it's public, and its versions. The emulator and system are fixed once it's made. There are no notes, tags or device.
-- **Every upload is a new version,** even one identical to the last. RomM never deletes old ones, and only the whole memory card can be deleted. So the plugin compares before it uploads.
+- **Every upload is a new version,** even one identical to the last. RomM never deletes old ones, and only the whole RomM memory card can be deleted. So the plugin compares before it uploads.
 - **Comparing needs no download:** RomM gives each version's hash, which can be worked out from the files ([romm-api.md](romm-api.md#memory-cards)).
 - **RomM's web pages don't show ours.** The **Memory cards** tab is only on systems streamed with memory card sync, and lists only that emulator's. `GET /api/memory-cards` lists them, and works in a browser signed in to RomM.
 - **RomM's page can't put an old version back,** and a RomM memory card holds no conflict check: the last upload wins.

@@ -275,6 +275,7 @@ The plugin is one Rust crate with modules split along these lines. Logic that do
 | `clock` | The time now, as RFC 3339, for the plugin's files |
 | `saves` | Decisions, upload, download, conflicts |
 | `memories` | Finding the Memories cores made, reading each one's header and picture, and matching it to its game ([10.8](#108-memories)) |
+| `system_saves` | The cores whose games share saves, and which RomM memory cards each core's go to ([10.9](#109-system-saves)) |
 | `installs` | (M6) Claiming, adding to the collection, reporting outcomes |
 | `store` | Save backups in `host/backups/` |
 
@@ -730,7 +731,7 @@ Each upload sets the game's "last played" in RomM to the time of the upload, whi
 
 ### 10.9 System saves
 
-Some cores keep one save file, or two, for every game of a system, instead of one for each game: a **system save**. A save channel belongs to one game's file ([8.2](#82-save-rules-that-matter)), so it can't hold one. When the **System saves** setting is on ([5.5](#55-options-and-settings)), a sync backs them up to RomM's memory cards, which belong to a user rather than a game. Which cores have one, and what RomM does with a memory card, are in [research/system-saves.md](research/system-saves.md).
+Some cores keep one save file, or two, for every game of a system, instead of one for each game: a **system save**. A save channel belongs to one game's file ([8.2](#82-save-rules-that-matter)), so it can't hold one. When the **System saves** setting is on ([5.5](#55-options-and-settings)), a sync backs them up to RomM memory cards, which belong to a user rather than a game. Which cores have one, and what RomM does with a RomM memory card, are in [research/system-saves.md](research/system-saves.md).
 
 1. **Backup only.** The plugin only reads system saves: it never writes, renames or deletes one, and can't put one back. It never deletes a RomM memory card either. The README says how to put one back by hand.
 2. **Which ones:** those in this table, on a platform the manifest has a game on, games about to be removed included. The table is checked by hand, since a core's `data.json` doesn't reliably say which saves are shared.
@@ -746,11 +747,11 @@ Some cores keep one save file, or two, for every game of a system, instead of on
 3. **In RomM:** a private RomM memory card named after the core's folder, such as `jakesjews.GameCom`. Its `emulator` is the label of the Pocket's channels, `analogue-pocket-<first 8 hex digits of the Pocket ID>` ([10.1](#101-where-saves-live)), so each Pocket has its own. Its system is the one the platform's synced games are on in RomM; for Neo Geo, `neogeomvs` when they're on both, since the backup RAM is the arcade board's. RomM can't change it later. When none of those games is in the Pocket collection any more, it's made without a system.
 4. **Contents:** each version is a zip of all the core's files, under their own names, without folders. A player who copied a `Saves` folder onto the card by hand could replace every save on it ([research](research/system-saves.md#putting-one-back-by-hand)).
 5. **Finding it:** the plugin lists the Pocket's RomM memory cards by `emulator`. A core's are those with the core's name, alone or followed by a date and time as in 6. Nothing is recorded on the Pocket. So one deleted in RomM is made again, and one renamed is left alone and another made.
-6. **What's uploaded:** nothing, when the newest version among the core's RomM memory cards holds the same files, which RomM's hash of it says without a download, and RomM still has its zip. Otherwise, by the setting:
+6. **What's uploaded:** nothing, when the newest version among the core's RomM memory cards holds the same files, which RomM's hash of it says without a download, and RomM still has its zip. The newest version is the one with the highest ID, not the first RomM lists: it lists first the RomM memory card changed last, and making one public changes it too. Otherwise, by the setting:
    - **Overwrite existing backup**, the usual value: a new version of the one named after the core alone, made if there's none. RomM keeps its older versions, and deletes none.
-   - **Create new backup**: the first version of a new one, whose name has the date and time after the core's, in UTC: `jakesjews.GameCom 2026-12-30 18:04 UTC`. When the core's newest one has no version yet, as when its upload failed, that one is used instead.
+   - **Create new backup**: the first version of a new one, whose name has the date and time after the core's, in UTC: `jakesjews.GameCom 2026-12-30 18:04 UTC`. When the last one made this way has no version yet, as when its upload failed, that one is used instead.
 7. **When:** after the saves in step 4 of [5.2](#52-sync-now), before Memories, and before any game is removed, so a system whose last game is leaving gets one last backup. The **Saves** setting doesn't affect it.
-8. **Failures:** a file that can't be read, or an upload that fails, is logged with why. The core's other files aren't uploaded without it, the other cores go on, and the next sync tries again. When RomM's list can't be fetched, nothing is uploaded. No game stays on the Pocket for it.
+8. **Failures:** a file that can't be read, or an upload that fails, is logged with why. The core's other files aren't uploaded without it, the other cores go on, and the next sync tries again. When RomM's list can't be fetched, nothing is uploaded, and when pairing didn't grant what an upload needs, the cores left aren't tried. No game stays on the Pocket for it.
 9. **The log** says "Backing up Game.com's system save to RomM… ✅" for each core, then where to download it, `<RomM's address>/api/memory-cards/<id>/content`, which a browser signed in to RomM opens. It ends with how many RomM already had.
 
 ## 11. Install on device
@@ -944,7 +945,7 @@ Each milestone is small, tested commits, with its tests passing before the next 
 | M4 | Saves | RomM 5.5 required, Pocket channels, decisions, conflicts, backups, final sync for removed games |
 | NG | Neo Geo | Neo Geo games in Darksoft format, as folders and as zips, through Mazamars312.NeoGeo's instance JSONs ([9.6](#96-neo-geo-games)); their BIOS files from `neogeo.zip` ([9.5](#95-bios-files)); their memory card saves ([10.1](#101-where-saves-live)) |
 | MEM | Memories | The Memories cores made backed up to their games' states in RomM, with their pictures, when the **Memories** setting is on ([10.8](#108-memories)); the README explains the setting and its effect on RomM's "last played"; the v0.4.0 release |
-| SYS | System saves | The saves every game of a system shares, on the Neo Geo, Game.com, Atari 7800 and Atari 2600 cores that have them, backed up to RomM's memory cards as the **System saves** setting says ([10.9](#109-system-saves)); the README explains the setting and how to put one back by hand, tried once on a real Pocket; the v0.5.0 release |
+| SYS | System saves | The saves every game of a system shares, on the Neo Geo, Game.com, Atari 7800 and Atari 2600 cores that have them, backed up to RomM memory cards as the **System saves** setting says ([10.9](#109-system-saves)); the README explains the setting and how to put one back by hand, tried once on a real Pocket; the v0.5.0 release |
 | M5 | First stable release (v1) | Each mapped system checked on a real Pocket, its cores' BIOS files in the table of known ones ([9.5](#95-bios-files)), README, `plugin.json`, the v1.0.0 release, a real-Pocket test on all three operating systems |
 | M6 | Install on device | Accept installs, claim, add to the collection, report outcomes |
 | Later | Shared saves (per system), Restore deleted saves (Settings), translations into other languages, Restore Memories, pupdate, fetching only changed games ([9.3](#93-planning), end), Neo Geo BIOS files from other systems and the other Neo Geo cores ([section 2](#2-scope)) | |
