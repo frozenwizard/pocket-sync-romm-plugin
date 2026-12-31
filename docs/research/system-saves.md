@@ -1,6 +1,6 @@
 # System saves
 
-**Status:** research notes, 2026-12-30. Which Pocket cores keep one save file for every game of a system, and how RomM memory cards can hold it. [Architecture §10.9](../Architecture.md#109-system-saves) is the design. Read from source and docs: nothing here was tried on a Pocket, and only the upload was tried on a RomM server.
+**Status:** research notes, 2026-12-30. Which Pocket cores keep one save file for every game of a system, and how RomM memory cards can hold it. [Architecture §10.9](../Architecture.md#109-system-saves) is the design. Read from source and docs, except where Neo Geo's file is, which was read off a Pocket's card. Only the upload was tried on a RomM server.
 
 ## Summary
 
@@ -44,7 +44,9 @@ Found by reading the save slots in `data.json` of the newest release of all 613 
 ### Where the files are
 
 - Bit 1 of `parameters` puts a slot's file in the core's own folder. It's clear for all six files of the synced systems, so by Analogue's docs they're in `Saves/<platform>/common/`. Game.com's README says so too.
-- **Neo Geo isn't sure.** Mazamars312's release zip ships a `backup.bak` in `Saves/ng/Mazamars312.NeoGeo/`. NeoMillie, whose slot has the same settings, documents `Saves/ng/common/backup.bak`. The Pocket picks the folder from the slot's settings, so `common` is likelier, and both cores would then share the file. A game's own save being in `Saves/ng/Mazamars312.NeoGeo/` says nothing about it: that save is named after the game's instance JSON, and goes where the JSON is. A Pocket's card has to show which one the core writes.
+- **Neo Geo's is in `common` too.** On a Pocket's card with Mazamars312.NeoGeo 0.8.1, read 2026-12-30, `Saves/ng/common/backup.bak` was written in the same second as the save of the last game played. NeoMillie, whose slot has the same settings, documents that path too, so the two cores would share the file.
+  - The `backup.bak` in `Saves/ng/Mazamars312.NeoGeo/` isn't a save. It was still identical to the one in the core's release zip, though a game had been played since it was put there.
+  - A game's own save is in `Saves/ng/Mazamars312.NeoGeo/` because it's named after the game's instance JSON, and goes where the JSON is.
 
 ### Blank files
 

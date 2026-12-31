@@ -111,7 +111,7 @@ The ROM slots have no fixed `filename` and aren't instance JSONs, so the plugin'
 | Save | File on the card |
 |---|---|
 | Memory card, one for each game | `Saves/ng/<author>.<core>/<instance JSON's name>.sav`; for a JSON in a folder inside the core's, the same folder in `Saves/` |
-| Backup RAM, the MVS board's settings, high scores and bookkeeping, one for every game | `backup.bak`: `Saves/ng/common/` for NeoMillie; Mazamars312's zip ships one, already set up, in `Saves/ng/Mazamars312.NeoGeo/` |
+| Backup RAM, the MVS board's settings, high scores and bookkeeping, one for every game | `Saves/ng/common/backup.bak`, with both cores. The one Mazamars312's zip ships in `Saves/ng/Mazamars312.NeoGeo/` is never written ([system-saves.md](system-saves.md#where-the-files-are)) |
 
 - The memory card slot's `parameters` are 36. Analogue's docs: bit 2 gives a "Filename cloned from slot 0, with this slot's extension"; slot 0 is the instance JSON. Bit 5 fills the memory with `0xFF` when there's no file. A card had `Saves/ng/Mazamars312.NeoGeo/Metal Slug 2.sav`. NeoMillie's manual puts a clone set's save in `_alternatives/`, as its JSON is.
 - `backup.bak` has a fixed name, so every game loads the same file. A real MVS board keeps this memory on the motherboard, shared by every cartridge; the home AES has none and saves to memory cards. Both cores have an AES/MVS switch in their menu: in MVS mode games keep their settings and high scores in the backup RAM.
