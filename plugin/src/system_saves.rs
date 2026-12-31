@@ -2,6 +2,8 @@
 //! memory card each core's go to. See Architecture.md, section 10.9, and
 //! docs/research/system-saves.md.
 
+use std::cmp::Reverse;
+
 use crate::card::{NEO_GEO_CORE, NEO_GEO_PLATFORM};
 use crate::manifest::Manifest;
 use crate::romm::Game;
@@ -54,6 +56,16 @@ pub const SHARING_CORES: [SharingCore; 4] = [
     },
 ];
 
+/// The RomM memory cards that hold a core's system saves.
+#[derive(Debug, PartialEq)]
+pub struct CoreMemoryCards<'a> {
+    /// The one named after the core alone, which each overwriting backup adds a version to.
+    pub undated: Option<&'a MemoryCard>,
+    /// Those named with a date too, the last made first. Each holds one backup, so the first with
+    /// a version holds the newest of theirs.
+    pub dated: Vec<&'a MemoryCard>,
+}
+
 /// Where a core's system saves are uploaded.
 #[derive(Debug, PartialEq)]
 pub enum Destination {
@@ -83,36 +95,45 @@ impl SharingCore {
         })
     }
 
-    /// Those of `memory_cards`, a Pocket's, that hold its system saves, in the same order: named
-    /// after it alone, or with a date (`dated_name`). One renamed in RomM isn't its any more.
-    pub fn memory_cards<'a>(&self, memory_cards: &'a [MemoryCard]) -> Vec<&'a MemoryCard> {
-        let is_its = |card: &&MemoryCard| card.name == self.folder || self.is_dated(&card.name);
-        memory_cards.iter().filter(is_its).collect()
+    /// Those of `memory_cards`, a Pocket's, that hold its system saves: named after it alone, or with
+    /// a date (`dated_name`). One renamed in RomM isn't its any more.
+    pub fn memory_cards<'a>(&self, memory_cards: &'a [MemoryCard]) -> CoreMemoryCards<'a> {
+        // By ID, which goes up with each one made: making one public changes the order RomM lists
+        // them in.
+        let mut last_made_first: Vec<_> = memory_cards.iter().collect();
+        last_made_first.sort_by_key(|memory_card| Reverse(memory_card.id));
+        let mut own = last_made_first.iter().copied();
+        let undated = own.find(|memory_card| memory_card.name == self.folder);
+        last_made_first.retain(|memory_card| self.is_dated(&memory_card.name));
+        CoreMemoryCards {
+            undated,
+            dated: last_made_first,
+        }
     }
 
-    /// Where to upload its system saves at `now` (`clock::now`), when `newest`, the last uploaded
-    /// to of its RomM memory cards, doesn't hold them: one named after it alone, or, to
-    /// `create_new`, another, named with the date. `own` are all of its RomM memory cards.
+    /// Where a backup that overwrites the last one is uploaded, with `own`, its RomM memory cards.
+    pub fn overwriting(&self, own: &CoreMemoryCards) -> Destination {
+        match own.undated {
+            Some(memory_card) => Destination::Existing(memory_card.id),
+            None => Destination::New(self.folder.into()),
+        }
+    }
+
+    /// Where a new backup is uploaded, with `own`, its RomM memory cards: another one, named with
+    /// the date and time `now` (`clock::now`).
     ///
     /// Making one and uploading to it are two requests, so an upload that fails leaves one without
-    /// a version. When `newest_is_empty`, it's used rather than making another each time.
-    pub fn destination(
+    /// a version. When the last dated one is such, as `last_is_empty` says, it's used rather than
+    /// making another each time.
+    pub fn creating_new(
         &self,
-        create_new: bool,
-        own: &[&MemoryCard],
-        newest_is_empty: bool,
+        own: &CoreMemoryCards,
+        last_is_empty: bool,
         now: &str,
     ) -> Destination {
-        let existing = if create_new {
-            let newest = own.first().filter(|_| newest_is_empty);
-            newest.filter(|card| self.is_dated(&card.name))
-        } else {
-            own.iter().find(|card| card.name == self.folder)
-        };
-        match existing {
-            Some(card) => Destination::Existing(card.id),
-            None if create_new => Destination::New(self.dated_name(now)),
-            None => Destination::New(self.folder.into()),
+        match own.dated.first() {
+            Some(memory_card) if last_is_empty => Destination::Existing(memory_card.id),
+            _ => Destination::New(self.dated_name(now)),
         }
     }
 
@@ -157,12 +178,13 @@ mod tests {
         test_sharing_core("jakesjews.GameCom")
     }
 
+    /// RomM memory cards with these names, made in this order: their IDs go up from 1.
     fn memory_cards(names: &[&str]) -> Vec<MemoryCard> {
-        let card = |(index, name): (usize, &&str)| MemoryCard {
+        let memory_card = |(index, name): (usize, &&str)| MemoryCard {
             id: index as u64 + 1,
             name: (*name).into(),
         };
-        names.iter().enumerate().map(card).collect()
+        names.iter().enumerate().map(memory_card).collect()
     }
 
     /// A manifest with games of these IDs on these platforms.
@@ -193,7 +215,7 @@ mod tests {
     }
 
     #[test]
-    fn a_memory_card_goes_under_the_system_the_pockets_games_are_on() {
+    fn a_romm_memory_card_goes_under_the_system_the_pockets_games_are_on() {
         let manifest = manifest(&[(1, "gamecom"), (2, "ng"), (3, "ng")]);
         let on_pocket = game(1, "game-dot-com", 40);
         assert_eq!(gamecom().system_id(&manifest, &[on_pocket]), Some(40));
@@ -204,7 +226,7 @@ mod tests {
     }
 
     #[test]
-    fn neo_geos_memory_card_goes_under_the_arcade_system_when_games_are_on_both() {
+    fn neo_geos_romm_memory_card_goes_under_the_arcade_system_when_games_are_on_both() {
         let neo_geo = test_sharing_core("Mazamars312.NeoGeo");
         let manifest = manifest(&[(2, "ng"), (3, "ng")]);
         let home = || game(2, "neogeoaes", 50);
@@ -215,7 +237,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cores_memory_cards_are_named_after_it_alone_or_with_a_date() {
+    fn a_cores_romm_memory_cards_are_named_after_it_alone_or_with_a_date() {
         let all = memory_cards(&[
             "jakesjews.GameCom 2026-12-30 18:04 UTC",
             "jakesjews.GameCom",
@@ -228,54 +250,67 @@ mod tests {
             // As long as a date, with a character of two bytes.
             "jakesjews.GameCom 2026-12-30 18:04 Ué",
         ]);
-        let ids: Vec<_> = gamecom()
-            .memory_cards(&all)
-            .iter()
-            .map(|card| card.id)
-            .collect();
-        assert_eq!(ids, [1, 2]);
+        let own = gamecom().memory_cards(&all);
+        assert_eq!(own.undated.unwrap().id, 2);
+        assert_eq!(ids(&own.dated), [1]);
     }
 
-    /// Where Game.com's system save goes with RomM memory cards `names`, the last uploaded to
-    /// first.
-    fn destination(create_new: bool, names: &[&str], newest_is_empty: bool) -> Destination {
-        let all = memory_cards(names);
-        let own = gamecom().memory_cards(&all);
-        gamecom().destination(create_new, &own, newest_is_empty, NOW)
+    fn ids(memory_cards: &[&MemoryCard]) -> Vec<u64> {
+        memory_cards.iter().map(|it| it.id).collect()
     }
 
     #[test]
-    fn overwriting_uses_the_memory_card_named_after_the_core_alone() {
+    fn dated_romm_memory_cards_are_the_last_made_first_whatever_order_romm_lists_them_in() {
+        let dated = [
+            "jakesjews.GameCom 2026-12-28 09:00 UTC",
+            "jakesjews.GameCom 2026-12-29 09:00 UTC",
+            "jakesjews.GameCom 2026-12-30 09:00 UTC",
+        ];
+        let mut all = memory_cards(&dated);
+        // As when the first was made public last.
+        all.swap(1, 2);
+        assert_eq!(ids(&gamecom().memory_cards(&all).dated), [3, 2, 1]);
+    }
+
+    #[test]
+    fn overwriting_uses_the_romm_memory_card_named_after_the_core_alone() {
         let name = "jakesjews.GameCom";
         let dated = "jakesjews.GameCom 2026-12-29 09:00 UTC";
-        let existing = Destination::Existing(2);
-        assert_eq!(destination(false, &[dated, name], false), existing);
-        assert_eq!(destination(false, &[dated, name], true), existing);
+        let destination = |names: &[&str]| {
+            let all = memory_cards(names);
+            gamecom().overwriting(&gamecom().memory_cards(&all))
+        };
+        assert_eq!(destination(&[name, dated]), Destination::Existing(1));
         let new = Destination::New(name.into());
-        assert_eq!(destination(false, &[], false), new);
-        assert_eq!(destination(false, &[dated], true), new);
+        assert_eq!(destination(&[]), new);
+        assert_eq!(destination(&[dated]), new);
+    }
+
+    /// Where a new backup of Game.com's system save goes, with RomM memory cards `names`.
+    fn creating_new(names: &[&str], last_is_empty: bool) -> Destination {
+        let all = memory_cards(names);
+        let own = gamecom().memory_cards(&all);
+        gamecom().creating_new(&own, last_is_empty, NOW)
     }
 
     #[test]
-    fn creating_new_names_each_memory_card_with_the_date() {
+    fn creating_new_names_each_romm_memory_card_with_the_date() {
         let new = Destination::New("jakesjews.GameCom 2026-12-30 18:04 UTC".into());
         let dated = "jakesjews.GameCom 2026-12-29 09:00 UTC";
-        assert_eq!(destination(true, &[], false), new);
-        assert_eq!(destination(true, &[dated, "jakesjews.GameCom"], false), new);
+        assert_eq!(creating_new(&[], false), new);
+        assert_eq!(creating_new(&["jakesjews.GameCom", dated], false), new);
         // The next sync finds it by that name.
         let Destination::New(name) = new else {
             unreachable!();
         };
-        assert_eq!(gamecom().memory_cards(&memory_cards(&[&name])).len(), 1);
+        let found = memory_cards(&[&name]);
+        assert_eq!(ids(&gamecom().memory_cards(&found).dated), [1]);
     }
 
     #[test]
-    fn creating_new_uses_a_dated_memory_card_an_upload_never_reached() {
+    fn creating_new_uses_a_dated_romm_memory_card_an_upload_never_reached() {
         let dated = "jakesjews.GameCom 2026-12-29 09:00 UTC";
-        assert_eq!(destination(true, &[dated], true), Destination::Existing(1));
-        // One without a date is for overwriting.
-        let named = destination(true, &["jakesjews.GameCom"], true);
-        assert!(matches!(named, Destination::New(_)));
+        assert_eq!(creating_new(&[dated], true), Destination::Existing(1));
     }
 
     #[test]
