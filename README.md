@@ -42,7 +42,7 @@ RomM's web pages don't show these RomM memory cards, but your browser can downlo
 
 | System | Files | Folder on the SD card |
 |---|---|---|
-| Neo Geo | `backup.bak` | `Saves/ng/common/` if there's one there, or else `Saves/ng/Mazamars312.NeoGeo/` |
+| Neo Geo | `backup.bak` | `Saves/ng/common/`, not `Saves/ng/Mazamars312.NeoGeo/`, whose `backup.bak` is only the one that comes with the core |
 | Game.com | `gamecom.sav` | `Saves/gamecom/common/` |
 | Atari 7800 | `hsc.sav`, `savekey.sav` | `Saves/7800/common/` |
 | Atari 2600 | `savekey.sav`, `fa2.sav` | `Saves/2600/common/` |

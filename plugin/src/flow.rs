@@ -8989,7 +8989,7 @@ mod tests {
         extism_pdk::json::from_slice(&push.form_part("manifest")).unwrap()
     }
 
-    /// Where Neo Geo's core may keep its system save.
+    /// Where Neo Geo's core keeps its system save.
     const NEO_GEO_SYSTEM_SAVE: &str = "Saves/ng/common/backup.bak";
 
     const ROMM_MEMORY_CARDS: &str = "https://romm.example.com/api/memory-cards";
@@ -9093,9 +9093,9 @@ mod tests {
     fn a_neo_geo_games_save_goes_to_its_programs_channel_naming_the_core() {
         let root = card_with_metal_slug();
         test_json::write_text(&root.path().join(MSLUG2_SAVE), "memory card");
-        // Every game's backup RAM, which isn't one game's.
-        let backup_ram = root.path().join("Saves/ng/Mazamars312.NeoGeo/backup.bak");
-        test_json::write_text(&backup_ram, "scores");
+        // Every game's system save, which isn't one game's.
+        let system_save = root.path().join(NEO_GEO_SYSTEM_SAVE);
+        test_json::write_text(&system_save, "scores");
         Card::new(root.path())
             .save_system_saves_setting(SystemSavesSetting::Off)
             .unwrap();
@@ -9108,7 +9108,7 @@ mod tests {
         let record = metal_slug_record(&root);
         assert_eq!(record["save"]["path"], MSLUG2_SAVE);
         assert_eq!(record["save"]["romm_file_id"], 71);
-        assert_eq!(fs::read_to_string(backup_ram).unwrap(), "scores");
+        assert_eq!(fs::read_to_string(system_save).unwrap(), "scores");
     }
 
     #[test]
