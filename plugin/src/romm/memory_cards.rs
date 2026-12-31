@@ -1,4 +1,4 @@
-//! RomM's memory cards, where system saves are backed up. See Architecture.md, sections 8 and 10.9,
+//! RomM memory cards, where system saves are backed up. See Architecture.md, sections 8 and 10.9,
 //! and docs/research/romm-api.md, "Memory cards".
 
 use std::io::{Cursor, Write};
@@ -22,6 +22,9 @@ pub struct MemoryCard {
 /// A version of a RomM memory card: what one upload put there. Keeps only what the plugin reads.
 #[derive(Debug, Deserialize, PartialEq)]
 pub struct Version {
+    /// Goes up with each upload, whichever RomM memory card it's to, so the newest of several
+    /// versions has the highest.
+    pub id: u64,
     /// The hash of what its zip holds (`content_hash`), or `None` when RomM couldn't make one.
     #[serde(default, deserialize_with = "non_empty")]
     content_hash: Option<String>,
@@ -46,7 +49,8 @@ pub struct SaveFile {
     pub contents: Vec<u8>,
 }
 
-/// The user's RomM memory cards with the emulator `emulator`, the last uploaded to first.
+/// The user's RomM memory cards with the emulator `emulator`, the last changed first. An upload is
+/// a change, but so is making one public, so the first isn't always the last uploaded to.
 pub fn memory_cards(
     pocket_sync: &mut impl PocketSync,
     base: &BaseUrl,
@@ -162,14 +166,14 @@ pub fn test_memory_card_json(id: u64, name: &str) -> extism_pdk::json::Value {
     })
 }
 
-/// RomM's `MemoryCardVersionSchema` for a version holding `files`, with what the plugin reads as
+/// RomM's `MemoryCardVersionSchema` for version `id`, holding `files`, with what the plugin reads as
 /// RomM would work it out and the rest as RomM 5.5.2 returns it.
 #[cfg(test)]
-pub fn test_version_json(files: &[SaveFile]) -> extism_pdk::json::Value {
+pub fn test_version_json(id: u64, files: &[SaveFile]) -> extism_pdk::json::Value {
     json!({
-        "id": 9, "memory_card_id": 7, "file_name": "jakesjews.GameCom [2026-12-30].card.zip",
+        "id": id, "memory_card_id": 7, "file_name": "jakesjews.GameCom [2026-12-30].card.zip",
         "file_size_bytes": 1, "content_hash": content_hash(files), "missing_from_fs": false,
-        "download_path": "/api/memory-cards/versions/9/content",
+        "download_path": format!("/api/memory-cards/versions/{id}/content"),
         "created_at": "2026-12-30T18:04:00+00:00", "updated_at": "2026-12-30T18:04:00+00:00",
     })
 }
@@ -238,7 +242,7 @@ mod tests {
     #[test]
     fn a_version_holds_files_when_romm_has_them_all_and_no_others() {
         let files = atari_7800();
-        let stored = test_version_json(&files);
+        let stored = test_version_json(9, &files);
         assert!(version(&stored).holds(&files));
         assert!(!version(&stored).holds(&files[..1]));
         assert!(!version(&stored).holds(&[files[0].clone(), file("hsc.sav", b"new scores")]));
@@ -256,13 +260,18 @@ mod tests {
     #[test]
     fn a_memory_cards_versions_are_read_newest_first() {
         let files = atari_7800();
-        let body = json!([test_version_json(&files), test_version_json(&files[..1])]).to_string();
+        let body = json!([
+            test_version_json(9, &files),
+            test_version_json(8, &files[..1])
+        ])
+        .to_string();
         let mut pocket_sync = FakePocketSync::default();
         pocket_sync.respond("GET", &format!("{MEMORY_CARDS}/7/versions"), 200, &body);
 
         let read = versions(&mut pocket_sync, &base(), &test_sign_in("rmm_x"), 7).unwrap();
 
-        assert_eq!(read.len(), 2);
+        let ids: Vec<_> = read.iter().map(|version| version.id).collect();
+        assert_eq!(ids, [9, 8]);
         assert!(read[0].holds(&files));
     }
 
