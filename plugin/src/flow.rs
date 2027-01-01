@@ -3,17 +3,19 @@
 
 mod memories;
 mod summary;
+mod system_saves;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 use std::time::Duration;
 
-use self::summary::{BiosCount, GamesCount, MemoriesCount, SavesCount, Summary};
+use self::summary::{BiosCount, GamesCount, MemoriesCount, SavesCount, Summary, SystemSavesCount};
 use crate::bios::{self, NotFound};
 use crate::card::{
     self, AssetPath, BiosFile, Card, FileError, FileMove, InstanceJsonProblem, InstanceJsons,
     IoProblem, MemoriesSetting, NEO_GEO_CORE, NEO_GEO_PLATFORM, PocketCollection, PocketId,
-    PocketIdError, Recovered, RejectedInstanceJson, SaveMove, Setting, Unreadable, UnreadableCore,
+    PocketIdError, Recovered, RejectedInstanceJson, SaveMove, Setting, SystemSavesSetting,
+    Unreadable, UnreadableCore,
 };
 use crate::choose::neo_geo::{NoInstanceJsons, SetChoice, choose_sets};
 use crate::choose::{self, Choice, ROMM_REGION_ORDER, Skip, Unpack};
@@ -38,12 +40,13 @@ use crate::saves::{
 };
 use crate::staging::Staging;
 use crate::store::Backups;
+use crate::system_saves::{CoreToBackUp, cores_to_back_up};
 use crate::transfer::{self, Copier, CopyError, Destination, GameError, SetError, Stop};
 use crate::ui::{
     self, BadServerChoice, CollectionChoice, ConfirmSyncChoice, ConnectChoice, HostMessage, Key,
     ListChoice, MemoriesChoice, MenuChoice, NewDeviceChoice, OptionsChoice, PluginMessage,
     RepairChoice, SaveConflictChoice, ServerSettingsChoice, SettingChoice, SettingsChoice,
-    SettingsList, Strings, SyncSummary, UnpairChoice,
+    SettingsList, Strings, SyncSummary, SystemSavesChoice, UnpairChoice,
 };
 
 /// The permissions syncing games needs (Architecture §8).
@@ -420,6 +423,10 @@ fn answer(
                     Ok(on) => ui::setting(strings, setting, on),
                     Err(error) => server_file_unreadable(strings, error, pocket_sync),
                 },
+                ListChoice::SystemSaves => match run.card.system_saves_setting() {
+                    Ok(setting) => ui::system_saves(strings, setting),
+                    Err(error) => server_file_unreadable(strings, error, pocket_sync),
+                },
                 ListChoice::Memories => match run.card.memories_setting() {
                     Ok(setting) => ui::memories(strings, setting),
                     Err(error) => server_file_unreadable(strings, error, pocket_sync),
@@ -507,6 +514,12 @@ fn answer(
                 SettingChoice::Back => ui::settings_list(strings, ui::listed_in(setting)),
             }
         }
+        ui::SYSTEM_SAVES => match ui::chosen(strings, value)? {
+            SystemSavesChoice::Set(setting) => {
+                change_system_saves_setting(run, setting, pocket_sync)
+            }
+            SystemSavesChoice::Back => ui::settings_list(strings, SettingsList::SyncSettings),
+        },
         ui::MEMORIES => match ui::chosen(strings, value)? {
             MemoriesChoice::Set(setting) => change_memories_setting(run, setting, pocket_sync),
             MemoriesChoice::Back => ui::settings_list(strings, SettingsList::SyncSettings),
@@ -774,6 +787,25 @@ fn log_setting_saved(
             log_file_error(strings, Key::SettingNotSaved, &[], &error, pocket_sync);
         }
     }
+}
+
+/// Saves how to back up system saves, as `change_setting` saves a setting.
+fn change_system_saves_setting(
+    run: &Run,
+    setting: SystemSavesSetting,
+    pocket_sync: &mut impl PocketSync,
+) -> PluginMessage {
+    let strings = &run.strings;
+    let list = ui::settings_list(strings, SettingsList::SyncSettings);
+    match run.card.system_saves_setting() {
+        Ok(now) if now == setting => return list,
+        Ok(_) => {}
+        Err(error) => return server_file_unreadable(strings, error, pocket_sync),
+    }
+    let line = ui::system_saves_saved(strings, setting);
+    let saved = run.card.save_system_saves_setting(setting);
+    log_setting_saved(strings, saved, &line, pocket_sync);
+    list
 }
 
 /// Saves whose Memories to back up, as `change_setting` saves a setting.
@@ -1396,6 +1428,10 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
         Ok(saves_on) => saves_on,
         Err(end) => return end,
     };
+    let system_saves_setting = match run.card.system_saves_setting() {
+        Ok(system_saves_setting) => system_saves_setting,
+        Err(error) => return server_file_unreadable(strings, error, pocket_sync),
+    };
     let memories_setting = match run.card.memories_setting() {
         Ok(memories_setting) => memories_setting,
         Err(error) => return server_file_unreadable(strings, error, pocket_sync),
@@ -1478,6 +1514,7 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
         }
         Mode::SyncNow => Vec::new(),
     };
+    let system_saves = cores_to_back_up(&manifest, &games);
     let recorded_file = |id| manifest.game(id)?.file();
     let chosen = choose::choose(
         &games,
@@ -1714,6 +1751,8 @@ fn sync_now(run: &mut Run, mode: Mode, pocket_sync: &mut impl PocketSync) -> Plu
     let mut planned = PlannedSync {
         mode,
         counted: summary,
+        system_saves_setting,
+        system_saves,
         memories_setting,
         collection: pocket_collection.name,
         host,
@@ -1998,14 +2037,19 @@ fn ask_or_go_on(
     question
 }
 
-/// Goes on with a sync once its save conflicts are answered: backs up Memories, then asks before
-/// removing games, or transfers, or, after the transfer, shows the menu.
+/// Goes on with a sync once its save conflicts are answered: backs up system saves and Memories,
+/// then asks before removing games, or transfers, or, after the transfer, shows the menu.
 fn go_on(run: &mut Run, then: AfterConflicts, pocket_sync: &mut impl PocketSync) -> PluginMessage {
     let mut planned = match then {
         AfterConflicts::Transfer(planned) => *planned,
         AfterConflicts::Finish(finishing) => {
             return finish(run, finishing.mode, &finishing.summary, pocket_sync);
         }
+    };
+    // While a system whose last game is leaving still has it (§10.9).
+    planned.counted.system_saves = match back_up_system_saves(run, &planned, pocket_sync) {
+        Ok(counted) => counted,
+        Err(end) => return end,
     };
     // While the games still have the names their Memories were made under (§10.8).
     planned.counted.memories = match back_up_memories(run, &planned, pocket_sync) {
@@ -2033,6 +2077,29 @@ fn finish(
     summary.log(&run.strings, &run.card, pocket_sync);
     pocket_sync.log(run.strings.get(mode.complete()));
     ui::menu(&run.strings)
+}
+
+/// Backs up the system saves `planned` says to, and returns how that went, for the summary. The
+/// error is the question the sync ends with.
+fn back_up_system_saves(
+    run: &Run,
+    planned: &PlannedSync,
+    pocket_sync: &mut impl PocketSync,
+) -> Result<Option<SystemSavesCount>, PluginMessage> {
+    let copying = Copying {
+        host: &planned.host,
+        base: &planned.base,
+        sign_in: &planned.sign_in,
+    };
+    system_saves::back_up(
+        &run.strings,
+        &run.card,
+        &copying,
+        &snapshots::pocket_label(run.pocket_id),
+        planned.system_saves_setting,
+        &planned.system_saves,
+        pocket_sync,
+    )
 }
 
 /// Backs up the Memories `planned` says to, and returns how that went, for the summary. The error is the question the sync ends with.
@@ -2401,6 +2468,10 @@ struct PlannedSync {
     saves_stopped: bool,
     /// What it has done so far.
     counted: Summary,
+    /// How to back up system saves, once the save conflicts are answered (Architecture §10.9).
+    system_saves_setting: SystemSavesSetting,
+    /// The cores whose system saves are backed up, by the games on the Pocket before the transfer.
+    system_saves: Vec<CoreToBackUp>,
     /// Whose Memories to back up, once the save conflicts are answered (Architecture §10.8).
     memories_setting: MemoriesSetting,
     /// The games being removed whose saves weren't synced one last time, and why. Those still
@@ -2781,6 +2852,8 @@ fn transfer(
     let PlannedSync {
         mode,
         collection: _,
+        system_saves_setting: _,
+        system_saves: _,
         memories_setting: _,
         counted: mut summary,
         host,
@@ -8174,6 +8247,39 @@ mod tests {
     }
 
     #[test]
+    fn how_to_back_up_system_saves_is_asked_with_its_value_then_saved() {
+        let root = signed_in_card();
+        let card = Card::new(root.path());
+        let (asked, _) = in_sync_settings(&root, &["System saves"]);
+        let overwrite = SystemSavesSetting::Overwrite;
+        assert_eq!(asked, ui::system_saves(&english(), overwrite));
+
+        let server = test_json::file(&root, "server.json");
+        let before = test_json::read(&server);
+        for answer in ["Write to a single backup", "Back"] {
+            let (question, _) = in_sync_settings(&root, &["System saves", answer]);
+            assert_eq!(question, sync_settings());
+            assert_eq!(test_json::read(&server), before);
+        }
+
+        for (label, setting) in [
+            (
+                "Create new backup every time",
+                SystemSavesSetting::CreateNew,
+            ),
+            ("Do not back up", SystemSavesSetting::Off),
+            ("Write to a single backup", overwrite),
+        ] {
+            let (question, pocket_sync) = in_sync_settings(&root, &["System saves", label]);
+            assert_eq!(question, sync_settings());
+            let saved = format!("✅ System saves: now set to \"{label}\".");
+            assert_eq!(pocket_sync.lines.last().unwrap(), &saved);
+            assert_eq!(card.system_saves_setting(), Ok(setting));
+            assert_eq!(card.sign_in(), Ok(Some(card_sign_in())));
+        }
+    }
+
+    #[test]
     fn whose_memories_to_back_up_is_asked_with_its_value_then_saved() {
         let root = signed_in_card();
         let card = Card::new(root.path());
@@ -8886,13 +8992,116 @@ mod tests {
         extism_pdk::json::from_slice(&push.form_part("manifest")).unwrap()
     }
 
+    /// Where Neo Geo's core keeps its system save.
+    const NEO_GEO_SYSTEM_SAVE: &str = "Saves/ng/common/backup.bak";
+
+    const ROMM_MEMORY_CARDS: &str = "https://romm.example.com/api/memory-cards";
+
+    /// Has RomM take a RomM memory card for the Pocket with the card at `root`, which has none yet,
+    /// as 7.
+    fn take_romm_memory_card(root: &TempDir, pocket_sync: &mut FakePocketSync) {
+        let label = snapshots::pocket_label(Card::new(root.path()).pocket_id().unwrap());
+        let listed = format!("{ROMM_MEMORY_CARDS}?emulator={label}");
+        pocket_sync.respond("GET", &listed, 200, "[]");
+        let made = crate::romm::memory_cards::test_memory_card_json(7, "new").to_string();
+        pocket_sync.respond("POST", ROMM_MEMORY_CARDS, 200, made);
+        pocket_sync.respond(
+            "POST",
+            &format!("{ROMM_MEMORY_CARDS}/7/versions"),
+            200,
+            "{}",
+        );
+    }
+
+    /// The summary's lines about system saves, with `uploaded` of them backed up.
+    fn system_saves_summary(uploaded: usize) -> String {
+        format!(
+            "System saves:\n    \
+             Backed up to RomM: {uploaded}\n    \
+             Already in RomM: 0\n    \
+             Not backed up: 0"
+        )
+    }
+
+    #[test]
+    fn neo_geos_system_save_goes_to_a_romm_memory_card_on_its_games_system() {
+        let root = card_with_metal_slug();
+        // It's a save of its own: one for each game can be off.
+        skip_saves(&root);
+        test_json::write_text(&root.path().join(NEO_GEO_SYSTEM_SAVE), "scores");
+        let mut pocket_sync = romm_listing_metal_slug();
+        take_romm_memory_card(&root, &mut pocket_sync);
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
+        let mut sent = pocket_sync.sent.iter();
+        let made = sent.find(|sent| sent.method == "POST" && sent.url == ROMM_MEMORY_CARDS);
+        let made = made.expect("a RomM memory card is made").json();
+        assert_eq!(made["name"], "Mazamars312.NeoGeo");
+        assert_eq!(made["platform_id"], 42);
+        assert_eq!(times_sent(&pocket_sync, SNAPSHOTS), 0);
+        assert_logged(
+            &pocket_sync.lines,
+            "Backing up Neo Geo's system save to RomM… ✅",
+        );
+        assert_logged(&pocket_sync.lines, &system_saves_summary(1));
+        let on_pocket = fs::read_to_string(root.path().join(NEO_GEO_SYSTEM_SAVE)).unwrap();
+        assert_eq!(on_pocket, "scores");
+    }
+
+    #[test]
+    fn a_systems_save_is_backed_up_before_its_last_game_is_removed() {
+        let root = card_with_metal_slug();
+        test_json::write_text(&root.path().join(NEO_GEO_SYSTEM_SAVE), "scores");
+        let mut pocket_sync = romm_with_games(&json!([]));
+        take_romm_memory_card(&root, &mut pocket_sync);
+        let question = play(&root, &mut pocket_sync, &["Connect", "Sync now"]);
+        assert_eq!(question.name(), Some(ui::CONFIRM_SYNC));
+        assert_logged(
+            &pocket_sync.lines,
+            "Backing up Neo Geo's system save to RomM… ✅",
+        );
+        // None of its games is in the collection to say which system it goes under.
+        let mut sent = pocket_sync.sent.iter();
+        let made = sent.find(|sent| sent.method == "POST" && sent.url == ROMM_MEMORY_CARDS);
+        assert!(made.unwrap().json()["platform_id"].is_null());
+
+        // Gone from the Pocket, the system isn't backed up any more.
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now", "Sync"]);
+        let mut pocket_sync = romm_with_games(&json!([]));
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
+        assert_logged(&pocket_sync.lines, &system_saves_summary(0));
+    }
+
+    #[test]
+    fn a_system_whose_first_game_is_copied_waits_for_the_next_sync() {
+        let root = card_with_neo_geo();
+        test_json::write_text(&root.path().join(NEO_GEO_SYSTEM_SAVE), "scores");
+        let mut pocket_sync = romm_with_metal_slug();
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
+        assert_logged(&pocket_sync.lines, &system_saves_summary(0));
+    }
+
+    #[test]
+    fn system_saves_turned_off_are_left_out_of_a_sync_and_its_summary() {
+        let root = card_with_metal_slug();
+        test_json::write_text(&root.path().join(NEO_GEO_SYSTEM_SAVE), "scores");
+        Card::new(root.path())
+            .save_system_saves_setting(SystemSavesSetting::Off)
+            .unwrap();
+        let mut pocket_sync = romm_listing_metal_slug();
+        ends_at_menu(&root, &mut pocket_sync, &["Sync now"]);
+        assert!(!pocket_sync.lines.contains(&"System saves:".to_string()));
+    }
+
     #[test]
     fn a_neo_geo_games_save_goes_to_its_programs_channel_naming_the_core() {
         let root = card_with_metal_slug();
         test_json::write_text(&root.path().join(MSLUG2_SAVE), "memory card");
-        // Every game's backup RAM, which isn't one game's.
-        let backup_ram = root.path().join("Saves/ng/Mazamars312.NeoGeo/backup.bak");
-        test_json::write_text(&backup_ram, "scores");
+        // Every game's system save, which isn't one game's.
+        let system_save = root.path().join(NEO_GEO_SYSTEM_SAVE);
+        test_json::write_text(&system_save, "scores");
+        Card::new(root.path())
+            .save_system_saves_setting(SystemSavesSetting::Off)
+            .unwrap();
         let mut pocket_sync = romm_listing_metal_slug();
         let manifest = pushed_neo_geo_save(&root, &mut pocket_sync, b"memory card");
         assert_eq!(manifest["rom_file_id"], 71);
@@ -8902,7 +9111,7 @@ mod tests {
         let record = metal_slug_record(&root);
         assert_eq!(record["save"]["path"], MSLUG2_SAVE);
         assert_eq!(record["save"]["romm_file_id"], 71);
-        assert_eq!(fs::read_to_string(backup_ram).unwrap(), "scores");
+        assert_eq!(fs::read_to_string(system_save).unwrap(), "scores");
     }
 
     #[test]

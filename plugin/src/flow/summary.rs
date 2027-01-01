@@ -1,4 +1,5 @@
-//! The summary a sync or Repair ends with: what it did with games, BIOS files, saves and Memories.
+//! The summary a sync or Repair ends with: what it did with games, BIOS files, saves, system
+//! saves and Memories.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,6 +18,7 @@ pub struct Summary {
     pub games: BTreeMap<String, GamesCount>,
     pub bios: Option<BiosCount>,
     pub saves: Option<SavesCount>,
+    pub system_saves: Option<SystemSavesCount>,
     pub memories: Option<MemoriesCount>,
 }
 
@@ -50,6 +52,14 @@ impl Summary {
                 ("not_synced", saves.not_synced),
             ];
             pocket_sync.log(&filled(strings, Key::SummarySaves, &values));
+        }
+        if let Some(system_saves) = &self.system_saves {
+            let values = [
+                ("uploaded", system_saves.uploaded),
+                ("in_romm", system_saves.in_romm),
+                ("not_backed_up", system_saves.not_backed_up),
+            ];
+            pocket_sync.log(&filled(strings, Key::SummarySystemSaves, &values));
         }
         if let Some(memories) = &self.memories {
             let values = [
@@ -220,6 +230,15 @@ impl SavesCount {
         self.conflicts += other.conflicts;
         self.not_synced += other.not_synced;
     }
+}
+
+/// How many cores' system saves a sync backed up, how many RomM had already, and how many aren't
+/// backed up, as the log says why.
+#[derive(Debug, Default, PartialEq)]
+pub struct SystemSavesCount {
+    pub uploaded: usize,
+    pub in_romm: usize,
+    pub not_backed_up: usize,
 }
 
 /// How many of the Memories cores made a sync backed up, how many RomM had already, and how many
