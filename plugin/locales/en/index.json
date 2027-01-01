@@ -359,7 +359,7 @@
     "backing_up_system_save": "Backing up {system}'s system save to RomM…",
     "system_save_not_backed_up": "❌ Couldn't back up {system}'s system save. {reason}",
     "system_save_download": "    Download: {url}",
-    "system_saves_in_romm": "System saves already in RomM: {count}",
+    "system_saves_in_romm": "System saves unchanged since their last backup: {count}",
     "reading_states": "Checking {host} for Memories already backed up (on this Pocket: {count})…",
     "states_unread": "❌ Couldn't read the save states RomM has. {reason} No Memories were backed up.",
     "memories_not_allowed": "⏭️ Backing up Memories is off: it needs {permissions}.",

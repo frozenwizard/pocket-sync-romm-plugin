@@ -379,7 +379,7 @@ mod tests {
                 ];
                 assert_eq!(sent(&romm), requests);
                 let last = romm.lines.last().unwrap();
-                assert_eq!(last, "System saves already in RomM: 1");
+                assert_eq!(last, "System saves unchanged since their last backup: 1");
             }
         }
     }
