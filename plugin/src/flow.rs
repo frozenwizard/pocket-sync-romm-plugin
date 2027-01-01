@@ -8256,16 +8256,19 @@ mod tests {
 
         let server = test_json::file(&root, "server.json");
         let before = test_json::read(&server);
-        for answer in ["Overwrite existing backup", "Back"] {
+        for answer in ["Write to a single backup", "Back"] {
             let (question, _) = in_sync_settings(&root, &["System saves", answer]);
             assert_eq!(question, sync_settings());
             assert_eq!(test_json::read(&server), before);
         }
 
         for (label, setting) in [
-            ("Create new backup", SystemSavesSetting::CreateNew),
+            (
+                "Create new backup every time",
+                SystemSavesSetting::CreateNew,
+            ),
             ("Do not back up", SystemSavesSetting::Off),
-            ("Overwrite existing backup", overwrite),
+            ("Write to a single backup", overwrite),
         ] {
             let (question, pocket_sync) = in_sync_settings(&root, &["System saves", label]);
             assert_eq!(question, sync_settings());

@@ -1093,7 +1093,7 @@ impl Choices for SystemSavesChoice {
     }
 }
 
-/// The words for how system saves are backed up: `overwrite existing backup`.
+/// The words for how system saves are backed up: `write to a single backup`.
 fn system_saves_state(setting: SystemSavesSetting) -> Key {
     match setting {
         SystemSavesSetting::Overwrite => Key::SystemSavesNowOverwrite,
@@ -1411,12 +1411,12 @@ mod tests {
         );
         assert_eq!(
             query(super::system_saves(&english, SystemSavesSetting::Overwrite)),
-            "System saves: [overwrite existing backup]/create new backup/do not back up\n\
+            "System saves: [write to a single backup]/create new backup every time/do not back up\n\
              \n\
              Backs up the saves all of a system's games share, such as Game.com's, to RomM memory \
              cards.\n\
-             • Overwriting keeps one RomM memory card for each core, with its older versions.\n\
-             • Creating new makes another RomM memory card each time a save changes.\n\
+             • A single backup is one RomM memory card for each core, which keeps its older versions.\n\
+             • Creating new makes another RomM memory card every time a save has changed.\n\
              • RomM Sync can't put these saves back on the Pocket. The README says how to do it by \
              hand."
         );
