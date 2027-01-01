@@ -1,5 +1,5 @@
 //! RomM's save states, where Memories are backed up. See Architecture.md, sections 8 and 10.8, and
-//! docs/research/romm-api.md, "Save states".
+//! docs/developer/research/romm-api.md, "Save states".
 
 use serde::Deserialize;
 

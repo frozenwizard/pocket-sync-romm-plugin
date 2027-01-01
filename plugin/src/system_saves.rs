@@ -1,6 +1,6 @@
 //! System saves, the saves every game of a system shares: which cores have them, and which RomM
 //! memory card each core's go to. See Architecture.md, section 10.9, and
-//! docs/research/system-saves.md.
+//! docs/developer/research/system-saves.md.
 
 use std::cmp::Reverse;
 
@@ -29,8 +29,8 @@ pub struct SharingCore {
 
 /// Every core whose system saves are backed up. It's a list checked by hand, since a core's
 /// `data.json` doesn't reliably say which of its saves are shared
-/// (docs/research/system-saves.md, "Why a table"). A core whose games the plugin doesn't sync yet
-/// gets a row once it does.
+/// (docs/developer/research/system-saves.md, "Why a table"). A core whose games the plugin doesn't
+/// sync yet gets a row once it does.
 pub const SHARING_CORES: [SharingCore; 4] = [
     SharingCore {
         system_name: Key::NeoGeo,

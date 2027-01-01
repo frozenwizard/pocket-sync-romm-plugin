@@ -23,7 +23,7 @@ impl Card {
         let mut saves = Vec::new();
         for name in core.files {
             // Not the core's own folder: the `backup.bak` Neo Geo's has there is the one its zip
-            // ships (docs/research/system-saves.md, "Where the files are").
+            // ships (docs/developer/research/system-saves.md, "Where the files are").
             let path = format!("{SAVES}/{}/common/{name}", core.platform);
             match fs::read(self.root.join(&path)) {
                 Ok(contents) => saves.push(SaveFile { name, contents }),

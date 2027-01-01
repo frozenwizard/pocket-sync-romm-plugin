@@ -1,4 +1,5 @@
-//! Talking to the RomM server. See Architecture.md, section 8, and docs/research/romm-api.md.
+//! Talking to the RomM server. See Architecture.md, section 8, and
+//! docs/developer/research/romm-api.md.
 
 pub mod memory_cards;
 pub mod pairing;
@@ -326,8 +327,9 @@ pub struct System {
 }
 
 /// Reads a string RomM may leave out, as `None` when it's `""` as well as `null`: RomM stores `""`
-/// for a hash it didn't compute (docs/research/romm-api.md, gotcha 11). `deserialize_with` stops
-/// serde reading a missing field as `None`, so each field using this needs `#[serde(default)]` too.
+/// for a hash it didn't compute (docs/developer/research/romm-api.md, gotcha 11).
+/// `deserialize_with` stops serde reading a missing field as `None`, so each field using this needs
+/// `#[serde(default)]` too.
 fn non_empty<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
     let string = Option::<String>::deserialize(deserializer)?;
     Ok(string.filter(|string| !string.is_empty()))
@@ -628,7 +630,8 @@ fn games(
 pub struct Download(Request);
 
 /// File `file_id` of game `game_id`, named `file_name`. Asked for with its own ID alone, RomM's
-/// nginx serves the file itself, so `Range` works (docs/research/romm-api.md, Game files).
+/// nginx serves the file itself, so `Range` works (docs/developer/research/romm-api.md, Game
+/// files).
 pub fn game_file(
     base: &BaseUrl,
     sign_in: &SignIn,

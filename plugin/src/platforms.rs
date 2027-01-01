@@ -1,5 +1,5 @@
 //! RomM's systems, and the Pocket platforms that play their games. See Architecture.md, section
-//! 9.1, and docs/research/pocket-cores.md.
+//! 9.1, and docs/developer/research/pocket-cores.md.
 
 use std::fmt;
 
@@ -115,7 +115,7 @@ pub fn is_neo_geo(system: &str) -> bool {
 }
 
 /// Pocket platforms with cores that also take the files of a RomM system `SYSTEMS` puts on another:
-/// a Game Boy Color core plays `.gb` files (docs/research/pocket-cores.md).
+/// a Game Boy Color core plays `.gb` files (docs/developer/research/pocket-cores.md).
 const ALSO_PLAYED: &[(&str, &str)] = &[
     ("gb", "gbc"),
     ("gbc", "gb"),

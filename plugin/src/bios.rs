@@ -1,6 +1,6 @@
 //! BIOS files: which ones the Pocket's games need, whether each is on the Pocket already, and which
 //! of RomM's firmware files each one is. See Architecture.md, section 9.5, and
-//! docs/research/pocket-cores.md.
+//! docs/developer/research/pocket-cores.md.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -19,7 +19,8 @@ const NGPC_BIOS: &str = "edc13192054a59be49c6d55f83b70e2510968e86";
 
 /// The BIOS files the plugin knows: the Pocket platform whose folder each is in, its name as the
 /// cores spell it, and the SHA-1s of the dumps it takes. RomM names them as they were uploaded, so
-/// these are found by SHA-1 alone. Where each comes from is in docs/research/pocket-cores.md.
+/// these are found by SHA-1 alone. Where each comes from is in
+/// docs/developer/research/pocket-cores.md.
 const KNOWN: &[(&str, &str, &[&str])] = &[
     (
         "gb",
@@ -65,7 +66,7 @@ const KNOWN: &[(&str, &str, &[&str])] = &[
 ];
 
 /// MAME's zip of the Neo Geo's BIOS files, usually the only place RomM has them. RomM doesn't list
-/// what's in it (docs/research/neo-geo.md).
+/// what's in it (docs/developer/research/neo-geo.md).
 const NEO_GEO_ZIP: &str = "neogeo.zip";
 
 /// The Neo Geo's BIOS files in `NEO_GEO_ZIP`, by name, with the MD5 of the dump the core takes: the

@@ -1,5 +1,5 @@
 //! The Memories on the card: the save states the Pocket's cores made, which the plugin only reads.
-//! See Architecture.md, sections 3.1 and 10.8, and docs/research/memories.md.
+//! See Architecture.md, sections 3.1 and 10.8, and docs/developer/research/memories.md.
 
 use std::ffi::OsString;
 use std::fs::{self, File};

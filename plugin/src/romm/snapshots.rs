@@ -1,6 +1,6 @@
 //! RomM's save channels and snapshots, where save sync keeps each game's Pocket saves. See
-//! Architecture.md, sections 8, 8.2 and 10.4, and docs/research/romm-api.md, "Save channels and
-//! snapshots".
+//! Architecture.md, sections 8, 8.2 and 10.4, and docs/developer/research/romm-api.md, "Save
+//! channels and snapshots".
 
 use serde::{Deserialize, Serialize};
 
@@ -29,7 +29,7 @@ pub struct Channel {
     pub label: String,
     /// The RomM file it's on, or `None` when no file of its game matches it any more: after the
     /// game is deleted from RomM, or its file's contents change under the same ID
-    /// (docs/research/romm-api.md, "Save channels and snapshots").
+    /// (docs/developer/research/romm-api.md, "Save channels and snapshots").
     #[serde(default)]
     pub rom_file_id: Option<u64>,
     /// When it was made, as RFC 3339 in UTC: of several Pocket channels on one file, the oldest is
@@ -151,7 +151,7 @@ struct Manifest<'a> {
     channel_id: Option<&'a str>,
     label: &'a str,
     /// Always sent, as `null` for an empty channel: left out, RomM takes the current the Pocket last
-    /// saw, and listing channels counts as seeing (docs/research/romm-api.md, gotcha 14).
+    /// saw, and listing channels counts as seeing (docs/developer/research/romm-api.md, gotcha 14).
     expected_current_id: Option<u64>,
     save: ManifestSave<'a>,
     emulator: &'a str,
@@ -167,8 +167,8 @@ struct ManifestSave<'a> {
 }
 
 impl Push<'_> {
-    /// Its `manifest` part, saying what the push is (docs/research/romm-api.md, "Save channels and
-    /// snapshots").
+    /// Its `manifest` part, saying what the push is (docs/developer/research/romm-api.md, "Save
+    /// channels and snapshots").
     fn manifest(&self) -> Manifest<'_> {
         Manifest {
             rom_file_id: self.rom_file_id,
@@ -205,8 +205,8 @@ pub fn pocket_label(pocket: PocketId) -> String {
 
 /// The user's channels on the RomM files `file_ids`, each with its current snapshot. They're asked
 /// for a hundred files at a time. RomM answers `404` for a whole listing when one of its files is
-/// gone (docs/research/romm-api.md, gotcha 15), so those files are then asked for one at a time,
-/// and the ones RomM doesn't know are listed apart.
+/// gone (docs/developer/research/romm-api.md, gotcha 15), so those files are then asked for one at
+/// a time, and the ones RomM doesn't know are listed apart.
 pub fn channels_on_files(
     pocket_sync: &mut impl PocketSync,
     base: &BaseUrl,
@@ -324,7 +324,7 @@ pub fn save_contents(
     save_id: u64,
 ) -> Result<Option<Vec<u8>>, ListError> {
     // Built from the ID: the save's `download_path` starts at the server's root, which drops a
-    // sub-path (docs/research/romm-api.md, gotcha 18).
+    // sub-path (docs/developer/research/romm-api.md, gotcha 18).
     let save_id = save_id.to_string();
     let url = base.api(&["saves", &save_id, "content"]);
     let request = Request::get(url).with_bearer(sign_in.api_key());
@@ -382,7 +382,7 @@ pub struct TestSave<'a> {
 /// when it has one, as RomM 5.5.2 returns one the Pocket (`test_sign_in`'s device `c1a2`) pushed
 /// at 2026-11-17T21:40:00Z and holds. Its shape is a real snapshot's from a real Pocket's push:
 /// RomM keeps the save under the card file's name with the upload time added, in the server's time
-/// zone (UTC here), and answers `states` with an object (docs/research/romm-api.md, "Save
+/// zone (UTC here), and answers `states` with an object (docs/developer/research/romm-api.md, "Save
 /// channels and snapshots").
 #[cfg(test)]
 pub fn test_snapshot_json(
