@@ -727,13 +727,13 @@ The Pocket's Memories are save states: `.sta` files in `Memories/Save States/`, 
 
    Other lines say that RomM's states are being read, that RomM is being searched for the other Memories' games, and how many Memories RomM already has, so a sync with nothing new to back up still says what it checked. With **Back up synced games**, the log also lists the games whose Memories were left out because the plugin didn't copy them, with how many each has, and says how to include them.
 
-Each upload sets the game's "last played" in RomM to the time of the upload, which the plugin can't prevent. So the first backup makes every game with Memories look just played, and later ones only those with a new Memory. The README says so.
+Each upload sets the game's "last played" in RomM to the time of the upload, which the plugin can't prevent. So the first backup makes every game with Memories look just played, and later ones only those with a new Memory. [Saves](Saves.md#memories) says so.
 
 ### 10.9 System saves
 
 Some cores keep one save file, or two, for every game of a system, instead of one for each game: a **system save**. A save channel belongs to one game's file ([8.2](#82-save-rules-that-matter)), so it can't hold one. When the **System saves** setting is on ([5.5](#55-options-and-settings)), a sync backs them up to RomM memory cards, which belong to a user rather than a game. Which cores have one, and what RomM does with a RomM memory card, are in [research/system-saves.md](research/system-saves.md).
 
-1. **Backup only.** The plugin only reads system saves: it never writes, renames or deletes one, and can't put one back. It never deletes a RomM memory card either. The README says how to put one back by hand.
+1. **Backup only.** The plugin only reads system saves: it never writes, renames or deletes one, and can't put one back. It never deletes a RomM memory card either. [Saves](Saves.md#putting-a-system-save-back) says how to put one back by hand.
 2. **Which ones:** those in this table, on a platform the manifest has a game on, games about to be removed included. The table is checked by hand, since a core's `data.json` doesn't reliably say which saves are shared.
 
    | Platform | Core | Files | RomM's system |
@@ -769,7 +769,7 @@ Designed now, built in M6.
   - **On the card after the transfer:** report `done`.
   - **Temporary failure** (card full, download error): leave the request unreported. The next sync claims it again and reports `done` once the game lands. If the request expires first, nothing is lost: the game is already in the collection.
   - **Cancelled in RomM after the claim:** the report call fails; ignore it.
-- **Expiry:** requests expire `DEVICE_INSTALL_REQUEST_TTL_DAYS` after they're queued or claimed (2 by default) and vanish without notice. The plugin only runs when the user starts it, so the README recommends `DEVICE_INSTALL_REQUEST_TTL_DAYS=0` (never). Once claimed, the game is safe in the collection.
+- **Expiry:** requests expire `DEVICE_INSTALL_REQUEST_TTL_DAYS` after they're queued or claimed (2 by default) and vanish without notice. The plugin only runs when the user starts it, so [Installation](Installation.md) recommends `DEVICE_INSTALL_REQUEST_TTL_DAYS=0` (never). Once claimed, the game is safe in the collection.
 - **Persistence:** requests live in RomM's Redis/Valkey. The built-in one snapshots to `/redis-data` hourly and on a clean stop, so requests survive restarts when that folder is a persistent volume; a crash can lose the last hour.
 - **RomM forgets finished requests at once.** It never knows what's on the card; the manifest is the only record.
 - **The Pocket almost always shows "Offline"** in RomM's dialog, because "Online" means holding a live connection, or having claimed in the last 90 seconds. Requests still wait for it.
@@ -864,8 +864,8 @@ Menu ──Exit──► Exit
 
 ## 15. Security and privacy
 
-- `allowed_hosts: ["*"]` lets the plugin reach any web address. Pocket Sync doesn't show this to users, so the README says so plainly, and the plugin only ever contacts the RomM address the user entered.
-- **The sign-in is on the card,** as `api_key` in `server.json`. Anyone holding the card can use it, with the permissions granted at pairing (games, collections, saves and the device), until it's revoked in RomM. That's the price of a card that syncs from any computer with no setup. The README tells users to revoke a lost card's token.
+- `allowed_hosts: ["*"]` lets the plugin reach any web address. Pocket Sync doesn't show this to users, so [Installation](Installation.md#what-the-plugin-can-access) says so plainly, and the plugin only ever contacts the RomM address the user entered.
+- **The sign-in is on the card,** as `api_key` in `server.json`. Anyone holding the card can use it, with the permissions granted at pairing (games, collections, saves and the device), until it's revoked in RomM. That's the price of a card that syncs from any computer with no setup. [Installation](Installation.md#what-the-plugin-can-access) tells users to revoke a lost card's token.
 - The token is bound to the Pocket's RomM device. Revoking that device's token in RomM's settings cuts the Pocket off on every computer.
 - Changing the address keeps the sign-in, so the next Connect sends it to the new address. A mistyped address that reaches someone else's server would receive it.
 - Each pairing adds a token, and earlier ones stay valid until revoked in RomM (a RomM limitation).
@@ -944,8 +944,8 @@ Each milestone is small, tested commits, with its tests passing before the next 
 | M3 | Games: update, rename, remove, repair | Updates and renames from what RomM says about each file against the manifest, without reading the card; confirmed removals; **Repair** in Settings, which checks the card's files, adopts existing ones and recovers after a cut-off sync, BIOS files included; `Range` downloads |
 | M4 | Saves | RomM 5.5 required, Pocket channels, decisions, conflicts, backups, final sync for removed games |
 | NG | Neo Geo | Neo Geo games in Darksoft format, as folders and as zips, through Mazamars312.NeoGeo's instance JSONs ([9.6](#96-neo-geo-games)); their BIOS files from `neogeo.zip` ([9.5](#95-bios-files)); their memory card saves ([10.1](#101-where-saves-live)) |
-| MEM | Memories | The Memories cores made backed up to their games' states in RomM, with their pictures, when the **Memories** setting is on ([10.8](#108-memories)); the README explains the setting and its effect on RomM's "last played"; the v0.4.0 release |
-| SYS | System saves | The saves every game of a system shares, on the Neo Geo, Game.com, Atari 7800 and Atari 2600 cores that have them, backed up to RomM memory cards as the **System saves** setting says ([10.9](#109-system-saves)); the README explains the setting and how to put one back by hand, tried once on a real Pocket; the v0.5.0 release |
+| MEM | Memories | The Memories cores made backed up to their games' states in RomM, with their pictures, when the **Memories** setting is on ([10.8](#108-memories)); [Saves](Saves.md#memories) explains the setting and its effect on RomM's "last played"; the v0.4.0 release |
+| SYS | System saves | The saves every game of a system shares, on the Neo Geo, Game.com, Atari 7800 and Atari 2600 cores that have them, backed up to RomM memory cards as the **System saves** setting says ([10.9](#109-system-saves)); [Saves](Saves.md#system-saves) explains the setting and how to put one back by hand, tried once on a real Pocket; the v0.5.0 release |
 | M5 | First stable release (v1) | Each mapped system checked on a real Pocket, its cores' BIOS files in the table of known ones ([9.5](#95-bios-files)), README, `plugin.json`, the v1.0.0 release, a real-Pocket test on all three operating systems |
 | M6 | Install on device | Accept installs, claim, add to the collection, report outcomes |
 | Later | Shared saves (per system), Restore deleted saves (Settings), translations into other languages, Restore Memories, pupdate, fetching only changed games ([9.3](#93-planning), end), Neo Geo BIOS files from other systems and the other Neo Geo cores ([section 2](#2-scope)) | |
@@ -956,7 +956,7 @@ M0 to M4, NG and MEM are built, with v0.4.0 still to be released. SYS is built b
 
 1. **GBA clock files:** v1 never syncs `.rtc` files; it only moves one with its game when the game gets a new name. Revisit with shared saves.
 2. **Free space:** ask Pocket Sync's author for a host function that reports the card's free space?
-3. **Install request expiry:** a README note for now; revisit if users lose requests.
+3. **Install request expiry:** a note in [Installation](Installation.md) for now; revisit if users lose requests.
 4. **Shared saves:** convert in the plugin or through RomM's sigil; which Game Boy layout to write (gambatte, used by Rommarch and the web player, or mGBA, used by RomP); whether sharing is a per-Pocket setting; how conflicts with libretro clients work in `autosave`. Also confirm whether the Pocket's timestamp is UTC or local time.
 5. **Cores:** core quirks such as PC Engine's MB128 save size. (RomM's system names are settled: PC Engine is `tg16`; see [research/pocket-cores.md](research/pocket-cores.md).)
 6. **A game updated under a new file name:** its save is named after the old file. Should the save follow the game, which suits a new revision though saves aren't always compatible between versions, or start empty? **Decided (M3)** within one RomM game: when RomM renames its file, or gives it another file under a new name, the save and clock move with it. A new version RomM makes a new game is a removal and an addition, and its save is left behind; carrying it across is for save sync (M4). **Decided (M4):** the save stays with the old game: it's synced one last time as that game leaves, and stays on the card under its name ([10.6](#106-removed-games)). The new game starts with the save in its own file's Pocket channel, if any, which for a new game is usually none: saves from other clients don't count ([10.3](#103-decisions)). When its file has the old one's name, so its save path is the old game's, the leftover save counts as never synced and goes to the new game's Pocket channel, or is asked about ([10.6](#106-removed-games)); otherwise carrying the old save across is left to the user.

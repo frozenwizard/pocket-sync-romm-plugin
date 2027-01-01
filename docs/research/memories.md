@@ -129,7 +129,7 @@ Decided by the maintainer on 2026-12-25. The design is in the spec, [10.8](../Ar
 - **Which Pocket:** each upload names the Pocket's RomM device (`device_id`, which needs `devices.write`), so RomM records where it came from.
 - **Label:** each uploaded state gets the label `Analogue Pocket`. RomM's labels are plain text with no value (at most 20 of 255 characters each), and setting them replaces the ones already there. The date a Memory was made isn't added: its file name starts with it.
 - **Log:** one line for each game, not each Memory.
-- **"Last played"** changes in RomM with each upload, so the first backup makes every game with Memories look just played. That's accepted, and the README will say so.
+- **"Last played"** changes in RomM with each upload, so the first backup makes every game with Memories look just played. That's accepted, and [Saves](../Saves.md#memories) says so.
 - **Release:** a small milestone of its own between Neo Geo and M5, released as v0.4.0.
 
 ## Still to find out, for cores' Memories

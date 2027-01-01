@@ -10,6 +10,14 @@ Everyone taking part follows the [Code of Conduct](CODE_OF_CONDUCT.md).
 - [GLOSSARY.md](GLOSSARY.md) has the words the project uses. Code, docs and the plugin's text all use them.
 - For anything bigger than a small fix, open an issue first so we can agree on the approach. Once a change to how the plugin behaves is agreed there, update `docs/Architecture.md` in the same pull request as the code.
 
+## Layout
+
+| Path | What it is |
+|---|---|
+| `plugin/` | The plugin crate, built to `plugin.wasm`, and its `plugin.json` |
+| `docs/` | The user's pages (`Installation.md`, `Saves.md`, `Cores.md`), the design (`Architecture.md`), decision records (`adr/`), research notes (`research/`), and how to run the plugin locally (`running-locally.md`) |
+| `test-pocket/` | A folder that stands in for a Pocket's SD card when you run the plugin locally |
+
 ## Set up
 
 - Install Rust with [rustup](https://rustup.rs). `rust-toolchain.toml` picks stable Rust and adds the `wasm32-wasip1` target.
@@ -63,6 +71,14 @@ The layout matches Pocket Sync's, so its translation tools work here too. For no
 - In the description, say what changed, why, and how you tested it: tests, `demo_host`, Pocket Sync, or a real Pocket.
 
 Report security problems privately, as [SECURITY.md](SECURITY.md) describes, not in an issue or pull request.
+
+## Release
+
+Publish a normal GitHub release, not a draft or a pre-release, tagged `v` and the version in `plugin/Cargo.toml`, such as `v0.1.0`. To change the version, edit `plugin/Cargo.toml` and build once, so `Cargo.lock` has it too. Pocket Sync only sees the latest release, and shows its tag as the version.
+
+`.github/workflows/add_to_release.yml` checks that the tag matches the version and runs CI's checks. Then it builds the plugin and attaches `plugin.wasm` and `plugin.json`, which is what Pocket Sync installs, with their checksums in `SHA256SUMS` and a build provenance attestation. Until it's done, or when it fails, the release has no files and Pocket Sync can't install it. When a job fails for a reason outside the code, such as GitHub having trouble, **Re-run failed jobs**. When the tag or the code was wrong, publishing the release again builds the same commit, since its tag still points there: delete the release and its tag, fix the problem, and publish the release again with its tag on the commit that fixes it. To check a download, run `gh attestation verify plugin.wasm --repo frozenwizard/pocket-sync-romm-plugin`, or `shasum -a 256 -c SHA256SUMS` in a folder holding all three files.
+
+Releases before v1 are test releases ([Architecture §18](docs/Architecture.md#18-milestones)), and their notes say what doesn't work yet. The repo has to stay public: Pocket Sync downloads release files without its GitHub token, so it can't install from a private repo.
 
 ## License
 

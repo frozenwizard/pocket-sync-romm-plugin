@@ -1417,8 +1417,8 @@ mod tests {
              cards.\n\
              • A single backup is one RomM memory card for each core, which keeps its older versions.\n\
              • Creating new makes another RomM memory card every time a save has changed.\n\
-             • RomM Sync can't put these saves back on the Pocket. The README says how to do it by \
-             hand."
+             • RomM Sync can't put these saves back on the Pocket. Its docs on GitHub say how to do \
+             it by hand."
         );
         assert_eq!(
             query(super::memories(&english, MemoriesSetting::SyncedGames)),
