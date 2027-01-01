@@ -71,7 +71,7 @@ RomM 5.5.2 has no general file store, but its **memory cards** (`endpoints/memor
 
 **Tried on the maintainer's RomM server, 2026-12-25:** the 58 files of one cartridge (14.9 MB, 2.2 MB zipped) were uploaded as a memory card with the emulator `analogue-pocket`, and came back identical.
 
-It would hold every Memory, cartridges included, with no matching. The cost is that RomM shows a zip, not each game's Memories with their pictures.
+The plugin keeps system saves in RomM memory cards ([system-saves.md](system-saves.md)). For Memories, one would hold every Memory, cartridges included, with no matching. The cost is that RomM shows a zip, not each game's Memories with their pictures.
 
 ## Matching a Memory to its game
 
