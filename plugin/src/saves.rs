@@ -14,7 +14,7 @@ use crate::store::{Backup, Backups};
 
 /// How a save that RomM would take for a zip starts: RomM reads bytes as a zip when an archive
 /// starts at the first byte, so such a save fails its check as a single file
-/// (docs/research/romm-api.md, gotcha 19).
+/// (docs/developer/research/romm-api.md, gotcha 19).
 const ZIP_START: &[u8] = b"PK\x03\x04";
 
 /// The current snapshot of a game's Pocket channel in RomM, as far as the decisions need it: RomM's
@@ -622,8 +622,8 @@ fn upload(
 }
 
 /// The Pocket's copy of `game`'s save, read from the card, with its MD5. `None` when it starts as a
-/// zip does, which RomM would take for one (docs/research/romm-api.md, gotcha 19), so it can't be
-/// pushed.
+/// zip does, which RomM would take for one (docs/developer/research/romm-api.md, gotcha 19), so it
+/// can't be pushed.
 fn card_copy(sync: &SaveSync, game: &SaveGame) -> Result<Option<(Vec<u8>, String)>, SaveError> {
     let contents = sync.card.save_contents(&game.path)?;
     if contents.starts_with(ZIP_START) {

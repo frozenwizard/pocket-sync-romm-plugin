@@ -1,4 +1,4 @@
-//! The picture at the end of a Memory. See docs/research/memories.md, "The picture".
+//! The picture at the end of a Memory. See docs/developer/research/memories.md, "The picture".
 
 use std::io::Write;
 

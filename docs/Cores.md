@@ -1,6 +1,6 @@
 # Cores
 
-RomM Sync copies a game when the Pocket has a core for its system. It skips the rest, unless [**Games without a core**](Installation.md#sync-settings) is set to **Copy anyway**. [Architecture §9.1](Architecture.md#91-systems) lists the systems it knows.
+RomM Sync copies a game when the Pocket has a core for its system. It skips the rest, unless [**Games without a core**](Installation.md#sync-settings) is set to **Copy anyway**. [Architecture §9.1](developer/Architecture.md#91-systems) lists the systems it knows.
 
 Most systems need nothing else. Neo Geo does.
 

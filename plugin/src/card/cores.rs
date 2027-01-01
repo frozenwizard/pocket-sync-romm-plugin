@@ -1,5 +1,5 @@
 //! The cores installed on the Pocket, from `Cores/<author>.<core>/core.json` and `data.json`. See
-//! Architecture.md, sections 3.1, 9.2 and 9.5, and docs/research/pocket-cores.md.
+//! Architecture.md, sections 3.1, 9.2 and 9.5, and docs/developer/research/pocket-cores.md.
 
 use std::collections::BTreeMap;
 use std::fs;

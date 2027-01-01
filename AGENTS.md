@@ -4,10 +4,10 @@ RomM Sync is a Pocket Sync plugin: Rust built for `wasm32-wasip1` with Extism, s
 
 ## Before changing code
 
-- Read the sections of `docs/Architecture.md` the change touches. It's the spec: flows, card files, RomM calls, safety rules (§13) and milestones (§18).
+- Read the sections of `docs/developer/Architecture.md` the change touches. It's the spec: flows, card files, RomM calls, safety rules (§13) and milestones (§18).
 - Read `CONTRIBUTING.md` for the code conventions. A change is done when every check in its [Build and check](CONTRIBUTING.md#build-and-check) section passes.
 - Name things with the words in `GLOSSARY.md`, in code, docs and UI text alike.
-- Before calling a RomM endpoint, read its entry in `docs/research/romm-api.md`: shapes, permissions and gotchas.
+- Before calling a RomM endpoint, read its entry in `docs/developer/research/romm-api.md`: shapes, permissions and gotchas.
 
 ## Gotchas
 
@@ -19,4 +19,4 @@ RomM Sync is a Pocket Sync plugin: Rust built for `wasm32-wasip1` with Extism, s
 ## Working with the maintainer
 
 - Work one milestone step at a time, on a branch off `main` in the main checkout. The maintainer reviews and commits each step.
-- When code has to differ from `docs/Architecture.md`, say so and propose the change to the spec. Edit the spec once the maintainer agrees, in the same branch as the code.
+- When code has to differ from `docs/developer/Architecture.md`, say so and propose the change to the spec. Edit the spec once the maintainer agrees, in the same branch as the code.

@@ -1,5 +1,5 @@
 //! RomM memory cards, where system saves are backed up. See Architecture.md, sections 8 and 10.9,
-//! and docs/research/romm-api.md, "Memory cards".
+//! and docs/developer/research/romm-api.md, "Memory cards".
 
 use std::io::{Cursor, Write};
 

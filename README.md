@@ -19,5 +19,5 @@ You need **RomM 5.5 or newer**. In Pocket Sync, choose **Plugins → Add Plugin 
 | [Installation and settings](docs/Installation.md) | Setting up, every setting and its options, and what the plugin can access |
 | [Saves](docs/Saves.md) | Game saves, system saves and Memories, and [putting a system save back](docs/Saves.md#putting-a-system-save-back) |
 | [Cores](docs/Cores.md) | Which cores games are copied for, and how Neo Geo differs |
-| [Architecture](docs/Architecture.md) | The design |
+| [Architecture](docs/developer/Architecture.md) | The design |
 | [Contributing](CONTRIBUTING.md) | Building, testing and releasing the plugin |

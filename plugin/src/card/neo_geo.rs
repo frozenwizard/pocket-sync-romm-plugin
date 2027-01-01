@@ -1,5 +1,5 @@
 //! The Neo Geo core's instance JSONs, which say which Neo Geo games it plays and which files each
-//! needs. See Architecture.md, section 9.6, and docs/research/neo-geo.md.
+//! needs. See Architecture.md, section 9.6, and docs/developer/research/neo-geo.md.
 
 use std::fs;
 use std::io::ErrorKind;

@@ -1,5 +1,5 @@
 //! Backing up Memories, the save states the Pocket's cores make: what each one is of, and which
-//! game it belongs to. See Architecture.md, section 10.8, and docs/research/memories.md.
+//! game it belongs to. See Architecture.md, section 10.8, and docs/developer/research/memories.md.
 
 pub mod picture;
 
