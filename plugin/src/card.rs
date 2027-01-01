@@ -18,6 +18,11 @@ use crate::romm::SignIn;
 mod cores;
 mod memories;
 mod neo_geo;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "SYS step 4, syncing system saves, reads them")
+)]
+mod system_saves;
 
 pub use cores::{BiosFile, Core, Extensions, UnreadableCore};
 pub use memories::{CoreMemories, MemoryFile, UnlistedMemories};
@@ -137,6 +142,50 @@ impl MemoriesSetting {
             MemoriesSetting::Off => "off",
             MemoriesSetting::SyncedGames => "synced",
             MemoriesSetting::Everything => "all",
+        }
+    }
+}
+
+/// `back_up_system_saves` in `romm-sync/server.json`: how a sync backs up system saves to RomM
+/// (Architecture §10.9).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "SYS step 4, syncing system saves, reads the setting"
+    )
+)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SystemSavesSetting {
+    /// As a new version of one RomM memory card for each core: the usual value.
+    Overwrite,
+    /// As a new RomM memory card each time.
+    CreateNew,
+    /// Not at all.
+    Off,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "SYS step 4, syncing system saves, reads the setting"
+    )
+)]
+impl SystemSavesSetting {
+    /// Every value, in the order Settings shows them.
+    pub const ALL: [SystemSavesSetting; 3] = [
+        SystemSavesSetting::Overwrite,
+        SystemSavesSetting::CreateNew,
+        SystemSavesSetting::Off,
+    ];
+
+    /// The field's value in `romm-sync/server.json`.
+    fn text(self) -> &'static str {
+        match self {
+            SystemSavesSetting::Overwrite => "overwrite",
+            SystemSavesSetting::CreateNew => "new",
+            SystemSavesSetting::Off => "off",
         }
     }
 }
@@ -465,6 +514,24 @@ impl Card {
         Ok(saved.unwrap_or(MemoriesSetting::Off))
     }
 
+    /// How a sync backs up system saves, from `back_up_system_saves` in `romm-sync/server.json`:
+    /// `Overwrite` when it's missing or anything else. The error says why the file can't be read.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "SYS step 4, syncing system saves, reads the setting"
+        )
+    )]
+    pub fn system_saves_setting(&self) -> Result<SystemSavesSetting, FileError> {
+        let file = self.read::<Map<String, Value>>(SERVER_FILE)?;
+        let text = text_field(file.as_ref(), "back_up_system_saves");
+        let saved = SystemSavesSetting::ALL
+            .into_iter()
+            .find(|setting| text.as_deref() == Some(setting.text()));
+        Ok(saved.unwrap_or(SystemSavesSetting::Overwrite))
+    }
+
     /// The Pocket collection, from `collection` in `romm-sync/server.json`. `None` when there's
     /// none, or it isn't an object with a whole-number `id`, so the user is asked for one. Its
     /// name is empty when `name` is missing or isn't text.
@@ -524,6 +591,21 @@ impl Card {
     pub fn save_memories_setting(&self, setting: MemoriesSetting) -> Result<(), FileError> {
         self.change_server_file(|file| {
             file.insert("back_up_memories".into(), setting.text().into());
+        })
+    }
+
+    /// Sets `back_up_system_saves` in `romm-sync/server.json` to `setting`, as `save_setting` sets
+    /// a setting.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "SYS step 4, syncing system saves, changes the setting"
+        )
+    )]
+    pub fn save_system_saves_setting(&self, setting: SystemSavesSetting) -> Result<(), FileError> {
+        self.change_server_file(|file| {
+            file.insert("back_up_system_saves".into(), setting.text().into());
         })
     }
 
@@ -1871,6 +1953,30 @@ mod tests {
         for backup in MemoriesSetting::ALL {
             card.save_memories_setting(backup).unwrap();
             assert_eq!(card.memories_setting(), Ok(backup));
+        }
+    }
+
+    #[test]
+    fn system_saves_are_backed_up_over_the_last_unless_server_json_says_otherwise() {
+        let root = test_card();
+        let card = Card::new(root.path());
+        assert_eq!(
+            card.system_saves_setting(),
+            Ok(SystemSavesSetting::Overwrite)
+        );
+        for (value, backup) in [
+            (json!("overwrite"), SystemSavesSetting::Overwrite),
+            (json!("new"), SystemSavesSetting::CreateNew),
+            (json!("off"), SystemSavesSetting::Off),
+            (json!("some"), SystemSavesSetting::Overwrite),
+            (json!(false), SystemSavesSetting::Overwrite),
+        ] {
+            test_json::write(&server_file(&root), &json!({"back_up_system_saves": value}));
+            assert_eq!(card.system_saves_setting(), Ok(backup), "{value}");
+        }
+        for backup in SystemSavesSetting::ALL {
+            card.save_system_saves_setting(backup).unwrap();
+            assert_eq!(card.system_saves_setting(), Ok(backup));
         }
     }
 

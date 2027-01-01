@@ -15,6 +15,11 @@ mod romm;
 mod saves;
 mod staging;
 mod store;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "SYS step 4, syncing system saves, backs them up")
+)]
+mod system_saves;
 mod transfer;
 mod ui;
 
