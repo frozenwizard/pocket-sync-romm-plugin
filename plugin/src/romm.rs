@@ -1,5 +1,13 @@
 //! Talking to the RomM server. See Architecture.md, section 8, and docs/research/romm-api.md.
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "SYS step 4, syncing system saves, calls RomM's memory cards"
+    )
+)]
+pub mod memory_cards;
 pub mod pairing;
 pub mod snapshots;
 pub mod states;
