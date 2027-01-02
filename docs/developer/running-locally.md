@@ -50,7 +50,7 @@ Pocket Sync installs plugins only from a release in a public GitHub repo. It dow
 Once:
 
 1. In Pocket Sync, choose `test-pocket/` as the Pocket.
-2. Under **Plugins → Add**, add `https://github.com/frozenwizard/pocket-sync-romm-plugin`. Pocket Sync downloads the latest release into its data folder.
+2. Choose **Plugins → Add from catalogue** and press **Add** on RomM Sync. Pocket Sync downloads the latest release into its data folder.
 3. Replace the release's files with links to your build. On macOS, from this repo:
 
    ```sh
