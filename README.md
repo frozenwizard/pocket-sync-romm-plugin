@@ -10,7 +10,7 @@ A [Pocket Sync](https://github.com/neil-morrison44/pocket-sync) plugin that sync
 
 ## Install
 
-You need **RomM 5.5 or newer**. In Pocket Sync, choose **Plugins → Add Plugin via URL** and enter `https://github.com/frozenwizard/pocket-sync-romm-plugin`. Then press play on RomM Sync and answer its questions. [Installation and settings](docs/Installation.md) has every step.
+You need **RomM 5.5 or newer** and **Pocket Sync 7.4 or newer**. In Pocket Sync, choose **Plugins → Add from catalogue** and press **Add** on RomM Sync. Then press play on RomM Sync and answer its questions. [Installation and settings](docs/Installation.md) has every step.
 
 ## Docs
 

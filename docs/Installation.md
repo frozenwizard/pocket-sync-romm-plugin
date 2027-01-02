@@ -3,12 +3,12 @@
 ## What you need
 
 - **RomM 5.5 or newer**, which keeps saves in the channels and snapshots the plugin syncs with. Connecting to an older server stops with a message saying so.
-- **[Pocket Sync](https://github.com/neil-morrison44/pocket-sync)**, with your Pocket's SD card connected. Version 7.4.0 rejects every plugin address you type, so use 7.4.1 or newer.
+- **[Pocket Sync](https://github.com/neil-morrison44/pocket-sync) 7.4 or newer**, which has the plugin catalogue, with your Pocket's SD card connected.
 - **The cores** for your games, installed on the Pocket. Neo Geo [needs a particular one](Cores.md#neo-geo).
 
 ## Install
 
-1. In Pocket Sync, choose **Plugins → Add Plugin via URL** and enter `https://github.com/frozenwizard/pocket-sync-romm-plugin`.
+1. In Pocket Sync, choose **Plugins → Add from catalogue**, press **Add** on RomM Sync, then close the catalogue.
 2. Press play on RomM Sync.
 3. Enter your RomM server's address, such as `https://romm.example.com` or `http://192.168.1.5:8080`.
 4. Approve the Pocket on the RomM page that opens in your browser. If you leave a permission out, the features that need it are off, and the log says which.
